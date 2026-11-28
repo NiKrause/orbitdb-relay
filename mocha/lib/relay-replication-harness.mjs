@@ -391,6 +391,7 @@ export async function runRelayMediaReplicationScenario(opts) {
       return parsed
     },
     getStats: async () => await fetchJson(`http://127.0.0.1:${metricsPort}/pinning/stats`),
+    // The full listing is off by default; the suites that use this turn it on (RELAY_PINNING_LIST_ALL).
     getDatabases: async () => await fetchJson(`http://127.0.0.1:${metricsPort}/pinning/databases`),
     getRelayPeerId: async () => {
       const relayHealth = await fetchJson(`http://127.0.0.1:${metricsPort}/health`)

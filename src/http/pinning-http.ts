@@ -7,6 +7,11 @@ import { RELAY_VERSION } from '../version.js'
 import { summariseIdentifyPayload } from '../services/identify-payload.js'
 import { type ClientLimiter, clientIp, createClientLimiter, httpLimitsFromEnv } from '../services/client-limits.js'
 import { redactLastRecord } from '../config/pinning-exposure-env.js'
+import {
+  DEFAULT_HTTP_HOST,
+  type HttpRouteSwitches,
+  httpRouteSwitchesFromEnv,
+} from '../config/http-exposure-env.js'
 import type { PinningHttpHandlers } from '../services/metrics.js'
 import {
   enrichBrowserTransportCerthash,
@@ -48,6 +53,11 @@ export type PinningHttpRequestHandlerOptions = {
   getMetricsHttpsInfo?: () => Record<string, unknown> | null
   /** Per client, for the routes that do work on request; from the environment when not given. */
   clientLimiter?: ClientLimiter
+  /**
+   * Which routes are served; each one not given comes from the environment
+   * ({@link httpRouteSwitchesFromEnv}). The full database listing is off by default.
+   */
+  routes?: Partial<HttpRouteSwitches>
 }
 
 export type JsonErrorCode =
@@ -67,6 +77,7 @@ export type JsonErrorCode =
   | 'content_not_found'
   | 'gateway_timeout'
   | 'internal_error'
+  | 'route_disabled'
 
 const MAX_JSON_BODY_BYTES = 16_384
 const DEFAULT_CAT_TIMEOUT_MS = 120_000
@@ -286,6 +297,33 @@ export function isManagedPinningHttpPath(pathname: string): boolean {
   )
 }
 
+function definedOnly<T extends object>(value: Partial<T> | undefined): Partial<T> {
+  if (value == null) return {}
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>
+}
+
+/**
+ * Whether the request is for a route switched off on this relay.
+ *
+ * The full listing is recognised the way the handler reads its filter
+ * ({@link firstSearchParam}): no non-empty `address` or `dbAddress` means
+ * every database.
+ */
+function isDisabledRoute(
+  pathname: string,
+  req: Pick<http.IncomingMessage, 'method' | 'url'>,
+  routes: HttpRouteSwitches,
+  ipfsGatewayEnabled: boolean,
+): boolean {
+  if (pathname === '/pinning/databases' && req.method === 'GET') {
+    return !routes.fullDatabaseListing && firstSearchParam(req.url, ['address', 'dbAddress']) === ''
+  }
+  if (pathname === '/pinning/sync') return !routes.sync
+  if (pathname === '/pinning/has-entry') return !routes.hasEntry
+  if (pathname.startsWith('/ipfs/')) return !ipfsGatewayEnabled
+  return false
+}
+
 export function createPinningHttpRequestHandler(options: PinningHttpRequestHandlerOptions = {}) {
   const fallbackMode = options.ipfsGateway?.fallbackMode ?? 'pinned-first-network-fallback'
   const catTimeoutMs = Number.isFinite(options.ipfsGateway?.catTimeoutMs)
@@ -311,6 +349,8 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
   }
 
   const clientLimiter = options.clientLimiter ?? createClientLimiter(httpLimitsFromEnv())
+  const routes: HttpRouteSwitches = { ...httpRouteSwitchesFromEnv(), ...definedOnly(options.routes) }
+  const ipfsGatewayEnabled = routes.ipfsGateway && options.ipfsGateway?.enabled !== false
 
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     applyCorsHeaders(req, res, options.cors)
@@ -323,6 +363,13 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
 
     const pathname = pathnameOnly(req.url)
     const pinning = options.pinning
+
+    // A route this relay does not serve answers like one that does not exist,
+    // before it can take a client's slot or do any work.
+    if (isDisabledRoute(pathname, req, routes, ipfsGatewayEnabled)) {
+      sendError(res, 404, 'route_disabled', 'This route is not served by this relay')
+      return
+    }
 
     // What makes the relay work – a sync, a lookup, content fetched over the
     // network – is limited per client, by its own IP behind the proxy too.
@@ -402,8 +449,10 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
 
     if (pinning && pathname === '/pinning/databases' && req.method === 'GET') {
       const filterRaw = firstSearchParam(req.url, ['address', 'dbAddress'])
+      // Without a filter this is the full listing, which isDisabledRoute turned
+      // away above unless it is switched on.
       const raw = pinning.getDatabases(filterRaw ? { address: filterRaw } : undefined)
-      // The listing is unauthenticated; record contents are not ours to publish (#54).
+      // The route is unauthenticated; record contents are not ours to publish (#54).
       const payload = {
         ...raw,
         databases: raw.databases.map((entry: any) => ({
@@ -513,10 +562,6 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
         sendError(res, parsed.status, parsed.code, parsed.error)
         return
       }
-      if (options.ipfsGateway?.enabled === false) {
-        sendError(res, 404, 'content_not_found', 'IPFS gateway is disabled')
-        return
-      }
       const pinnedResult =
         pinning?.streamPinnedCid == null ? null : await pinning.streamPinnedCid(parsed.cidStr, parsed.pathWithin)
       if (pinnedResult?.ok) {
@@ -564,6 +609,7 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
 
 export type PinningHttpServerOptions = PinningHttpRequestHandlerOptions & {
   port?: number
+  /** Default `127.0.0.1`: only this machine (or a proxy on it) can reach the server. */
   host?: string
   tls?: { cert: string | Buffer; key: string | Buffer } | null
 }
@@ -584,7 +630,7 @@ export class PinningHttpServer {
       : http.createServer(listener)
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject)
-      this.server!.listen(this.options.port ?? 9090, this.options.host ?? '0.0.0.0', () => resolve())
+      this.server!.listen(this.options.port ?? 9090, this.options.host ?? DEFAULT_HTTP_HOST, () => resolve())
     })
     return this.server
   }

@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+### Security: HTTP API exposure
+- The plain HTTP server (`METRICS_PORT`) now binds to `127.0.0.1` by default. Set `METRICS_HOST` (for example `0.0.0.0` in a container) to listen elsewhere; the Docker Compose example does.
+- The full database listing (`GET /pinning/databases` without an `address`/`dbAddress` filter) is off by default and answers `404 route_disabled`; `RELAY_PINNING_LIST_ALL=1` turns it on. Lookups of one address are unchanged.
+- `POST /pinning/sync`, `POST /pinning/has-entry` and `GET /ipfs/…` can each be switched off (`RELAY_PINNING_SYNC`, `RELAY_PINNING_HAS_ENTRY`, `RELAY_IPFS_GATEWAY`); embedded consumers pass the same switches as the `routes` option.
+
 ## v0.11.1
 
 The security release for the passkey identity provider. With 0.11.0, it is also the first Aleph image since 0.10.11 with `@libp2p/crypto` 5.1.22 ([GHSA-rvfr-cqwq-rc4j](https://github.com/advisories/GHSA-rvfr-cqwq-rc4j), #79).

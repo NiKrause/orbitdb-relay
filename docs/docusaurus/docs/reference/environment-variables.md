@@ -93,6 +93,11 @@ Read in `src/services/metrics.ts` and `src/http/pinning-http.ts`. See the
 | Variable | Default | Description |
 | --- | --- | --- |
 | `METRICS_PORT` | `9090` | HTTP listener for `/health`, `/multiaddrs`, `/metrics`, `/pinning/*`, `/ipfs/*`. Set `0` for an ephemeral port (avoids `EADDRINUSE`). |
+| `METRICS_HOST` | `127.0.0.1` | Address the plain HTTP listener binds to. Loopback by default, so only this machine or a reverse proxy on it reaches the routes; set `0.0.0.0` (or `::`) in a container whose port is published, or where clients must reach it directly. The AutoTLS HTTPS listener still binds all interfaces. |
+| `RELAY_PINNING_LIST_ALL` | `false` | When `true`/`1`, `GET /pinning/databases` without an `address`/`dbAddress` filter lists every synced database. Off by default: it names every database the relay holds for other people. Lookups of one address are not affected. For tests and private relays. |
+| `RELAY_PINNING_SYNC` | `true` | `false`/`0`/`off` stops serving `POST /pinning/sync` (`404 route_disabled`). |
+| `RELAY_PINNING_HAS_ENTRY` | `true` | `false`/`0`/`off` stops serving `POST /pinning/has-entry` (`404 route_disabled`). |
+| `RELAY_IPFS_GATEWAY` | `true` | `false`/`0`/`off` stops serving `GET /ipfs/…` (`404 route_disabled`). |
 | `METRICS_DISABLED` | `false` | When `true`/`1`, the HTTP server is not started. |
 | `METRICS_HTTPS_ENABLED` | `false` | When `true`, also serve the same routes over HTTPS using the AutoTLS PEM (requires AutoTLS active and a dialable address). |
 | `METRICS_HTTPS_PORT` | `9443` | Port for the HTTPS listener. |

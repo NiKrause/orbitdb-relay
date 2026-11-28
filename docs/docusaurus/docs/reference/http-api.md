@@ -6,8 +6,12 @@ description: The metrics server routes — /health, /multiaddrs, /metrics, /pinn
 
 # HTTP API (metrics server)
 
-The relay exposes a **plain HTTP** listener on **`METRICS_PORT`** (default **`9090`**). If
-**`METRICS_DISABLED=true`**, it is not started.
+The relay exposes a **plain HTTP** listener on **`METRICS_PORT`** (default **`9090`**), bound to
+**`METRICS_HOST`** (default **`127.0.0.1`**). If **`METRICS_DISABLED=true`**, it is not started.
+
+The routes have **no authentication**. Keep the listener on loopback and put a reverse proxy in
+front that forwards only the routes your clients need, or set **`METRICS_HOST=0.0.0.0`** only on a
+trusted network. Routes can be switched off one by one (see [Route switches](#route-switches)).
 
 Optionally, when **`METRICS_HTTPS_ENABLED=true`** and **AutoTLS** has provisioned a certificate
 (`@ipshipyard/libp2p-auto-tls`, not disabled via **`disableAutoTLS`**), a second listener serves the
@@ -72,6 +76,21 @@ curl -sS -i -X OPTIONS "$BASE/pinning/sync" \
 ```
 
 Expect **`204`** and `Access-Control-*` headers.
+
+## Route switches
+
+| Route | Default | Variable |
+| ----- | ------- | -------- |
+| `GET /pinning/databases` without `address`/`dbAddress` (full listing) | **off** | `RELAY_PINNING_LIST_ALL=1` turns it on |
+| `GET /pinning/databases?address=…` | on | — |
+| `POST /pinning/sync` | on | `RELAY_PINNING_SYNC=off` |
+| `POST /pinning/has-entry` | on | `RELAY_PINNING_HAS_ENTRY=off` |
+| `GET /ipfs/…` | on | `RELAY_IPFS_GATEWAY=off` |
+
+A route that is switched off answers **`404`** with `{"ok":false,"code":"route_disabled"}`, before
+any work or rate-limit slot. Embedded consumers pass the same switches as the **`routes`** option of
+**`createPinningHttpRequestHandler()`** / **`PinningHttpServer`**; a value given there overrides the
+environment.
 
 ## Endpoints
 
@@ -243,6 +262,9 @@ Databases the relay has successfully synced at least once (tracked addresses).
 When this parameter is present, the relay returns **only** that entry if it appears in sync history;
 otherwise **`404`**.
 
+Without it (or with an empty value) this is the **full listing**, which is **off by default**
+(`404 route_disabled`). Turn it on with **`RELAY_PINNING_LIST_ALL=1`** for tests or a private relay.
+
 **Examples**
 
 ```bash
@@ -371,8 +393,9 @@ behavior.
 | `500`  | Pin check failed. |
 | `503`  | IPFS/blockstore not available. |
 
-**Security note:** This endpoint is **unauthenticated** in the default relay. Expose
-**`METRICS_PORT`** only on trusted networks, or put an authenticating proxy in front.
+**Security note:** This endpoint is **unauthenticated**: anyone who knows a CID the relay holds
+can read it. Switch it off with **`RELAY_IPFS_GATEWAY=off`** where nobody needs it, and do not
+expose **`METRICS_PORT`** beyond loopback or a trusted network.
 
 **Examples**
 

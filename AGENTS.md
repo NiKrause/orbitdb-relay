@@ -167,6 +167,9 @@ Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 ### Metrics
 
 - `METRICS_PORT` (default `9090`, `0` for ephemeral)
+- `METRICS_HOST` (default `127.0.0.1`; the routes are unauthenticated)
+- `RELAY_PINNING_LIST_ALL=1` turns on the full `GET /pinning/databases` listing (off by default; lookups by `address` always work)
+- `RELAY_PINNING_SYNC`, `RELAY_PINNING_HAS_ENTRY`, `RELAY_IPFS_GATEWAY` = `off|false|0` switch those routes off (on by default); see `src/config/http-exposure-env.ts`
 - `METRICS_DISABLED=true|1`
 - `METRICS_HTTPS_ENABLED=true|1`: when set, after AutoTLS provisions a cert, also listen for HTTPS on `METRICS_HTTPS_PORT` with the same routes; clients must use a hostname under `*.<base36PeerId>.libp2p.direct` (see `GET /health` / `docs/docusaurus/docs/reference/http-api.md`).
 - `METRICS_HTTPS_PORT` (default `9443`)

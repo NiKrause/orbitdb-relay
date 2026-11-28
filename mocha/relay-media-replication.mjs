@@ -34,6 +34,7 @@ describe('relay media replication', function () {
       'RELAY_DISABLE_BOOTSTRAP',
       'RELAY_LISTEN_IPV4',
       'METRICS_PORT',
+      'RELAY_PINNING_LIST_ALL',
       'METRICS_DISABLED',
       'disableAutoTLS',
       'PUBSUB_TOPICS',
@@ -52,6 +53,7 @@ describe('relay media replication', function () {
     process.env.RELAY_LISTEN_IPV4 = '127.0.0.1'
     metricsPort = 21492 + Math.floor(Math.random() * 1000)
     process.env.METRICS_PORT = String(metricsPort)
+    process.env.RELAY_PINNING_LIST_ALL = '1'
     process.env.disableAutoTLS = '1'
     process.env.PUBSUB_TOPICS = 'relay.media.test._peer-discovery._p2p._pubsub'
 

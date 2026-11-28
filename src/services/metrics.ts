@@ -4,6 +4,7 @@ import client from 'prom-client'
 import { logger } from '@libp2p/logger'
 import { base36 } from 'multiformats/bases/base36'
 import { createPinningHttpRequestHandler } from '../http/pinning-http.js'
+import { httpListenHostFromEnv } from '../config/http-exposure-env.js'
 
 const log = logger('le-space:relay')
 
@@ -449,6 +450,9 @@ export class MetricsServer {
               log('Metrics HTTPS server failed to start:', err?.message || err)
               resolve(null)
             })
+            // All interfaces on purpose: this listener exists to be reached with
+            // the AutoTLS certificate's public name, and it is opt-in. The route
+            // switches (http-exposure-env.ts) still apply to it.
             server.listen(p, () => resolve(server))
           })
 
@@ -544,6 +548,9 @@ export class MetricsServer {
     this.ensureDefaultMetrics()
 
     const desiredPort = typeof port === 'string' ? Number(port) : port
+    // Loopback unless METRICS_HOST names another address: the routes are
+    // unauthenticated, so a proxy in front decides what reaches them.
+    const host = httpListenHostFromEnv()
 
     const createServer = () => http.createServer(this.createMetricsRequestListener())
 
@@ -560,7 +567,7 @@ export class MetricsServer {
           resolve(null)
         })
 
-        server.listen(p, () => resolve(server))
+        server.listen(p, host, () => resolve(server))
       })
 
     this.startPromise = listen(Number.isFinite(desiredPort) ? desiredPort : 9090).then((server) => {

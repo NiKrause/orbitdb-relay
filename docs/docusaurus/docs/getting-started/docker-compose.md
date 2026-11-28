@@ -25,6 +25,9 @@ services:
     environment:
       DATASTORE_PATH: /data
       METRICS_PORT: "9090"
+      # Inside a container the port is only reachable when bound to all interfaces.
+      # The HTTP routes are unauthenticated: publish 9090 only to a trusted network.
+      METRICS_HOST: "0.0.0.0"
       RELAY_TCP_PORT: "9091"
       RELAY_WS_PORT: "9092"
       RELAY_WEBRTC_PORT: "9093"

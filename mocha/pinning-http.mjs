@@ -216,4 +216,143 @@ describe('PinningHttp request handler', function () {
       await close(server)
     }
   })
+  describe('route switches and listen address', () => {
+    const ENV = ['RELAY_PINNING_LIST_ALL', 'RELAY_PINNING_SYNC', 'RELAY_PINNING_HAS_ENTRY', 'RELAY_IPFS_GATEWAY', 'METRICS_HOST']
+    let saved
+    beforeEach(() => {
+      saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]))
+      for (const k of ENV) delete process.env[k]
+    })
+    afterEach(() => {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    })
+
+    function recordingPinning() {
+      const calls = { getDatabases: [], syncDatabase: [], hasEntry: [], streamPinnedCid: [] }
+      return {
+        calls,
+        pinning: {
+          getStats: () => ({ ok: true }),
+          getDatabases: (filter) => {
+            calls.getDatabases.push(filter)
+            const all = [{ address: '/orbitdb/zdpuA' }, { address: '/orbitdb/zdpuB' }]
+            const databases = filter ? all.filter((d) => d.address === filter.address) : all
+            return { databases, total: databases.length }
+          },
+          syncDatabase: async (a) => {
+            calls.syncDatabase.push(a)
+            return { ok: true, extractedMediaCids: [], entryCount: 0, snapshotSource: 'db.all()', lastRecord: null }
+          },
+          hasEntry: async (a, h) => {
+            calls.hasEntry.push([a, h])
+            return { ok: true, hasEntry: true, entryCount: 1, source: 'log' }
+          },
+          streamPinnedCid: async (c) => {
+            calls.streamPinnedCid.push(c)
+            return { ok: false, status: 404, error: 'not pinned' }
+          },
+        },
+      }
+    }
+
+    async function withHandler(options, fn) {
+      const server = http.createServer(exports.createPinningHttpRequestHandler(options))
+      const addr = await listen(server)
+      try {
+        return await fn(`http://127.0.0.1:${addr.port}`)
+      } finally {
+        await close(server)
+      }
+    }
+
+    const post = (url, body) =>
+      fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+
+    it('does not serve the full database listing by default, in any spelling of "no filter"', async () => {
+      const { pinning, calls } = recordingPinning()
+      await withHandler({ pinning }, async (base) => {
+        for (const query of ['', '?address=', '?address=%20%20', '?address=%C2%A0', '?dbAddress=&address=', '?other=1']) {
+          const res = await fetch(`${base}/pinning/databases${query}`)
+          assert.equal(res.status, 404, `query ${JSON.stringify(query)}`)
+          assert.equal((await res.json()).code, 'route_disabled')
+        }
+        assert.equal(calls.getDatabases.length, 0, 'the listing must not even be computed')
+
+        const one = await fetch(`${base}/pinning/databases?address=%2Forbitdb%2FzdpuA`)
+        assert.equal(one.status, 200)
+        assert.deepEqual((await one.json()).databases.map((d) => d.address), ['/orbitdb/zdpuA'])
+        const viaDbAddress = await fetch(`${base}/pinning/databases?dbAddress=%2Forbitdb%2FzdpuB`)
+        assert.equal(viaDbAddress.status, 200)
+      })
+    })
+
+    it('serves the full listing when RELAY_PINNING_LIST_ALL or the routes option turns it on', async () => {
+      process.env.RELAY_PINNING_LIST_ALL = '1'
+      await withHandler({ pinning: recordingPinning().pinning }, async (base) => {
+        const res = await fetch(`${base}/pinning/databases`)
+        assert.equal(res.status, 200)
+        assert.equal((await res.json()).total, 2)
+      })
+      delete process.env.RELAY_PINNING_LIST_ALL
+      await withHandler({ pinning: recordingPinning().pinning, routes: { fullDatabaseListing: true } }, async (base) => {
+        assert.equal((await fetch(`${base}/pinning/databases`)).status, 200)
+      })
+    })
+
+    it('keeps sync, has-entry and /ipfs/ on by default and turns each off by environment', async () => {
+      const { pinning, calls } = recordingPinning()
+      await withHandler({ pinning }, async (base) => {
+        assert.equal((await post(`${base}/pinning/sync`, { dbAddress: '/orbitdb/zdpuA' })).status, 200)
+        assert.equal((await post(`${base}/pinning/has-entry`, { dbAddress: '/orbitdb/zdpuA', entryHash: 'zdpuE' })).status, 200)
+        await fetch(`${base}/ipfs/bafkqaaa`)
+      })
+      assert.equal(calls.syncDatabase.length, 1)
+      assert.equal(calls.hasEntry.length, 1)
+      assert.equal(calls.streamPinnedCid.length, 1)
+
+      process.env.RELAY_PINNING_SYNC = 'off'
+      process.env.RELAY_PINNING_HAS_ENTRY = 'false'
+      process.env.RELAY_IPFS_GATEWAY = '0'
+      const off = recordingPinning()
+      await withHandler({ pinning: off.pinning }, async (base) => {
+        for (const res of [
+          await post(`${base}/pinning/sync`, { dbAddress: '/orbitdb/zdpuA' }),
+          await post(`${base}/pinning/has-entry`, { dbAddress: '/orbitdb/zdpuA', entryHash: 'zdpuE' }),
+          await fetch(`${base}/ipfs/bafkqaaa`),
+        ]) {
+          assert.equal(res.status, 404)
+          assert.equal((await res.json()).code, 'route_disabled')
+        }
+        assert.equal((await fetch(`${base}/health`)).status, 200, 'health stays up')
+      })
+      assert.equal(off.calls.syncDatabase.length + off.calls.hasEntry.length + off.calls.streamPinnedCid.length, 0)
+    })
+
+    it('lets the routes option override the environment', async () => {
+      process.env.RELAY_PINNING_SYNC = 'off'
+      const { pinning, calls } = recordingPinning()
+      await withHandler({ pinning, routes: { sync: true, ipfsGateway: false } }, async (base) => {
+        assert.equal((await post(`${base}/pinning/sync`, { dbAddress: '/orbitdb/zdpuA' })).status, 200)
+        assert.equal((await fetch(`${base}/ipfs/bafkqaaa`)).status, 404)
+      })
+      assert.equal(calls.syncDatabase.length, 1)
+      assert.equal(calls.streamPinnedCid.length, 0)
+    })
+
+    it('listens on loopback by default, and where METRICS_HOST says', async () => {
+      const server = new exports.PinningHttpServer({ port: 0 })
+      const srv = await server.start()
+      try {
+        assert.equal(srv.address().address, '127.0.0.1')
+      } finally {
+        await server.stop()
+      }
+      assert.equal(exports.httpListenHostFromEnv(), '127.0.0.1')
+      process.env.METRICS_HOST = '0.0.0.0'
+      assert.equal(exports.httpListenHostFromEnv(), '0.0.0.0')
+    })
+  })
 })

@@ -34,3 +34,9 @@ export {
   loadAccessControllers,
   parseAccessControllerSpecifiers,
 } from './access/configured-access-controllers.js'
+export {
+  DEFAULT_HTTP_HOST,
+  httpListenHostFromEnv,
+  httpRouteSwitchesFromEnv,
+  type HttpRouteSwitches,
+} from './config/http-exposure-env.js'
