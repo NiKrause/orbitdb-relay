@@ -121,6 +121,38 @@ export function isLoopbackSocket(remoteAddress: string | undefined): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr.startsWith('127.')
 }
 
+/**
+ * Whether a request came from this machine *itself*, and not through a proxy
+ * running on it.
+ *
+ * A loopback socket is not on its own evidence of a local caller. The relay is
+ * deployed behind a Caddy on the same host (relay-button's image proxies
+ * `/metrics` and `/pinning/*` to 127.0.0.1), so every caller on the internet
+ * arrives on a loopback socket. Trusting the socket alone handed those routes
+ * to everybody.
+ *
+ * `X-Forwarded-For` settles it, and in the one direction that is safe: a proxy
+ * sets it when it forwards, so its presence means the request was forwarded and
+ * is therefore *not* this machine. A caller can add the header but not remove
+ * the one a proxy adds, and adding it only ever takes privilege away. Note the
+ * asymmetry with `clientIp()` in `src/services/client-limits.ts`, which reads
+ * the header's *value* to name the client: a value can be forged, its presence
+ * cannot be erased, so only the presence may decide authorization.
+ *
+ * An operator with a shell on the box (`curl localhost:9090/pinning/stats`)
+ * sends no such header and still counts as local. A proxy that is meant to pass
+ * operator routes needs `RELAY_OPERATOR_TOKEN` and should inject the
+ * `Authorization` header itself.
+ */
+export function isLocalCaller(
+  remoteAddress: string | undefined,
+  forwardedFor: string | string[] | undefined,
+): boolean {
+  if (!isLoopbackSocket(remoteAddress)) return false
+  const header = Array.isArray(forwardedFor) ? forwardedFor.join(',') : String(forwardedFor ?? '')
+  return header.trim() === ''
+}
+
 /** Compare two secrets without leaking their contents or their length through timing. */
 function secretsMatch(presented: string, expected: string): boolean {
   // Hashing first makes both sides a fixed 32 bytes, so timingSafeEqual never
@@ -146,18 +178,18 @@ export type AuthDecision =
  * Decide whether one request may have one route.
  *
  * @param routeClass the class from {@link routeClassOf}
- * @param req the request's socket address and `authorization` header
+ * @param req the request's socket address, `x-forwarded-for` and `authorization` headers
  * @param config the gate's configuration, from {@link operatorAuthFromEnv}
  * @returns an allow, or the status and code to answer with
  */
 export function authorizeRoute(
   routeClass: RouteClass,
-  req: { remoteAddress?: string; authorization?: string | string[] },
+  req: { remoteAddress?: string; authorization?: string | string[]; forwardedFor?: string | string[] },
   config: OperatorAuthConfig,
 ): AuthDecision {
   if (routeClass === 'public' || routeClass === 'app') return { allowed: true }
 
-  const local = isLoopbackSocket(req.remoteAddress)
+  const local = isLocalCaller(req.remoteAddress, req.forwardedFor)
 
   if (config.token == null) {
     if (local) return { allowed: true }

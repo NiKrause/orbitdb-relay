@@ -534,7 +534,11 @@ export class MetricsServer {
           // the operator gate has to be applied here too.
           const decision = authorizeRoute(
             routeClassOf(pathname),
-            { remoteAddress: req.socket?.remoteAddress, authorization: req.headers.authorization },
+            {
+              remoteAddress: req.socket?.remoteAddress,
+              authorization: req.headers.authorization,
+              forwardedFor: req.headers['x-forwarded-for'],
+            },
             operatorAuth,
           )
           if (!decision.allowed) {

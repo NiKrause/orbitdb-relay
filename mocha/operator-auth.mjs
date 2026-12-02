@@ -142,6 +142,48 @@ describe('Operator route gate', function () {
       assert.equal(denied.allowed, false)
       assert.equal(denied.code, 'operator_route_local_only')
     })
+
+    it('does not count a forwarded request as local, however it arrives', () => {
+      const { isLocalCaller } = exports
+      // An operator with a shell on the box.
+      assert.equal(isLocalCaller('127.0.0.1', undefined), true)
+      assert.equal(isLocalCaller('::1', ''), true)
+      assert.equal(isLocalCaller('127.0.0.1', '   '), true)
+      // Caddy on the same host, forwarding somebody from the internet.
+      assert.equal(isLocalCaller('127.0.0.1', '203.0.113.7'), false)
+      assert.equal(isLocalCaller('::1', ['203.0.113.7', '198.51.100.4']), false)
+      // A forwarded-for on a remote socket was never local either way.
+      assert.equal(isLocalCaller('203.0.113.7', '127.0.0.1'), false)
+    })
+
+    it('refuses an operator route forwarded by a proxy on this machine', () => {
+      // relay-button's image proxies /metrics and /pinning/* through a Caddy on
+      // the relay's own host, so the socket is loopback for every caller on the
+      // internet. Before this, the loopback default served them all.
+      const forwarded = { remoteAddress: '127.0.0.1', forwardedFor: '203.0.113.7' }
+
+      const noToken = exports.authorizeRoute('operator-read', forwarded, { token: null, trustLoopback: true })
+      assert.equal(noToken.allowed, false)
+      assert.equal(noToken.code, 'operator_route_local_only')
+
+      // With a token set, trustLoopback cannot exempt a forwarded request.
+      const withToken = exports.authorizeRoute('operator-read', forwarded, {
+        token: 'shibboleth',
+        trustLoopback: true,
+      })
+      assert.equal(withToken.allowed, false)
+      assert.equal(withToken.status, 401)
+
+      // The proxy may still pass the token on the caller's behalf.
+      assert.deepEqual(
+        exports.authorizeRoute(
+          'operator-read',
+          { ...forwarded, authorization: 'Bearer shibboleth' },
+          { token: 'shibboleth', trustLoopback: true },
+        ),
+        { allowed: true },
+      )
+    })
   })
 
   describe('over HTTP', () => {
@@ -212,6 +254,39 @@ describe('Operator route gate', function () {
         const listing = await fetch(`${base}/pinning/databases`)
         assert.equal(listing.status, 401)
         assert.equal((await listing.json()).code, 'operator_auth_required')
+      } finally {
+        await close(server)
+      }
+    })
+
+    it('refuses a proxied operator route over a real loopback socket', async () => {
+      // The no-token default. The socket is genuinely 127.0.0.1 here, as it is
+      // for every request Caddy forwards on the Aleph VM.
+      const handler = exports.createPinningHttpRequestHandler({
+        pinning,
+        operatorAuth: { token: null, trustLoopback: true },
+      })
+      const server = http.createServer(handler)
+      const addr = await listen(server)
+      const base = `http://127.0.0.1:${addr.port}`
+
+      try {
+        const direct = await fetch(`${base}/pinning/stats`)
+        assert.equal(direct.status, 200, 'an operator on the box still reads it')
+
+        const proxied = await fetch(`${base}/pinning/stats`, {
+          headers: { 'X-Forwarded-For': '203.0.113.7' },
+        })
+        assert.equal(proxied.status, 403)
+        assert.equal((await proxied.json()).code, 'operator_route_local_only')
+
+        // App routes are unaffected: they are open by class, proxy or not.
+        const app = await fetch(`${base}/pinning/has-entry`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.7' },
+          body: JSON.stringify({ dbAddress: '/orbitdb/missing', entryHash: 'zdpu' }),
+        })
+        assert.notEqual(app.status, 403)
       } finally {
         await close(server)
       }
