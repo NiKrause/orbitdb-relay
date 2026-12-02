@@ -118,14 +118,17 @@ describe('passkey identity proofs through the relay (provider 0.14.0)', function
       assert.equal(await relayIdentities.verifyIdentity(after), true)
       assert.equal(await relayIdentities.verifyIdentity(before), true)
 
-      // OrbitDB's own cache, keyed by `signatures.id`, refuses the second document
-      // (orbitdb/orbitdb#1258); the relay's identities are wrapped against that.
+      // Up to 4.0.1, OrbitDB's own cache was keyed by `signatures.id` and refused
+      // the second document (orbitdb/orbitdb#1258), which is why the relay's
+      // identities are wrapped. From 4.0.2 it is keyed by the identity's hash, so
+      // plain identities verify both as well.
       const plain = await Identities({
         keystore: await KeyStore({ storage: await MemoryStorage() }),
         storage: await MemoryStorage(),
       })
       assert.equal(await plain.verifyIdentity(before), true)
-      assert.equal(await plain.verifyIdentity(after), false)
+      assert.equal(await plain.verifyIdentity(after), true)
+      assert.equal(await plain.verifyIdentity(before), true)
     })
 
     it('refuse a proof that another passkey made, in either format', async () => {

@@ -49,10 +49,10 @@ importers:
         version: 2.0.2
       '@le-space/orbitdb-access-controller-decontact':
         specifier: ^0.1.0
-        version: 0.1.0(@orbitdb/core@4.0.0)
+        version: 0.1.0(@orbitdb/core@4.0.2)
       '@le-space/orbitdb-identity-provider-webauthn-did':
         specifier: ^0.14.0
-        version: 0.14.0(@orbitdb/core@4.0.0)
+        version: 0.14.0(@orbitdb/core@4.0.2)
       '@libp2p/autonat':
         specifier: ^3.0.24
         version: 3.0.24
@@ -117,8 +117,8 @@ importers:
         specifier: ^1.7.0
         version: 1.8.0
       '@orbitdb/core':
-        specifier: ^4.0.0
-        version: 4.0.0
+        specifier: ^4.0.2
+        version: 4.0.2
       '@orbitdb/identity-provider-did':
         specifier: ^1.0.2
         version: 1.0.2
@@ -813,8 +813,8 @@ packages:
     resolution: {integrity: sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q==}
     engines: {node: '>=8.0.0'}
 
-  '@orbitdb/core@4.0.0':
-    resolution: {integrity: sha512-JPnoVzNYxJ8XxjXVzkuVOK/eLzz5xGzRHhPJaUdDhWwBDqvQkpks7bxL4qiA+HswN7EgyC6u20WIt62fRU9wDg==}
+  '@orbitdb/core@4.0.2':
+    resolution: {integrity: sha512-pR6/YIV+LgeI9TCW7Kf6bvQyZjsya0M/0FqiCfaYQrKG6mla0C1IFRkOTx8zFr0ZszP92uaOYg6NrhLLZau6/g==}
     engines: {node: '>=22.0.0'}
 
   '@orbitdb/identity-provider-did@1.0.2':
@@ -2441,6 +2441,10 @@ packages:
     resolution: {integrity: sha512-LaNjtRWUBY++zB5nE/NwcaoMylSPk+S+ZHNB1TzdbMJMny6dynpAGt7X/tl/QYq3TIeE6nxHppbo2LGymrG5Pw==}
     engines: {node: '>=10'}
 
+  p-queue@10.0.0:
+    resolution: {integrity: sha512-P2wrCri3bhGLPo3kX7qYVXbo/5GvaVATU0DpO24CbeT53Y4z35t8JUWku04ERpXHUYB5rPMi3TkWE3fmJgx5rA==}
+    engines: {node: '>=22'}
+
   p-queue@8.1.1:
     resolution: {integrity: sha512-aNZ+VfjobsWryoiPnEApGGmf5WmNsCo9xu8dfaYamG5qaLP7ClhLN6NgsFe6SwJ2UbLEBK5dv9x8Mn5+RVhMWQ==}
     engines: {node: '>=18'}
@@ -3815,21 +3819,21 @@ snapshots:
     dependencies:
       iso-base: '@le-space/iso-base@4.3.0'
 
-  '@le-space/orbitdb-access-controller-decontact@0.1.0(@orbitdb/core@4.0.0)':
+  '@le-space/orbitdb-access-controller-decontact@0.1.0(@orbitdb/core@4.0.2)':
     dependencies:
       '@ipld/dag-cbor': 9.2.6
       '@libp2p/crypto': 5.1.22
-      '@orbitdb/core': 4.0.0
+      '@orbitdb/core': 4.0.2
       multiformats: 14.0.7
 
-  '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.0)':
+  '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.2)':
     dependencies:
       '@ipld/dag-cbor': 10.0.1
       '@ipld/dag-ucan': 3.4.5
       '@le-space/ucanto-principal': 9.1.2
       '@libp2p/crypto': 5.1.22
       '@libp2p/logger': 6.2.11
-      '@orbitdb/core': 4.0.0
+      '@orbitdb/core': 4.0.2
       '@simplewebauthn/browser': 13.3.0
       cbor-web: 9.0.2
       iso-base: '@le-space/iso-base@4.3.0'
@@ -4467,7 +4471,7 @@ snapshots:
 
   '@opentelemetry/api@1.9.1': {}
 
-  '@orbitdb/core@4.0.0':
+  '@orbitdb/core@4.0.2':
     dependencies:
       '@ipld/dag-cbor': 9.2.6
       '@libp2p/crypto': 5.1.22
@@ -4476,9 +4480,9 @@ snapshots:
       level: 10.0.0
       lru: 3.1.0
       multiformats: 13.4.2
-      p-queue: 8.1.1
+      p-queue: 10.0.0
       timeout-abort-controller: 3.0.0
-      uint8arrays: 5.1.0
+      uint8arrays: 6.1.1
 
   '@orbitdb/identity-provider-did@1.0.2':
     dependencies:
@@ -6481,6 +6485,8 @@ snapshots:
   p-locate@5.0.0:
     dependencies:
       p-limit: 3.1.0
+
+  p-queue@10.0.0: {}
 
   p-queue@8.1.1:
     dependencies:

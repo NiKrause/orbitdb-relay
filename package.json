@@ -91,7 +91,7 @@
     "@libp2p/websockets": "^10.1.17",
     "@multiformats/multiaddr": "^13.0.3",
     "@multiformats/multiaddr-matcher": "^1.7.0",
-    "@orbitdb/core": "^4.0.0",
+    "@orbitdb/core": "^4.0.2",
     "@orbitdb/identity-provider-did": "^1.0.2",
     "blockstore-level": "^4.0.1",
     "datastore-level": "^13.0.1",

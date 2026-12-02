@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### OrbitDB 4.0.2
+- `@orbitdb/core` goes from `^4.0.0` to `^4.0.2`. Entries the relay replicates and pins are verified by 4.0.2.
+- 4.0.2 brings along what 4.0.1 changed in OrbitDB's own dependencies, among them `p-queue` 10, which needs Node 22 or later, as the relay already does.
+- OrbitDB's verified-identity cache is keyed by the identity's hash from 4.0.2 on, so two identity documents of one passkey verify with plain OrbitDB too (orbitdb/orbitdb#1258). The relay keeps wrapping its identities with `withoutStaleIdentityCache`, which is now redundant but harmless; `mocha/webauthn-identity-proofs.mjs` checks the plain case as well.
+
 ### Security: HTTP API exposure
 - The plain HTTP server (`METRICS_PORT`) now binds to `127.0.0.1` by default. Set `METRICS_HOST` (for example `0.0.0.0` in a container) to listen elsewhere; the Docker Compose example does.
 - The full database listing (`GET /pinning/databases` without an `address`/`dbAddress` filter) is off by default and answers `404 route_disabled`; `RELAY_PINNING_LIST_ALL=1` turns it on. Lookups of one address are unchanged.
