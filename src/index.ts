@@ -40,3 +40,12 @@ export {
   httpRouteSwitchesFromEnv,
   type HttpRouteSwitches,
 } from './config/http-exposure-env.js'
+export type {
+  DatabaseInventoryRecord,
+  InventoryOrigin,
+  InventoryPage,
+  InventorySummary,
+  MediaInventoryRecord,
+  StorageInventoryInit,
+} from './services/storage-inventory.js'
+export { StorageInventory } from './services/storage-inventory.js'
