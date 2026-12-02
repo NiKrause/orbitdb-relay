@@ -5,6 +5,13 @@ import { logger } from '@libp2p/logger'
 import { base36 } from 'multiformats/bases/base36'
 import { createPinningHttpRequestHandler } from '../http/pinning-http.js'
 import { httpListenHostFromEnv } from '../config/http-exposure-env.js'
+import {
+  type OperatorAuthConfig,
+  authorizeRoute,
+  describeOperatorAuth,
+  operatorAuthFromEnv,
+  routeClassOf,
+} from '../config/operator-auth-env.js'
 
 const log = logger('le-space:relay')
 
@@ -436,7 +443,10 @@ export class MetricsServer {
           return
         }
 
-        const handler = this.createMetricsRequestListener()
+        // Same routes over HTTPS, so the same gate. This listener is reachable
+        // from outside by design (AutoTLS), which is exactly the case the
+        // loopback default is there to cover.
+        const handler = this.createMetricsRequestListener(operatorAuthFromEnv())
 
         const listen = (p: number): Promise<https.Server | null> =>
           new Promise((resolve) => {
@@ -472,9 +482,10 @@ export class MetricsServer {
       })
   }
 
-  private createMetricsRequestListener() {
+  private createMetricsRequestListener(operatorAuth: OperatorAuthConfig) {
     const corsConfig = readCorsOriginConfig()
     const pinningHandler = createPinningHttpRequestHandler({
+      operatorAuth,
       getLibp2p: () => this.getLibp2p(),
       pinning: this.options.pinning,
       getHelia: this.options.getHelia,
@@ -519,6 +530,20 @@ export class MetricsServer {
         }
 
         if (pathname === '/metrics') {
+          // `/metrics` is served here rather than by the pinning handler, so
+          // the operator gate has to be applied here too.
+          const decision = authorizeRoute(
+            routeClassOf(pathname),
+            { remoteAddress: req.socket?.remoteAddress, authorization: req.headers.authorization },
+            operatorAuth,
+          )
+          if (!decision.allowed) {
+            if (decision.challenge) res.setHeader('WWW-Authenticate', 'Bearer realm="orbitdb-relay"')
+            res.statusCode = decision.status
+            res.setHeader('Content-Type', 'application/json')
+            res.end(JSON.stringify({ ok: false, code: decision.code, error: decision.message }))
+            return
+          }
           res.setHeader('Content-Type', client.register.contentType)
           res.end(await this.getMetrics())
           return
@@ -552,7 +577,10 @@ export class MetricsServer {
     // unauthenticated, so a proxy in front decides what reaches them.
     const host = httpListenHostFromEnv()
 
-    const createServer = () => http.createServer(this.createMetricsRequestListener())
+    // Read once: the startup log below must describe the gate that is actually
+    // enforced, and an EADDRINUSE retry recreates the listener.
+    const operatorAuth = operatorAuthFromEnv()
+    const createServer = () => http.createServer(this.createMetricsRequestListener(operatorAuth))
 
     const listen = (p: number): Promise<http.Server | null> =>
       new Promise((resolve) => {
@@ -573,6 +601,9 @@ export class MetricsServer {
     this.startPromise = listen(Number.isFinite(desiredPort) ? desiredPort : 9090).then((server) => {
       this.server = server
       this.startPromise = null
+      // The gate's state belongs in the log: which routes answer whom is not
+      // visible from the outside, and getting it wrong publishes the inventory.
+      log(describeOperatorAuth(operatorAuth))
       return server
     })
 

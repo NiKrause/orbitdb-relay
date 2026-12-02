@@ -40,3 +40,11 @@ export {
   httpRouteSwitchesFromEnv,
   type HttpRouteSwitches,
 } from './config/http-exposure-env.js'
+export type { RouteClass, RouteClassContext, OperatorAuthConfig, AuthDecision } from './config/operator-auth-env.js'
+export {
+  authorizeRoute,
+  describeOperatorAuth,
+  isLoopbackSocket,
+  operatorAuthFromEnv,
+  routeClassOf,
+} from './config/operator-auth-env.js'
