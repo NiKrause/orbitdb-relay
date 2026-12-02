@@ -48,3 +48,12 @@ export {
   operatorAuthFromEnv,
   routeClassOf,
 } from './config/operator-auth-env.js'
+export type {
+  DatabaseInventoryRecord,
+  InventoryOrigin,
+  InventoryPage,
+  InventorySummary,
+  MediaInventoryRecord,
+  StorageInventoryInit,
+} from './services/storage-inventory.js'
+export { StorageInventory } from './services/storage-inventory.js'

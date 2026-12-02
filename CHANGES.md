@@ -1,5 +1,27 @@
 # Changes
 
+## Unreleased
+
+### Security: an operator gate on the routes that report what the relay holds
+- HTTP routes now have **classes** (`src/config/operator-auth-env.ts`): `public` (`/health`, `/multiaddrs`), `app` (`/pinning/sync`, `/pinning/has-entry`, `/ipfs/…`, and `/pinning/databases?address=…`), `operator-read` (`/metrics`, `/pinning/stats`, the unfiltered `/pinning/databases`) and `operator-write` (`/admin/…`, none yet). An unrecognised path is `operator-read`, so a route added later cannot become public by being forgotten.
+- Operator routes answer **local callers only** while no token is set, which needs no configuration for a single-host deployment: a local Prometheus scrape and an operator `curl` both arrive on loopback. `RELAY_OPERATOR_TOKEN` requires `Authorization: Bearer …` from everybody instead; with `RELAY_OPERATOR_TRUST_LOOPBACK=1`, from remote callers only. The relay logs which of the three states it is in at startup.
+- Refusals: `401 operator_auth_required` with a `WWW-Authenticate` header, `403 operator_auth_invalid`, `403 operator_route_local_only`. A switched-off route still answers `404 route_disabled` first, so it looks absent to everybody.
+- "Local" is the TCP peer address; `X-Forwarded-For` is ignored here, unlike in the per-client limiter, so no client can claim to be local by sending a header. A reverse proxy on the same host therefore counts as local: a proxied relay needs a token, not just the default.
+- `/multiaddrs` stays public. It is how `relay-button` and the deploy probes find where a relay is reachable, and the addresses are already announced over identify and published to Aleph.
+- `app` routes are untouched, so existing clients keep working; admission control for them is #11 Phase 2.
+- Coverage in `mocha/operator-auth.mjs` (21 cases): the class table, the three configuration states, the refusal contract over a real socket, and that a forwarded-for header cannot buy access.
+- First step of `docs/internal/implementation-plan-storage-inventory-and-retention.md`; refs #11.
+
+### A restart-proof inventory of what the relay holds
+- New `src/services/storage-inventory.ts`: a record per database the relay has worked for (address, first seen, last access, origin, entry count, media count) and per media CID (first seen, pinned at, which database referenced it), kept in the existing LevelDB datastore under `/le-space/relay/inventory/...`.
+- Why this before any retention rule: the relay pins everything and releases nothing. `@orbitdb/core` pins entries (`database.js:100`) and manifests (`manifest-store.js:20`) by default, its `del()` and `clear()` are empty functions, there is no `pins.rm` in either codebase, and `helia.gc()` collects only *unpinned* blocks. Before that can be given a rule, the relay has to be able to say what it holds — and `pinnedDatabasesByAddress`/`pinnedImageCids` are a sync history of the current process that vanishes on restart.
+- It **records only**: no deletion, no unpinning, no quota, no enforcement. It also records only databases the relay actually works for, never every `/orbitdb/` topic it observes — pubsub sightings are untrusted input, and a record per sighting would be the unbounded growth this is meant to measure.
+- Reads come from an in-memory cache. Writes are coalesced and flushed every 5 s, and on shutdown before the relay closes the datastore; `lastAccessAt` changes on every sync, so writing it through would make the inventory the relay's busiest disk user. A failed flush keeps the records pending for the next pass instead of losing them, and an unreadable record on disk is skipped with a log line rather than stopping startup.
+- `origin` is first-write-wins: `POST /pinning/sync` records the address before syncing it, so an explicit request keeps its own origin and anything else reaching a sync proof is attributed to passive `pubsub` discovery.
+- `DatabaseService.inventory` is optional, so embedders constructing a `DatabaseService` directly are unaffected.
+- Coverage: `mocha/storage-inventory.mjs` (14 cases — first-seen versus last-access, origin precedence, an empty scan not erasing a positive entry count, one key per address including slashes, skipping a corrupt record, retrying a failed write, pagination) and `mocha/storage-inventory-wiring.mjs` (a running relay records a pubsub-discovered database and its pinned media, and still knows both after a restart; checked to fail when the wiring is removed).
+- Step S2 of `docs/internal/implementation-plan-storage-inventory-and-retention.md`; refs #11.
+
 ## v0.11.2
 
 The security release for the relay's HTTP API ([GHSA-jm66-q5wm-qf72](https://github.com/NiKrause/orbitdb-relay/security/advisories/GHSA-jm66-q5wm-qf72)), and the move to `@orbitdb/core` 4.0.2.
@@ -13,16 +35,6 @@ The security release for the relay's HTTP API ([GHSA-jm66-q5wm-qf72](https://git
 - The plain HTTP server (`METRICS_PORT`) now binds to `127.0.0.1` by default. Set `METRICS_HOST` (for example `0.0.0.0` in a container) to listen elsewhere; the Docker Compose example does.
 - The full database listing (`GET /pinning/databases` without an `address`/`dbAddress` filter) is off by default and answers `404 route_disabled`; `RELAY_PINNING_LIST_ALL=1` turns it on. Lookups of one address are unchanged.
 - `POST /pinning/sync`, `POST /pinning/has-entry` and `GET /ipfs/…` can each be switched off (`RELAY_PINNING_SYNC`, `RELAY_PINNING_HAS_ENTRY`, `RELAY_IPFS_GATEWAY`); embedded consumers pass the same switches as the `routes` option.
-
-### Security: an operator gate on the routes that report what the relay holds
-- HTTP routes now have **classes** (`src/config/operator-auth-env.ts`): `public` (`/health`, `/multiaddrs`), `app` (`/pinning/sync`, `/pinning/has-entry`, `/ipfs/…`, and `/pinning/databases?address=…`), `operator-read` (`/metrics`, `/pinning/stats`, the unfiltered `/pinning/databases`) and `operator-write` (`/admin/…`, none yet). An unrecognised path is `operator-read`, so a route added later cannot become public by being forgotten.
-- Operator routes answer **local callers only** while no token is set, which needs no configuration for a single-host deployment: a local Prometheus scrape and an operator `curl` both arrive on loopback. `RELAY_OPERATOR_TOKEN` requires `Authorization: Bearer …` from everybody instead; with `RELAY_OPERATOR_TRUST_LOOPBACK=1`, from remote callers only. The relay logs which of the three states it is in at startup.
-- Refusals: `401 operator_auth_required` with a `WWW-Authenticate` header, `403 operator_auth_invalid`, `403 operator_route_local_only`. A switched-off route still answers `404 route_disabled` first, so it looks absent to everybody.
-- "Local" is the TCP peer address; `X-Forwarded-For` is ignored here, unlike in the per-client limiter, so no client can claim to be local by sending a header. A reverse proxy on the same host therefore counts as local: a proxied relay needs a token, not just the default.
-- `/multiaddrs` stays public. It is how `relay-button` and the deploy probes find where a relay is reachable, and the addresses are already announced over identify and published to Aleph.
-- `app` routes are untouched, so existing clients keep working; admission control for them is #11 Phase 2.
-- Coverage in `mocha/operator-auth.mjs` (21 cases): the class table, the three configuration states, the refusal contract over a real socket, and that a forwarded-for header cannot buy access.
-- First step of `docs/internal/implementation-plan-storage-inventory-and-retention.md`; refs #11.
 
 ## v0.11.1
 

@@ -102,6 +102,7 @@ import {
 } from "./metrics.js";
 import { syncLog, logSyncStats } from "../utils/logger.js";
 import { loggingConfig } from "../config/logging.js";
+import type { StorageInventory } from "./storage-inventory.js";
 import IPFSAccessController from "../access/ipfs-access-controller.js";
 import DelegatedTodoAccessController from "../access/delegated-todo-access-controller.js";
 import DeferredOrbitDBAccessController from "../access/deferred-orbitdb-access-controller.js";
@@ -314,6 +315,14 @@ export class DatabaseService {
   pinningSyncOperations: number;
   pinningFailedSyncs: number;
   pinnedDatabasesByAddress: Map<string, PinnedDatabaseRecord>;
+  /**
+   * The restart-proof record of what this relay holds, when one is attached.
+   *
+   * The maps above stay the hot path; this is the durable copy. Optional so an
+   * embedder that builds a DatabaseService directly, and every existing test,
+   * keeps working without one.
+   */
+  inventory: StorageInventory | null;
   knownDatabasesByAddress: Set<string>;
   /** Manifest `name` by OrbitDB address (for logs / pubsub). */
   orbitDbNameByAddress: Map<string, string>;
@@ -345,6 +354,7 @@ export class DatabaseService {
     this.pinningSyncOperations = 0;
     this.pinningFailedSyncs = 0;
     this.pinnedDatabasesByAddress = new Map();
+    this.inventory = null;
     this.knownDatabasesByAddress = new Set();
     this.orbitDbNameByAddress = new Map();
     this.knownDatabasePeers = new Map();
@@ -629,6 +639,14 @@ export class DatabaseService {
     const shouldKeepExistingPositiveProof =
       (existingPinned?.entryCount ?? 0) > 0 &&
       (snapshot.entryCount == null || snapshot.entryCount === 0);
+    // `origin` is first-write-wins, so an explicit caller that recorded the
+    // database before its first sync (POST /pinning/sync) keeps its own
+    // origin; everything that reaches a proof without one got here through
+    // passive pubsub discovery.
+    this.inventory?.recordDatabase(dbAddress, {
+      origin: "pubsub",
+      entryCount: snapshot.entryCount,
+    });
     this.pinnedDatabasesByAddress.set(
       dbAddress,
       shouldKeepExistingPositiveProof
@@ -951,6 +969,9 @@ export class DatabaseService {
         return { databases: [], total: 0 };
       },
       syncDatabase: async (dbAddress: string) => {
+        // Recorded before the sync runs, so this address is attributed to the
+        // request rather than to the pubsub traffic the sync then produces.
+        this.inventory?.recordDatabase(dbAddress, { origin: "pinning-sync" });
         try {
           let r = await this.syncAllOrbitDBRecordsWithResult(dbAddress, {
             requireFresh: true,
@@ -2133,11 +2154,13 @@ export class DatabaseService {
       }
 
       this.queuedImageCids.add(imageCid);
+      this.inventory?.recordMedia(imageCid, { dbAddress });
       this.pinQueue
         .add(async () => {
           try {
             await this.pinImageCid(imageCid, { dbAddress, sources });
             this.pinnedImageCids.add(imageCid);
+            this.inventory?.recordMedia(imageCid, { dbAddress, pinned: true });
           } catch (err: any) {
             syncLog(
               "Media pin failed: db=%s cid=%s sources=%o error=%s",

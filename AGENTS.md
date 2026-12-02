@@ -126,7 +126,18 @@ Important caveat for agents:
 - The handlers pass `msg.topic` / `subscription.topic` directly to `orbitdb.open()`.
 - This assumes the pubsub topic string is a valid OrbitDB address (or that OrbitDB can open it as-is). If you change pubsub topic conventions, you likely need a mapping layer.
 
-### 5. Prometheus metrics endpoint
+### 5. Storage inventory (what the relay holds)
+
+`src/services/storage-inventory.ts` keeps a restart-proof record of the databases the relay has worked for and the media CIDs it has pinned, in the same LevelDB datastore as the peer key (`/le-space/relay/inventory/...`).
+
+- `pinnedDatabasesByAddress` and `pinnedImageCids` in `DatabaseService` remain the hot path; the inventory is the durable copy. It is created in `OrbitdbReplicationService.afterStart()` from `init.datastore`, loaded before the replication handlers are wired, and flushed in `beforeStop()` before the relay closes the datastore.
+- Reads come from an in-memory cache. Writes are coalesced and flushed every 5 s (`flushIntervalMs: 0` writes on `flush()` only, which is what the tests use), because `lastAccessAt` changes on every sync and writing it through would make the inventory the relay's busiest disk user. A failed flush puts the records back so the next pass retries.
+- `origin` is **first-write-wins**: `POST /pinning/sync` records the address before syncing it, so an explicit request keeps its own origin, and anything reaching a sync proof without one is attributed to passive `pubsub` discovery. `heads-protocol` and `configured` are not produced yet (see the type's docs for why).
+- It records **only databases the relay actually works for**, never every `/orbitdb/` topic it observes. Pubsub sightings are untrusted input; a record per sighting would be the unbounded growth #11 is about.
+- It does not delete, unpin or enforce anything. Quotas are #11 Phase 2, unpin/GC are Phase 3-4; the plan is `docs/internal/implementation-plan-storage-inventory-and-retention.md`.
+- `DatabaseService.inventory` is optional (`null`), so an embedder constructing a `DatabaseService` directly, and the existing tests, work without one.
+
+### 6. Prometheus metrics endpoint
 
 Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 

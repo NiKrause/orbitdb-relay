@@ -21,6 +21,7 @@ import {
   getOrbitdbTopicSyncMaxCooldownMs,
   getOrbitdbTopicSyncTimeoutMs,
 } from "../config/orbitdb-sync-env.js";
+import { StorageInventory } from "./storage-inventory.js";
 import type { PinningHttpHandlers } from "./metrics.js";
 import { DatabaseService } from "./database.js";
 import type { AccessControllerModule } from "../access/configured-access-controllers.js";
@@ -736,6 +737,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
   private libp2p: Libp2pFacade | null;
   private ipfsInstance: any | null;
   private databaseService: DatabaseService | null;
+  private inventory: StorageInventory | null;
   private cleanupSyncHandlers: (() => Promise<void>) | null;
   private syncQueueStats: (() => OrbitdbSyncQueueStats) | null;
   private cleanupRegistrarHooks: (() => void) | null;
@@ -747,6 +749,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     this.libp2p = null;
     this.ipfsInstance = null;
     this.databaseService = null;
+    this.inventory = null;
     this.cleanupSyncHandlers = null;
     this.syncQueueStats = null;
     this.cleanupRegistrarHooks = null;
@@ -762,6 +765,22 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     const ipfs = await createHeliaWithLibp2p(libp2p, this.init).start();
     const databaseService = new DatabaseService();
 
+    // The restart-proof record of what this relay holds. Loaded before the
+    // replication handlers are wired, so the first sync after a restart
+    // already lands on a populated inventory rather than re-dating records
+    // the relay has held for weeks.
+    const inventory = new StorageInventory({ datastore: this.init.datastore });
+    try {
+      await inventory.load();
+    } catch (error) {
+      // Bookkeeping must not stop the relay from starting.
+      syncLog(
+        "Storage inventory unavailable, continuing without it: %s",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    databaseService.inventory = inventory;
+
     try {
       await databaseService.initialize(ipfs as any, this.init.orbitdbDirectory, this.init.accessControllers);
       const cleanupRegistrarHooks = installOnDemandOrbitdbHeadsSupport(
@@ -776,6 +795,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       this.libp2p = libp2p;
       this.ipfsInstance = ipfs;
       this.databaseService = databaseService;
+      this.inventory = inventory;
       this.cleanupSyncHandlers = replicationHandlers.cleanup;
       this.syncQueueStats = replicationHandlers.getQueueStats;
       this.cleanupRegistrarHooks = cleanupRegistrarHooks;
@@ -810,12 +830,14 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     const cleanupRegistrarHooks = this.cleanupRegistrarHooks;
     const databaseService = this.databaseService;
     const ipfs = this.ipfsInstance;
+    const inventory = this.inventory;
 
     this.started = false;
     this.cleanupSyncHandlers = null;
     this.syncQueueStats = null;
     this.cleanupRegistrarHooks = null;
     this.databaseService = null;
+    this.inventory = null;
     this.ipfsInstance = null;
     this.libp2p = null;
 
@@ -835,6 +857,14 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
     try {
       await databaseService?.stop();
+    } catch {
+      // ignore cleanup failures
+    }
+
+    // After the service stopped writing to it, and before the relay closes the
+    // datastore underneath it.
+    try {
+      await inventory?.stop();
     } catch {
       // ignore cleanup failures
     }
