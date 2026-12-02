@@ -12,6 +12,12 @@ import {
   type HttpRouteSwitches,
   httpRouteSwitchesFromEnv,
 } from '../config/http-exposure-env.js'
+import {
+  type OperatorAuthConfig,
+  authorizeRoute,
+  operatorAuthFromEnv,
+  routeClassOf,
+} from '../config/operator-auth-env.js'
 import type { PinningHttpHandlers } from '../services/metrics.js'
 import {
   enrichBrowserTransportCerthash,
@@ -58,6 +64,8 @@ export type PinningHttpRequestHandlerOptions = {
    * ({@link httpRouteSwitchesFromEnv}). The full database listing is off by default.
    */
   routes?: Partial<HttpRouteSwitches>
+  /** The operator gate; from the environment when not given. */
+  operatorAuth?: OperatorAuthConfig
 }
 
 export type JsonErrorCode =
@@ -78,6 +86,9 @@ export type JsonErrorCode =
   | 'gateway_timeout'
   | 'internal_error'
   | 'route_disabled'
+  | 'operator_route_local_only'
+  | 'operator_auth_required'
+  | 'operator_auth_invalid'
 
 const MAX_JSON_BODY_BYTES = 16_384
 const DEFAULT_CAT_TIMEOUT_MS = 120_000
@@ -324,6 +335,30 @@ function isDisabledRoute(
   return false
 }
 
+/**
+ * Answer the request when the operator gate refuses it.
+ *
+ * @returns true when a refusal was sent and the caller must stop
+ */
+function applyOperatorGate(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  config: OperatorAuthConfig,
+): boolean {
+  const decision = authorizeRoute(
+    routeClassOf(pathname, {
+      addressFiltered: firstSearchParam(req.url, ['address', 'dbAddress']) !== '',
+    }),
+    { remoteAddress: req.socket?.remoteAddress, authorization: req.headers.authorization },
+    config,
+  )
+  if (decision.allowed) return false
+  if (decision.challenge) res.setHeader('WWW-Authenticate', 'Bearer realm="orbitdb-relay"')
+  sendError(res, decision.status, decision.code as JsonErrorCode, decision.message)
+  return true
+}
+
 export function createPinningHttpRequestHandler(options: PinningHttpRequestHandlerOptions = {}) {
   const fallbackMode = options.ipfsGateway?.fallbackMode ?? 'pinned-first-network-fallback'
   const catTimeoutMs = Number.isFinite(options.ipfsGateway?.catTimeoutMs)
@@ -350,6 +385,7 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
 
   const clientLimiter = options.clientLimiter ?? createClientLimiter(httpLimitsFromEnv())
   const routes: HttpRouteSwitches = { ...httpRouteSwitchesFromEnv(), ...definedOnly(options.routes) }
+  const operatorAuth = options.operatorAuth ?? operatorAuthFromEnv()
   const ipfsGatewayEnabled = routes.ipfsGateway && options.ipfsGateway?.enabled !== false
 
   return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -370,6 +406,13 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
       sendError(res, 404, 'route_disabled', 'This route is not served by this relay')
       return
     }
+
+    // Operator data and admin actions are gated before the request can take a
+    // client's slot or do any work. This runs after the disabled-route answer
+    // above so a route this relay does not serve looks absent to everybody,
+    // authenticated or not.
+    const denial = applyOperatorGate(req, res, pathname, operatorAuth)
+    if (denial) return
 
     // What makes the relay work – a sync, a lookup, content fetched over the
     // network – is limited per client, by its own IP behind the proxy too.

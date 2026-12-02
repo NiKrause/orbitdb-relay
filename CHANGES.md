@@ -7,6 +7,16 @@
 - The full database listing (`GET /pinning/databases` without an `address`/`dbAddress` filter) is off by default and answers `404 route_disabled`; `RELAY_PINNING_LIST_ALL=1` turns it on. Lookups of one address are unchanged.
 - `POST /pinning/sync`, `POST /pinning/has-entry` and `GET /ipfs/…` can each be switched off (`RELAY_PINNING_SYNC`, `RELAY_PINNING_HAS_ENTRY`, `RELAY_IPFS_GATEWAY`); embedded consumers pass the same switches as the `routes` option.
 
+### Security: an operator gate on the routes that report what the relay holds
+- HTTP routes now have **classes** (`src/config/operator-auth-env.ts`): `public` (`/health`, `/multiaddrs`), `app` (`/pinning/sync`, `/pinning/has-entry`, `/ipfs/…`, and `/pinning/databases?address=…`), `operator-read` (`/metrics`, `/pinning/stats`, the unfiltered `/pinning/databases`) and `operator-write` (`/admin/…`, none yet). An unrecognised path is `operator-read`, so a route added later cannot become public by being forgotten.
+- Operator routes answer **local callers only** while no token is set, which needs no configuration for a single-host deployment: a local Prometheus scrape and an operator `curl` both arrive on loopback. `RELAY_OPERATOR_TOKEN` requires `Authorization: Bearer …` from everybody instead; with `RELAY_OPERATOR_TRUST_LOOPBACK=1`, from remote callers only. The relay logs which of the three states it is in at startup.
+- Refusals: `401 operator_auth_required` with a `WWW-Authenticate` header, `403 operator_auth_invalid`, `403 operator_route_local_only`. A switched-off route still answers `404 route_disabled` first, so it looks absent to everybody.
+- "Local" is the TCP peer address; `X-Forwarded-For` is ignored here, unlike in the per-client limiter, so no client can claim to be local by sending a header. A reverse proxy on the same host therefore counts as local: a proxied relay needs a token, not just the default.
+- `/multiaddrs` stays public. It is how `relay-button` and the deploy probes find where a relay is reachable, and the addresses are already announced over identify and published to Aleph.
+- `app` routes are untouched, so existing clients keep working; admission control for them is #11 Phase 2.
+- Coverage in `mocha/operator-auth.mjs` (21 cases): the class table, the three configuration states, the refusal contract over a real socket, and that a forwarded-for header cannot buy access.
+- First step of `docs/internal/implementation-plan-storage-inventory-and-retention.md`; refs #11.
+
 ## v0.11.1
 
 The security release for the passkey identity provider. With 0.11.0, it is also the first Aleph image since 0.10.11 with `@libp2p/crypto` 5.1.22 ([GHSA-rvfr-cqwq-rc4j](https://github.com/advisories/GHSA-rvfr-cqwq-rc4j), #79).
