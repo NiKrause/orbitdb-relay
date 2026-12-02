@@ -178,7 +178,9 @@ Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 ### Metrics
 
 - `METRICS_PORT` (default `9090`, `0` for ephemeral)
-- `METRICS_HOST` (default `127.0.0.1`; the routes are unauthenticated)
+- `METRICS_HOST` (default `127.0.0.1`)
+- `RELAY_OPERATOR_TOKEN`: bearer token for the `operator-read`/`operator-write` route classes (`/metrics`, `/pinning/stats`, the unfiltered `/pinning/databases`, and `/admin/*`; `/health` and `/multiaddrs` stay public). Unset, those routes answer loopback callers only; set, they require the token from everybody. `RELAY_OPERATOR_TRUST_LOOPBACK=1` exempts local callers again. Classes and the gate live in `src/config/operator-auth-env.ts`; see `docs/docusaurus/docs/reference/http-api.md`
+- `RELAY_OPERATOR_TRUST_LOOPBACK=1`: with a token set, let local callers skip it
 - `RELAY_PINNING_LIST_ALL=1` turns on the full `GET /pinning/databases` listing (off by default; lookups by `address` always work)
 - `RELAY_PINNING_SYNC`, `RELAY_PINNING_HAS_ENTRY`, `RELAY_IPFS_GATEWAY` = `off|false|0` switch those routes off (on by default); see `src/config/http-exposure-env.ts`
 - `METRICS_DISABLED=true|1`
@@ -246,6 +248,9 @@ Note: `src/utils/logger.ts` uses `@libp2p/logger` namespaces under `le-space:rel
 - Sync waits for update events before enqueueing pin jobs; if no update is observed during timeout, no new media pin enqueue occurs in that sync run.
 - Shutdown now attempts coordinated queue/listener teardown, metrics server close, OrbitDB stop, and IPFS/libp2p stop; ordering still matters when extending lifecycle code.
 - Under heavy load, **Node** can rarely **abort** in **`CipherJob` / `errors->Empty()`** (OpenSSL/WebCrypto thread pool), often involving **`@peculiar/webcrypto`** (libp2p TLS/WebRTC). Mitigations: **`UV_THREADPOOL_SIZE`** (e.g. `1` to serialize), **`RELAY_DISABLE_WEBRTC`**, or a different Node patch build — see **`docs/docusaurus/docs/getting-started/systemd.md`** (Troubleshooting).
+
+- The operator gate reads **`socket.remoteAddress` only** and ignores `X-Forwarded-For`, unlike `clientIp()` in `src/services/client-limits.ts`, which reads it on purpose. Reusing `clientIp()` for authorization would let any client claim to be local. A reverse proxy on the same host therefore counts as local, so a proxied relay needs `RELAY_OPERATOR_TOKEN`, not just the loopback default.
+- Route classes default to `operator-read` for an unrecognised path (`routeClassOf`), so a new route cannot become public by being forgotten. A new app-facing route must be classed explicitly.
 
 ## Files Worth Reading First
 

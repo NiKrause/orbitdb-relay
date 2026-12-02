@@ -9,9 +9,9 @@ description: The metrics server routes — /health, /multiaddrs, /metrics, /pinn
 The relay exposes a **plain HTTP** listener on **`METRICS_PORT`** (default **`9090`**), bound to
 **`METRICS_HOST`** (default **`127.0.0.1`**). If **`METRICS_DISABLED=true`**, it is not started.
 
-The routes have **no authentication**. Keep the listener on loopback and put a reverse proxy in
-front that forwards only the routes your clients need, or set **`METRICS_HOST=0.0.0.0`** only on a
-trusted network. Routes can be switched off one by one (see [Route switches](#route-switches)).
+Routes fall into **classes**, and the operator classes are gated (see
+[Route classes and the operator gate](#route-classes-and-the-operator-gate)). Routes can also be
+switched off one by one (see [Route switches](#route-switches)).
 
 Optionally, when **`METRICS_HTTPS_ENABLED=true`** and **AutoTLS** has provisioned a certificate
 (`@ipshipyard/libp2p-auto-tls`, not disabled via **`disableAutoTLS`**), a second listener serves the
@@ -76,6 +76,61 @@ curl -sS -i -X OPTIONS "$BASE/pinning/sync" \
 ```
 
 Expect **`204`** and `Access-Control-*` headers.
+
+## Route classes and the operator gate
+
+Each route belongs to one class, and the class decides who may call it.
+
+| Class | Routes | Who may call it |
+| --- | --- | --- |
+| `public` | `GET /health`, `GET /multiaddrs` | anyone |
+| `app` | `POST /pinning/sync`, `POST /pinning/has-entry`, `GET /ipfs/<cid>`, `GET /pinning/databases?address=…` | anyone, subject to the per-client limits |
+| `operator-read` | `GET /metrics`, `GET /pinning/stats`, `GET /pinning/databases` (unfiltered) | see below |
+| `operator-write` | `/admin/…` | see below |
+
+An unrecognised path is treated as `operator-read`, so a route added later cannot become public by
+being left out of the table.
+
+`GET /multiaddrs` stays **public**: it is how this ecosystem discovers where a relay is reachable
+(`relay-button` reads it from the browser), and the addresses are already announced over libp2p
+identify and published to Aleph. The deployment-mode and AutoTLS fields it carries alongside them are
+a redaction question, not a reason to make a relay undiscoverable.
+
+`GET /pinning/databases` is in two classes on purpose. Naming one address tells the caller only
+whether this relay holds that database, which is what an application asks, so it stays an `app`
+call. Without a filter the route names **every** database the relay holds for other people, which is
+operator data — and that spelling is off by default anyway (`RELAY_PINNING_LIST_ALL`).
+
+### Configuring the gate
+
+| Variable | Effect |
+| --- | --- |
+| *(none set)* | Operator routes answer **local callers only**. |
+| `RELAY_OPERATOR_TOKEN=<secret>` | Operator routes require `Authorization: Bearer <secret>`, local callers included. |
+| `RELAY_OPERATOR_TOKEN=<secret>` + `RELAY_OPERATOR_TRUST_LOOPBACK=1` | Bearer token for remote callers, local callers exempt. |
+
+The relay logs which of the three states it is in at startup.
+
+Refusals use the usual JSON error shape: `401` with `operator_auth_required` and a
+`WWW-Authenticate: Bearer` header when no credentials were presented, `403` with
+`operator_auth_invalid` when the token is wrong, and `403` with `operator_route_local_only` when no
+token is configured and the caller is remote. A route that is **switched off** answers `404`
+(`route_disabled`) before the gate, so it looks absent to everybody.
+
+### What "local" means
+
+"Local" is the **TCP peer address**. `X-Forwarded-For` is deliberately ignored here, so a remote
+caller cannot claim to be local by sending a header. (The per-client limiter *does* read that
+header, because there the point is to charge the real client; here the point is the opposite.)
+
+The consequence is worth stating plainly: **a reverse proxy on the same host connects over
+loopback**, so anything that proxy publishes is treated as local. The loopback default protects a
+relay whose own port is reachable from outside. It does **not** protect a proxied one — if a proxy
+publishes `/metrics` or `/pinning/stats`, set `RELAY_OPERATOR_TOKEN` (and require it at the proxy
+too, or forward the header).
+
+Note that a local Prometheus scrape and an operator `curl` on the box both arrive on loopback, so
+the default needs no configuration for a single-host deployment.
 
 ## Route switches
 

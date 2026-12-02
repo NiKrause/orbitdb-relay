@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Security: an operator gate on the routes that report what the relay holds
+- HTTP routes now have **classes** (`src/config/operator-auth-env.ts`): `public` (`/health`, `/multiaddrs`), `app` (`/pinning/sync`, `/pinning/has-entry`, `/ipfs/…`, and `/pinning/databases?address=…`), `operator-read` (`/metrics`, `/pinning/stats`, the unfiltered `/pinning/databases`) and `operator-write` (`/admin/…`, none yet). An unrecognised path is `operator-read`, so a route added later cannot become public by being forgotten.
+- Operator routes answer **local callers only** while no token is set, which needs no configuration for a single-host deployment: a local Prometheus scrape and an operator `curl` both arrive on loopback. `RELAY_OPERATOR_TOKEN` requires `Authorization: Bearer …` from everybody instead; with `RELAY_OPERATOR_TRUST_LOOPBACK=1`, from remote callers only. The relay logs which of the three states it is in at startup.
+- Refusals: `401 operator_auth_required` with a `WWW-Authenticate` header, `403 operator_auth_invalid`, `403 operator_route_local_only`. A switched-off route still answers `404 route_disabled` first, so it looks absent to everybody.
+- "Local" is the TCP peer address; `X-Forwarded-For` is ignored here, unlike in the per-client limiter, so no client can claim to be local by sending a header. A reverse proxy on the same host therefore counts as local: a proxied relay needs a token, not just the default.
+- `/multiaddrs` stays public. It is how `relay-button` and the deploy probes find where a relay is reachable, and the addresses are already announced over identify and published to Aleph.
+- `app` routes are untouched, so existing clients keep working; admission control for them is #11 Phase 2.
+- Coverage in `mocha/operator-auth.mjs` (21 cases): the class table, the three configuration states, the refusal contract over a real socket, and that a forwarded-for header cannot buy access.
+- First step of `docs/internal/implementation-plan-storage-inventory-and-retention.md`; refs #11.
+
 ### A restart-proof inventory of what the relay holds
 - New `src/services/storage-inventory.ts`: a record per database the relay has worked for (address, first seen, last access, origin, entry count, media count) and per media CID (first seen, pinned at, which database referenced it), kept in the existing LevelDB datastore under `/le-space/relay/inventory/...`.
 - Why this before any retention rule: the relay pins everything and releases nothing. `@orbitdb/core` pins entries (`database.js:100`) and manifests (`manifest-store.js:20`) by default, its `del()` and `clear()` are empty functions, there is no `pins.rm` in either codebase, and `helia.gc()` collects only *unpinned* blocks. Before that can be given a rule, the relay has to be able to say what it holds — and `pinnedDatabasesByAddress`/`pinnedImageCids` are a sync history of the current process that vanishes on restart.
