@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.11.2
+
+The security release for the relay's HTTP API ([GHSA-jm66-q5wm-qf72](https://github.com/NiKrause/orbitdb-relay/security/advisories/GHSA-jm66-q5wm-qf72)), and the move to `@orbitdb/core` 4.0.2.
 
 ### OrbitDB 4.0.2
 - `@orbitdb/core` goes from `^4.0.0` to `^4.0.2`. Entries the relay replicates and pins are verified by 4.0.2.
