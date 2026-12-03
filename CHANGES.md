@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.11.3
+
+Two security fixes for the public relay: one malformed WebSocket frame no longer stops it, and the routes that report what it holds answer the operator only. Also an inventory of what the relay holds that survives a restart.
 
 ### Security: an unmasked WebSocket frame no longer stops the relay
 - An inbound frame `ws` refuses to parse — one a client sent unmasked, an invalid opcode, a reserved bit — is reported by emitting `'error'` on the `ws` `WebSocket`, a Node `EventEmitter`. `@libp2p/websockets` subscribes to `close` and `message` through the DOM-style API and never to `error`, so Node rethrew it and the process exited: `RangeError: Invalid WebSocket frame: MASK must be set` (`WS_ERR_EXPECTED_MASK`). Two bytes from anybody who can reach the WebSocket port, before any authentication — an unauthenticated remote denial of service for every other user. The live public relay died this way three times.
