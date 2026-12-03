@@ -127,6 +127,33 @@ export function incRelayInboundOrbitdbHeadsReject(): void {
   relayInboundOrbitdbHeadsRejectCounter.inc()
 }
 
+const WEBSOCKET_PROTOCOL_ERRORS = 'relay_websocket_protocol_errors_total'
+
+/**
+ * Registered on first use rather than at import, because
+ * `@libp2p/prometheus-metrics` calls `register.clear()` while libp2p starts and
+ * drops everything registered before that. A refused frame arrives long after,
+ * so the counter registered here reaches `/metrics`.
+ */
+function webSocketProtocolErrorCounter(): client.Counter<string> {
+  const existing = client.register.getSingleMetric(WEBSOCKET_PROTOCOL_ERRORS)
+  if (existing != null) return existing as client.Counter<string>
+  return new client.Counter({
+    name: WEBSOCKET_PROTOCOL_ERRORS,
+    help: 'Inbound WebSocket connections closed because the peer sent a frame ws refused to parse',
+    labelNames: ['code'],
+  })
+}
+
+/**
+ * Incremented for every refused inbound WebSocket frame, logged or not, so a
+ * flood stays countable while the log keeps to one line per minute
+ * (`services/websocket-error-guard.ts`).
+ */
+export function incWebSocketProtocolError(code: string): void {
+  webSocketProtocolErrorCounter().labels(code).inc()
+}
+
 /**
  * Identify payload size, exported so the 8 KiB cliff in #50 is visible before
  * it is reached. The provider is set by the relay once libp2p exists; until
