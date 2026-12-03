@@ -44,6 +44,7 @@ export type { RouteClass, RouteClassContext, OperatorAuthConfig, AuthDecision } 
 export {
   authorizeRoute,
   describeOperatorAuth,
+  isLocalCaller,
   isLoopbackSocket,
   operatorAuthFromEnv,
   routeClassOf,

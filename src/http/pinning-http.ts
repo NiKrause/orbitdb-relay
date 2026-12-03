@@ -350,7 +350,11 @@ function applyOperatorGate(
     routeClassOf(pathname, {
       addressFiltered: firstSearchParam(req.url, ['address', 'dbAddress']) !== '',
     }),
-    { remoteAddress: req.socket?.remoteAddress, authorization: req.headers.authorization },
+    {
+      remoteAddress: req.socket?.remoteAddress,
+      authorization: req.headers.authorization,
+      forwardedFor: req.headers['x-forwarded-for'],
+    },
     config,
   )
   if (decision.allowed) return false

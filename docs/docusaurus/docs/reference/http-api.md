@@ -105,7 +105,7 @@ operator data — and that spelling is off by default anyway (`RELAY_PINNING_LIS
 
 | Variable | Effect |
 | --- | --- |
-| *(none set)* | Operator routes answer **local callers only**. |
+| *(none set)* | Operator routes answer **local callers only** — a loopback socket with no `X-Forwarded-For`. |
 | `RELAY_OPERATOR_TOKEN=<secret>` | Operator routes require `Authorization: Bearer <secret>`, local callers included. |
 | `RELAY_OPERATOR_TOKEN=<secret>` + `RELAY_OPERATOR_TRUST_LOOPBACK=1` | Bearer token for remote callers, local callers exempt. |
 
@@ -114,23 +114,29 @@ The relay logs which of the three states it is in at startup.
 Refusals use the usual JSON error shape: `401` with `operator_auth_required` and a
 `WWW-Authenticate: Bearer` header when no credentials were presented, `403` with
 `operator_auth_invalid` when the token is wrong, and `403` with `operator_route_local_only` when no
-token is configured and the caller is remote. A route that is **switched off** answers `404`
+token is configured and the caller is remote or was forwarded by a proxy. A route that is
+**switched off** answers `404`
 (`route_disabled`) before the gate, so it looks absent to everybody.
 
 ### What "local" means
 
-"Local" is the **TCP peer address**. `X-Forwarded-For` is deliberately ignored here, so a remote
-caller cannot claim to be local by sending a header. (The per-client limiter *does* read that
-header, because there the point is to charge the real client; here the point is the opposite.)
+A caller is local when the **TCP peer address** is loopback **and** the request carries no
+`X-Forwarded-For` header. Both conditions are needed, because a loopback socket on its own says
+nothing: a reverse proxy on the same host — the Caddy in `relay-button`'s image, which publishes
+`/metrics` and `/pinning/*` — connects over loopback for *every* caller on the internet. Judging by
+the socket alone handed those routes to all of them.
 
-The consequence is worth stating plainly: **a reverse proxy on the same host connects over
-loopback**, so anything that proxy publishes is treated as local. The loopback default protects a
-relay whose own port is reachable from outside. It does **not** protect a proxied one — if a proxy
-publishes `/metrics` or `/pinning/stats`, set `RELAY_OPERATOR_TOKEN` (and require it at the proxy
-too, or forward the header).
+The header decides it only in the safe direction. A proxy sets `X-Forwarded-For` when it forwards,
+so its **presence** means the request was forwarded and is therefore not this machine. A caller can
+add the header but cannot remove the one a proxy adds, and adding it only ever takes privilege
+away. Note the asymmetry with the per-client limiter, which reads the header's *value* to charge the
+real client: a value can be forged, a presence cannot be erased, so only the presence may decide
+authorization.
 
-Note that a local Prometheus scrape and an operator `curl` on the box both arrive on loopback, so
-the default needs no configuration for a single-host deployment.
+So a local Prometheus scrape and an operator `curl` on the box still need no configuration — they
+send no such header. A proxy that is meant to publish operator routes needs
+`RELAY_OPERATOR_TOKEN`, and should require the token at the proxy or inject the `Authorization`
+header itself.
 
 ## Route switches
 
