@@ -10,6 +10,7 @@ import {
   releaseReservationsOnDisconnect,
   webSocketLimitsFromEnv,
 } from './services/client-limits.js'
+import { guardWebSocketProtocolErrors } from './services/websocket-error-guard.js'
 import { initializeStorage } from './services/storage.js'
 import { MetricsServer } from './services/metrics.js'
 import { orbitdbReplicationService, type OrbitdbReplicationServiceApi } from './services/orbitdb-replication-service.js'
@@ -217,6 +218,16 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
   attachOrbitdbHeadsStreamLogging(libp2p as any)
   // Limits per client by its own IP, also behind the proxy (services/client-limits.ts).
   guardWebSocketUpgrades(libp2p as any, createClientLimiter(webSocketLimitsFromEnv()))
+  // A frame ws refuses to parse must close that one connection, not the relay
+  // (services/websocket-error-guard.ts). The guard reaches the listeners'
+  // WebSocketServer; say so when a WebSocket listener exists that it did not,
+  // because then an unmasked frame is again enough to stop the process.
+  const guardedWebSocketListeners = guardWebSocketProtocolErrors(libp2p as any)
+  if (guardedWebSocketListeners === 0 && libp2p.getMultiaddrs().some((ma) => ma.toString().includes('/ws'))) {
+    console.warn(
+      '⚠️  No WebSocket listener could be guarded against frame errors; an unparseable frame may stop the relay (services/websocket-error-guard.ts)',
+    )
+  }
   const stopReleasingReservations = releaseReservationsOnDisconnect(libp2p as any)
   const orbitdbReplication = (libp2p as any).services.orbitdbReplication as OrbitdbReplicationServiceApi
   const cleanupEventHandlers = await setupEventHandlers(libp2p as any)
