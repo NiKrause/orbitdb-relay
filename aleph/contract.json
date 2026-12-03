@@ -33,12 +33,6 @@
       "purpose": "Temporary setup endpoint"
     },
     {
-      "port": 9090,
-      "tcp": true,
-      "udp": false,
-      "purpose": "Metrics and health API"
-    },
-    {
       "port": 9091,
       "tcp": true,
       "udp": false,

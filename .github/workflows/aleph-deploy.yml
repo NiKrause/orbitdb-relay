@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   build-rootfs:
-    uses: NiKrause/relay-button/.github/workflows/aleph-rootfs-build-publish-deploy.yml@fcdf41e6b8d16725e75b75401527de201dce836f
+    uses: NiKrause/relay-button/.github/workflows/aleph-rootfs-build-publish-deploy.yml@32b59d95614ff1fbc7a4bbf89fa7423f4887e85b
     with:
       profile: orbitdb-relay
       rootfs_contract_path: aleph/contract.json
@@ -64,11 +64,12 @@ jobs:
       # repository variable, not a secret. Empty keeps the defaults for every VM.
       attest_relay_builder_roothashes: ${{ vars.ATTEST_RELAY_BUILDER_ROOTHASHES || '' }}
       tooling_repository: NiKrause/relay-button
-      # relay-button main after #230-#232, #239 and #241 (no release yet): the attest relay gives
-      # the image builders listed in ATTEST_RELAY_BUILDER_ROOTHASHES larger limits
-      # per connection, and the list is baked into the image. Swap for the next
-      # tag once it is cut.
-      tooling_ref: fcdf41e6b8d16725e75b75401527de201dce836f
+      # relay-button main after #270 (no release yet): the image keeps the relay's
+      # HTTP API on loopback, Caddy forwards neither the unfiltered database
+      # listing nor /ipfs/, and RELAY_IPFS_GATEWAY=off (GHSA-jm66-q5wm-qf72).
+      # It also carries #230-#232, #239 and #241 (builder roothashes for the
+      # attest relay). Swap for the next tag once it is cut.
+      tooling_ref: 32b59d95614ff1fbc7a4bbf89fa7423f4887e85b
       rootfs_upload_driver: aleph-api-ipfs
       rootfs_require_processed_store: true
       publish: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || false }}
