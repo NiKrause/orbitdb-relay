@@ -85,7 +85,7 @@ Each route belongs to one class, and the class decides who may call it.
 | --- | --- | --- |
 | `public` | `GET /health`, `GET /multiaddrs` | anyone |
 | `app` | `POST /pinning/sync`, `POST /pinning/has-entry`, `GET /ipfs/<cid>`, `GET /pinning/databases?address=…` | anyone, subject to the per-client limits |
-| `operator-read` | `GET /metrics`, `GET /pinning/stats`, `GET /pinning/databases` (unfiltered) | see below |
+| `operator-read` | `GET /metrics`, `GET /pinning/stats`, `GET /pinning/databases` (unfiltered), `GET /pinning/inventory/*` | see below |
 | `operator-write` | `/admin/…` | see below |
 
 An unrecognised path is treated as `operator-read`, so a route added later cannot become public by
@@ -256,6 +256,22 @@ Prometheus scrape endpoint.
 
 Includes default process metrics and relay counters such as **`orbitdb_sync_*`**.
 
+Storage gauges, read from the same cached snapshot as `/pinning/stats` — a scrape never starts a
+measurement:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `relay_storage_bytes` | `directory` (`datastore`, `blockstore`, `orbitdb`, `other`, `total`) | bytes on disk |
+| `relay_disk_bytes` | `kind` (`total`, `free`, `available`) | the filesystem holding the storage directory |
+| `relay_pins_total` | `class` | the pin counts described under `/pinning/stats` |
+| `relay_storage_inventory_total` | `kind` | records in the persistent inventory |
+| `relay_storage_snapshot_timestamp_seconds` | — | when the snapshot was taken; alert on `time() - this` |
+| `relay_storage_measure_duration_seconds` | — | what the last measurement cost |
+
+A figure the relay could not measure is **left unset** rather than exported as zero, and label sets
+are cleared on every scrape, so a directory that stops being measurable stops being reported
+instead of reporting its last known size forever.
+
 **Example**
 
 ```bash
@@ -283,6 +299,39 @@ curl -sS "$BASE/pinning/stats"
   "syncOperations": 120,
   "failedSyncs": 2,
   "pinnedMediaCids": ["bafy…", "…"],
+  "pins": {
+    "syncHistory": 5,
+    "heldOpen": 2,
+    "openDatabases": 3,
+    "mediaPinnedInProcess": 41,
+    "inventoryDatabases": 120,
+    "inventoryMedia": 980,
+    "inventoryMediaPinned": 974,
+    "heliaPinned": 4213
+  },
+  "inventory": {
+    "databases": 120,
+    "mediaCids": 980,
+    "pinnedMediaCids": 974,
+    "oldestDatabaseSeenAt": "2026-09-02T08:11:04.000Z",
+    "newestDatabaseSeenAt": "2026-12-05T09:40:12.000Z",
+    "pendingWrites": 0
+  },
+  "storage": {
+    "measuredAt": "2026-12-05T09:38:00.000Z",
+    "ageMs": 132000,
+    "stale": false,
+    "durationMs": 940,
+    "directories": {
+      "datastore": { "path": "/data/relay/ipfs/data", "bytes": 41947136, "files": 19, "truncated": false, "error": null },
+      "blockstore": { "path": "/data/relay/ipfs/blocks", "bytes": 5210111488, "files": 2144, "truncated": false, "error": null },
+      "orbitdb": { "path": "/data/relay/orbitdb", "bytes": 59945472, "files": 48, "truncated": false, "error": null },
+      "other": { "path": "/data/relay", "bytes": 0, "files": 0, "truncated": false, "error": null }
+    },
+    "totalBytes": 5312004096,
+    "disk": { "path": "/data/relay", "totalBytes": 42139451392, "freeBytes": 19283968000, "availableBytes": 17398595584, "usedBytes": 22855483392 },
+    "pins": { "heliaPinned": 4213, "heliaError": null }
+  },
   "syncQueue": {
     "waiting": 0,
     "active": 1,
@@ -308,6 +357,87 @@ replication service is not running.
 - **`timedOutSyncs`:** syncs whose slot was reclaimed on timeout. A rising count means some
   database cannot be synced; a jammed queue would otherwise be indistinguishable from an idle one,
   since `syncOperations` is incremented *inside* the sync that never starts.
+
+**`pins`** reports four different claims about one relay, deliberately not added together:
+
+- **`syncHistory`** — databases *this process* has synced. Lost on restart; this is what
+  `totalPinned` has always been.
+- **`heldOpen`** / **`openDatabases`** — handles open right now.
+- **`inventory*`** — the durable record of what the relay holds, which survives a restart.
+- **`heliaPinned`** — Helia's own pin set. The only one of the four that is on disk.
+
+A relay that has just restarted reports something like `0, 0, 0, 120, 4213`, and that is correct,
+not a bug. Reading any one of them as "what the relay holds" is what made the old `totalPinned`
+useless as a storage figure.
+
+**`storage`** is a cached measurement, `null` until the first one completes. It is never taken on
+the request: a directory walk over the blockstore is thousands of `lstat` calls, so refreshing it
+per request would make this the most expensive route on the relay and give anyone who can reach it
+a way to load the box by polling. Instead:
+
+- A refresh runs every `RELAY_STORAGE_USAGE_TTL_MS` (default 300000, 5 minutes). Setting it to `0`
+  measures once at startup and never again.
+- `ageMs` and `stale` say how old the figures are. A stale snapshot is still served — the caller is
+  told, not made to wait — and a refresh is started for the next one. Concurrent callers share one
+  walk, so polling cannot stack measurements.
+- `durationMs` is what the measurement itself cost. On a 2 GB VM that number is part of the answer.
+- `bytes: null` with an `error` means the directory could not be read. That is **not** zero: a
+  figure nobody could measure and a directory that is empty must not look the same.
+- `truncated: true` means the walk hit `RELAY_STORAGE_USAGE_MAX_ENTRIES` (default 250000) and
+  `bytes` is a lower bound.
+- Symlinks are counted as the link and never followed, so a link out of the blockstore cannot
+  attribute someone else's bytes to this relay, and a link back into it cannot count the same
+  bytes twice.
+- `totalBytes` adds up all four directories, and each byte is counted once. `other` is the storage
+  root walked with the three measured subtrees **excluded** — measuring the root whole would double
+  every `lstat` call for a figure that overlaps the others, so what is reported instead is whatever
+  else is under the storage directory. A non-zero `other` on a relay that should only hold those
+  three is worth a look.
+- `disk.availableBytes` is what an unprivileged writer can still use, which is what actually runs
+  out; `freeBytes` includes the reserve only root may touch.
+
+---
+
+### `GET /pinning/inventory/databases` and `GET /pinning/inventory/media`
+
+The persistent storage inventory itself, paginated. `operator-read`: these say what the relay
+holds and for whom, which is operator data even though the paths sit under `/pinning/`.
+
+**Query:** `cursor` (from the previous page's `nextCursor`), `limit` (clamped by the inventory;
+a `limit` that is not a positive number is ignored rather than refused).
+
+```bash
+curl -sS "$BASE/pinning/inventory/databases?limit=50"
+curl -sS "$BASE/pinning/inventory/databases?cursor=L2xlLXNwYWNl…&limit=50"
+curl -sS "$BASE/pinning/inventory/media?limit=50"
+```
+
+**Response:** `200` `application/json`
+
+```json
+{
+  "records": [
+    {
+      "address": "/orbitdb/zdpu…",
+      "firstSeenAt": "2026-09-02T08:11:04.000Z",
+      "lastAccessAt": "2026-12-05T09:40:12.000Z",
+      "origin": "pubsub",
+      "entryCount": 412,
+      "mediaCount": 7
+    }
+  ],
+  "total": 120,
+  "nextCursor": "L2xlLXNwYWNl…"
+}
+```
+
+Media records additionally carry **`pinnedInProcess`**, reconciled against this process's own pin
+set, so a CID the inventory calls pinned but Helia has since lost is visible as such.
+
+**`503 inventory_unavailable`** when the relay runs without an inventory. That is deliberately not
+an empty listing: "we hold nothing" and "we cannot say what we hold" are different answers and only
+one of them is safe to act on. **`501 not_implemented`** from a host embedding handlers that predate
+the inventory; **`404 unknown_inventory`** for any other name under `/pinning/inventory/`.
 
 ---
 

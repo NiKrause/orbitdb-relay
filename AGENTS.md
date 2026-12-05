@@ -138,6 +138,13 @@ Important caveat for agents:
 - It does not delete, unpin or enforce anything. Quotas are #11 Phase 2, unpin/GC are Phase 3-4; the plan is `docs/internal/implementation-plan-storage-inventory-and-retention.md`.
 - `DatabaseService.inventory` is optional (`null`), so an embedder constructing a `DatabaseService` directly, and the existing tests, work without one.
 
+`src/services/storage-usage.ts` is the other half: how big what the relay holds actually is.
+
+- `StorageUsageTracker` walks the storage directories (`<storageDir>/ipfs/data`, `<storageDir>/ipfs/blocks`, `<storageDir>/orbitdb`), reads `statfs` for disk free, and counts Helia's pins, on an interval. `/pinning/stats` and the `relay_storage_*` gauges only ever read its last snapshot.
+- It needs `init.storageDirectory`, which `startRelay` passes beside `orbitdbDirectory`: the datastore and blockstore arrive already open, so nothing else in the service knows where their files are. Without it the sizes report as unmeasured rather than guessed.
+- `DatabaseService.storageUsage` is optional in the same way as `inventory`, and `DatabaseService.countHeliaPins()` is only called by the tracker's interval, never from a handler.
+- It does not delete, unpin or enforce anything either. S3 of the plan; the three deletion operations and who may ask for them are S7 and `docs/internal/implementation-plan-storage-inventory-and-retention.md`.
+
 ### 6. Prometheus metrics endpoint
 
 Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
@@ -183,6 +190,8 @@ Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 - `RELAY_OPERATOR_TOKEN`: bearer token for the `operator-read`/`operator-write` route classes (`/metrics`, `/pinning/stats`, the unfiltered `/pinning/databases`, and `/admin/*`; `/health` and `/multiaddrs` stay public). Unset, those routes answer loopback callers only; set, they require the token from everybody. `RELAY_OPERATOR_TRUST_LOOPBACK=1` exempts local callers again. Classes and the gate live in `src/config/operator-auth-env.ts`; see `docs/docusaurus/docs/reference/http-api.md`
 - `RELAY_OPERATOR_TRUST_LOOPBACK=1`: with a token set, let local callers skip it
 - `RELAY_PINNING_LIST_ALL=1` turns on the full `GET /pinning/databases` listing (off by default; lookups by `address` always work)
+- `RELAY_STORAGE_USAGE_TTL_MS` (default `300000`): how often the disk figures behind `/pinning/stats` and the `relay_storage_*` gauges are re-measured. `0` measures once at startup and never again. Never measured on a request — see the sharp edge below
+- `RELAY_STORAGE_USAGE_MAX_ENTRIES` (default `250000`): entry budget per directory walk; a walk that hits it reports `truncated: true` and a lower bound
 - `RELAY_PINNING_SYNC`, `RELAY_PINNING_HAS_ENTRY`, `RELAY_IPFS_GATEWAY` = `off|false|0` switch those routes off (on by default); see `src/config/http-exposure-env.ts`
 - `METRICS_DISABLED=true|1`
 - `METRICS_HTTPS_ENABLED=true|1`: when set, after AutoTLS provisions a cert, also listen for HTTPS on `METRICS_HTTPS_PORT` with the same routes; clients must use a hostname under `*.<base36PeerId>.libp2p.direct` (see `GET /health` / `docs/docusaurus/docs/reference/http-api.md`).
@@ -254,6 +263,9 @@ Note: `src/utils/logger.ts` uses `@libp2p/logger` namespaces under `le-space:rel
 
 - The operator gate counts a caller as local only when the socket is loopback **and** there is no `X-Forwarded-For` (`isLocalCaller`). A loopback socket alone is not evidence: `relay-button`'s Caddy proxies `/metrics` and `/pinning/*` from the same host, so every caller on the internet arrives on loopback. The header may decide this **by presence only** — a proxy sets it, a caller cannot unset the one a proxy added, and setting it only loses privilege. `clientIp()` in `src/services/client-limits.ts` reads the header's *value* on purpose, to charge the real client; a value can be forged, so it must never decide authorization. A proxy that should publish operator routes needs `RELAY_OPERATOR_TOKEN` and must pass the `Authorization` header.
 - Route classes default to `operator-read` for an unrecognised path (`routeClassOf`), so a new route cannot become public by being forgotten. A new app-facing route must be classed explicitly.
+- The storage figures in `/pinning/stats` and the `relay_storage_*` gauges are **always read from a cache** (`StorageUsageTracker`, `src/services/storage-usage.ts`) and never measured on the request. A walk over the blockstore is thousands of `lstat` calls, so a per-request measurement would make these the most expensive routes on the relay and let anyone who can reach them load the box by polling. If you add a figure here, add it to the tracker's interval, not to the handler. `readPinCounts` calls back into `DatabaseService.pinCounts()`, which reads the snapshot again — the refresh starts on a microtask so that reentry cannot begin a second walk.
+- A storage figure the relay could not measure is `null` with an `error`, never `0`, and the gauges leave it unset. These numbers exist to pick a quota from; "empty" and "unmeasurable" must not look the same. Snapshot freshness is exported as a **timestamp**, not an age, so `time() - metric` keeps rising once measurement stops.
+- `pins` in `/pinning/stats` reports four disagreeing numbers on purpose (`DatabaseService.pinCounts`): sync history, held open, inventory records, Helia pins. Only the last is on disk. Do not sum them, and do not "fix" a restarted relay reporting `0, 0, 0, 120, 4213`.
 
 ## Files Worth Reading First
 

@@ -193,6 +193,7 @@ export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, acce
         datastore: storage.datastore,
         blockstore: storage.blockstore,
         orbitdbDirectory: join(storageDir, 'orbitdb'),
+        storageDirectory: storageDir,
         accessControllers,
       }),
     },

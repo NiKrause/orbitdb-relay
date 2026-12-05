@@ -46,27 +46,44 @@ redacted by default (`src/config/pinning-exposure-env.ts`), and `/pinning/sync`,
 `/pinning/has-entry` and `/ipfs/*` each have an off switch. There is still no
 authentication on any route.
 
-## The product decision this plan is blocked on
+## The product decision, made 2026-12-05
 
-Deleting oplog entries is not an operational cleanup, it is a change of promise.
-A peer that replicates a database from the start needs the entry chain; dropping
-old entries makes the relay useless for that peer while remaining fine for one
-that only wants to stay in sync. #53 already carries this as an open decision
-("presence versus history — they are separately priced services, not tiers of
-one") and it is unticked.
+Deletion is wanted — by the operator *and* by the owner of a database. Deleting
+oplog entries is still not an operational cleanup: a peer that replicates a
+database from the start needs the entry chain, and dropping old entries makes the
+relay useless for that peer while remaining fine for one that only wants to stay
+in sync. But that is a reason to make it a choice attached to a database, not a
+reason to exclude it.
 
-This plan therefore touches **media** first and leaves **entries** alone until
-that decision is made. Manifests and access-controller blocks stay pinned
-permanently in every variant: they are tiny, and losing one makes the database
-unopenable.
+So the question #53 carries as "presence versus history" does not get one global
+answer. It becomes a field on the lease below, per database, set by whoever
+sponsors it. S4 then measures what each mode costs instead of deciding which one
+we sell.
+
+Three operations, previously conflated here and not the same thing:
+
+1. **An owner deletes their own database.** Everything goes: entries, manifest,
+   access-controller blocks, attributed media, inventory record. No promise to a
+   third party is broken, because the owner *is* the promise. Nothing blocks the
+   design of this.
+2. **A lease expires, or an operator drops a database the relay pinned for
+   others.** The same deletion, a different trigger, and the one that needs an
+   audit trail and a dry run, because the relay is deciding about data that is
+   not its own.
+3. **Trimming entries of a database the relay keeps.** Only this one changes the
+   promise, and only for a database whose owner chose `retain: 'presence'`.
+
+Manifests and access-controller blocks stay pinned for as long as the database is
+kept, in every mode: they are tiny, and losing one makes the database unopenable.
+They go with operation 1 or 2, never with 3.
 
 Three data classes, three rules:
 
 | Class | Size | Deleting it costs | Rule here |
 | --- | --- | --- | --- |
-| Manifest + access controller | bytes | database can no longer be opened | pin forever |
-| Oplog entries | the bulk | newcomers cannot replicate from scratch | untouched until presence-vs-history is decided |
-| Media CIDs | unbounded | the referencing entry keeps a dangling CID | first candidate for retention |
+| Manifest + access controller | bytes | database can no longer be opened | kept while the database is kept, dropped only with the whole database |
+| Oplog entries | the bulk | newcomers cannot replicate from scratch | dropped with the database; trimmed only under `retain: 'presence'` |
+| Media CIDs | unbounded | the referencing entry keeps a dangling CID | first candidate for retention, and the first to get an owner |
 
 Media is also where acquisition itself is wrong today: the relay finds media by
 inspecting other people's entries for CID-shaped fields and pins what it finds.
@@ -74,13 +91,49 @@ inspecting other people's entries for CID-shaped fields and pins what it finds.
 client. An owner for a pin is exactly what retention needs, so that item and
 this one are the same work.
 
+**When media actually gets deleted**, once S6 and S7 are in: when its lease
+expires without renewal, when the owner revokes the pin, or when the database it
+is attributed to is deleted — and never while another kept database still
+references the same CID, which is what the reference counting in S7 is for.
+Today the answer is "never": there is no `pins.rm` call in the relay or in
+`@orbitdb/core`, so the only deletion event that exists is the Aleph VM being
+replaced.
+
+## Who may ask for a deletion
+
+Operations 1 and 3 come from an owner, so they need an identity, not an operator
+token. `RELAY_OPERATOR_TOKEN` authorizes *us*; it cannot authorize a user against
+their own database, and handing it to a browser would hand every user every
+other user's delete button.
+
+Three candidates, in the order of what they cost:
+
+- **The database's own access controller.** The relay already verifies OrbitDB
+  identities for writes (`src/access/shared.ts`, `verifyDelegationWriterIdentity`)
+  and it has the access controller open for every database it pins. A signed
+  delete request from an identity that controller would admit as a writer needs
+  no new stack and no new key material. This is the recommendation.
+- **The libp2p protocol of #61** (`/le-space/pin/1.0.0`, authenticated by the
+  remote peer id). The right *transport* for an app-facing call: no second
+  origin, no CORS, and it works on the AutoTLS address where the HTTP API does
+  not. But a peer id authenticates the connection, not the ownership — a
+  browser's peer id is ephemeral and unrelated to the OrbitDB identity that wrote
+  the entries. So this carries the request; it does not authorize it.
+- **UCAN.** Not in this plan, and nothing in any of our repos uses it today. It
+  buys exactly one thing the other two do not: an owner can delegate deletion to
+  a third party, offline and verifiably, without the relay knowing the owner. If
+  we want that, UCAN should *replace* the `Grant` sketch below rather than sit
+  beside it — a UCAN is already a capability with an expiry and an audience,
+  which is what the lease is. This is a prerequisite for S6, not for S3.
+
 ## Retention key: lease, not age
 
 Age is the wrong criterion. An untouched database may be the archive somebody
 pays for; a database from this morning may be a passing peer's noise. Bind
-retention to an owner with an expiry instead — which is the `Grant { active,
-validUntil, maxBytes, maxDatabases }` sketch already in #11. Unsponsored content
-gets a short default lease, sponsored content gets what was paid for.
+retention to an owner with an expiry instead — the `Grant { active, validUntil,
+maxBytes, maxDatabases }` sketch already in #11, plus the `retain: 'history' |
+'presence'` field the decision above moved onto it. Unsponsored content gets a
+short default lease, sponsored content gets what was paid for.
 
 The point of preferring this over a TTL is that it is one mechanism for two
 problems: it is the quota of #11 Phase 2 and the billable unit of #53 Stage 3.
@@ -113,20 +166,33 @@ needs, which is the join between the two issues.
 
 ### S3 — Read endpoints and metrics
 
-`GET /admin/storage` (process, host and filesystem figures, directory sizes for
-Helia blocks/datastore and OrbitDB, cached rather than scanned per request) and
-`GET /admin/pins` (paginated, reconciled against `pins.ls`, labelled by class so
-"sync history", "held open" and "Helia pin" are not conflated). Prometheus
-counters for disk free, blockstore size, pin counts.
+No new `/admin/` route. The relay has no `/admin/` endpoint today, and the class
+exists in S1 only so that the first one cannot be added ungated; the first
+genuine one is the unpin of S7. The read surface of this step extends what is
+already there:
+
+- `GET /pinning/stats` (`operator-read`) also reports storage: directory sizes
+  for the Helia blockstore, the datastore and the OrbitDB directory, disk free
+  and total, the S2 inventory summary, and pin counts **labelled by class**, so
+  "sync history", "held open", "inventory record" and "Helia pin" are four
+  numbers and not one. Measured on a cached interval, never scanned per request,
+  and the snapshot carries its own age and the cost of taking it — S4 needs to
+  know what the measurement itself costs on a 2 GB VM.
+- `GET /pinning/inventory/databases` and `GET /pinning/inventory/media`
+  (`operator-read`, paginated by cursor) serve the S2 records themselves,
+  reconciled against `pins.ls` so a pin that exists only in Helia and a record
+  that exists only in the inventory are both visible as such.
+- Prometheus gauges for the same figures: disk free, blockstore bytes, pin counts
+  per class, inventory counts.
 
 Closes #11 Phase 4 items 1-2 and the metrics bullet.
 
 ### S4 — Measure, then decide
 
 Run S1-S3 on the public relay for a known period and report real figures: bytes
-by class, growth per day, how much of it has no owner. Only then pick quota
-values and answer presence-versus-history. A quota chosen without this either
-never fires or takes down production.
+by class, growth per day, how much of it has no owner, and what the measurement
+itself costs. Only then pick quota values and price the two `retain` modes. A
+quota chosen without this either never fires or takes down production.
 
 This step produces a document, not code, and it is the reason the inventory
 comes before the limits.
@@ -151,10 +217,21 @@ needs.
 
 ### S7 — Controlled unpin and GC
 
-Separate, authenticated, audited, serialized against sync/pin jobs, with a dry
-run and a job id; `POST /admin/databases/:address/unpin`, `POST /admin/gc`,
-`GET /admin/jobs/:id`. Reference counting for CIDs shared between databases.
-Expired leases from S6 are the first input; entries only if S4 decided presence.
+The three operations from the decision above, each authenticated, audited,
+serialized against sync and pin jobs, with a dry run and a job id:
+
+- **Owner deletes their own database** — signed by an identity the database's own
+  access controller admits (see "Who may ask for a deletion"). Drops entries,
+  manifest, access controller, attributed media and the inventory record.
+- **Operator unpin and GC** — `POST /admin/databases/:address/unpin`,
+  `POST /admin/gc`, `GET /admin/jobs/:id`, `operator-write`. The first real
+  `/admin/` routes.
+- **Entry trimming** — only for a database whose lease says `retain: 'presence'`,
+  and only on the owner's request. Keeps manifest and access controller.
+
+Reference counting for CIDs shared between databases, so deleting one database
+cannot take media another kept database still references. Expired leases from S6
+are the first automatic input.
 
 Closes #11 Phase 3-4 and the acceptance criterion that unpin and GC are distinct
 and dry-runnable.

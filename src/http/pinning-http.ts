@@ -89,6 +89,8 @@ export type JsonErrorCode =
   | 'operator_route_local_only'
   | 'operator_auth_required'
   | 'operator_auth_invalid'
+  | 'unknown_inventory'
+  | 'inventory_unavailable'
 
 const MAX_JSON_BODY_BYTES = 16_384
 const DEFAULT_CAT_TIMEOUT_MS = 120_000
@@ -115,6 +117,23 @@ function firstSearchParam(reqUrl: string | undefined, names: string[]): string {
     if (value != null && value.trim() !== '') return value.trim()
   }
   return ''
+}
+
+/**
+ * Read `cursor` and `limit` for an inventory listing.
+ *
+ * A bad `limit` is ignored rather than refused: the inventory clamps it to its
+ * own maximum anyway, and an operator paging through records should not have a
+ * request fail over a typo in a query string.
+ */
+function readInventoryPageParams(reqUrl: string | undefined): { cursor?: string; limit?: number } {
+  const cursor = firstSearchParam(reqUrl, ['cursor'])
+  const rawLimit = firstSearchParam(reqUrl, ['limit'])
+  const limit = Number(rawLimit)
+  return {
+    ...(cursor !== '' ? { cursor } : {}),
+    ...(rawLimit !== '' && Number.isFinite(limit) && limit > 0 ? { limit: Math.trunc(limit) } : {}),
+  }
 }
 
 function prioritizeAddresses(addrs: string[]): string[] {
@@ -302,6 +321,8 @@ export function isManagedPinningHttpPath(pathname: string): boolean {
     pathname === '/multiaddrs' ||
     pathname === '/pinning/stats' ||
     pathname === '/pinning/databases' ||
+    pathname === '/pinning/inventory/databases' ||
+    pathname === '/pinning/inventory/media' ||
     pathname === '/pinning/sync' ||
     pathname === '/pinning/has-entry' ||
     pathname.startsWith('/ipfs/')
@@ -491,6 +512,31 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
 
     if (pinning && pathname === '/pinning/stats' && req.method === 'GET') {
       sendJson(res, 200, pinning.getStats())
+      return
+    }
+
+    if (pinning && pathname.startsWith('/pinning/inventory/') && req.method === 'GET') {
+      const which = pathname.slice('/pinning/inventory/'.length)
+      if (which !== 'databases' && which !== 'media') {
+        sendError(res, 404, 'unknown_inventory', `Unknown inventory listing: ${which}`)
+        return
+      }
+      const handler = which === 'databases' ? pinning.getInventoryDatabases : pinning.getInventoryMedia
+      if (!handler) {
+        // An older handler set, embedded by a host that predates S3. Same
+        // contract as `/pinning/has-entry`: 501, not a 404 that would read as
+        // "this relay has no such inventory".
+        sendError(res, 501, 'not_implemented', 'This relay build does not serve the storage inventory')
+        return
+      }
+      const page = handler(readInventoryPageParams(req.url))
+      if (page == null) {
+        // No inventory attached. "We hold nothing" and "we cannot say what we
+        // hold" are different answers; only the first one is safe to act on.
+        sendError(res, 503, 'inventory_unavailable', 'This relay has no persistent storage inventory')
+        return
+      }
+      sendJson(res, 200, page)
       return
     }
 

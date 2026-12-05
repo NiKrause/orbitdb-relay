@@ -72,8 +72,24 @@ export type StreamPinnedCidResult =
   | { ok: true; contentType?: string; chunks: AsyncIterable<Uint8Array> }
   | { ok: false; status: number; error: string }
 
+/** One page of {@link PinningHttpHandlers.getInventoryDatabases} and friends. */
+export type InventoryHttpPage = {
+  records: Array<Record<string, unknown>>
+  total: number
+  nextCursor: string | null
+}
+
 export type PinningHttpHandlers = {
   getStats: () => Record<string, unknown>
+  /**
+   * One page of the persistent storage inventory (S3).
+   *
+   * Null when no inventory is attached, which the HTTP layer answers as 503
+   * rather than as an empty inventory: "we hold nothing" and "we cannot say
+   * what we hold" are different answers and only one of them is safe to act on.
+   */
+  getInventoryDatabases?: (opts?: { cursor?: string; limit?: number }) => InventoryHttpPage | null
+  getInventoryMedia?: (opts?: { cursor?: string; limit?: number }) => InventoryHttpPage | null
   /** When `address` is set, returns at most one entry (relay sync history only). */
   getDatabases: (opts?: { address?: string }) => { databases: Array<Record<string, unknown>>; total: number }
   syncDatabase: (dbAddress: string) => Promise<PinningSyncResult>
@@ -152,6 +168,149 @@ function webSocketProtocolErrorCounter(): client.Counter<string> {
  */
 export function incWebSocketProtocolError(code: string): void {
   webSocketProtocolErrorCounter().labels(code).inc()
+}
+
+/**
+ * Storage figures as Prometheus gauges (S3).
+ *
+ * The provider is the same cached snapshot `/pinning/stats` serves, so a scrape
+ * costs nothing beyond reading it — a Prometheus instance polling every 15 s
+ * must not make the relay walk its blockstore 4 times a minute.
+ *
+ * Registered lazily, for the same reason as
+ * {@link webSocketProtocolErrorCounter}: `@libp2p/prometheus-metrics` calls
+ * `register.clear()` while libp2p starts, and anything registered at import
+ * time is gone by the first scrape.
+ */
+export type StorageMetricsSnapshot = {
+  directories?: Record<string, { bytes?: number | null } | null> | null
+  totalBytes?: number | null
+  disk?: { totalBytes?: number | null; freeBytes?: number | null; availableBytes?: number | null } | null
+  /** Values that are not finite numbers (an error string, say) are skipped. */
+  pins?: Record<string, unknown> | null
+  inventory?: Record<string, unknown> | null
+  ageMs?: number | null
+  durationMs?: number | null
+}
+
+let storageMetricsProvider: (() => StorageMetricsSnapshot | null) | null = null
+
+/** Point the storage gauges at the relay's cached usage snapshot. */
+export function setStorageMetricsProvider(provider: (() => StorageMetricsSnapshot | null) | null): void {
+  storageMetricsProvider = provider
+  if (provider != null) registerStorageGauges()
+}
+
+function storageSnapshot(): StorageMetricsSnapshot | null {
+  try {
+    return storageMetricsProvider?.() ?? null
+  } catch {
+    return null
+  }
+}
+
+const STORAGE_GAUGES = 'relay_storage_bytes'
+
+/**
+ * A figure the relay could not measure is left unset rather than reported as
+ * zero: "the blockstore is empty" and "we could not read the blockstore" must
+ * not look the same on a dashboard that is about to decide a quota.
+ */
+function setOrSkip(gauge: client.Gauge<string>, labels: Record<string, string> | null, value: unknown): void {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return
+  if (labels == null) gauge.set(value)
+  else gauge.set(labels, value)
+}
+
+let storageGaugesRegistered = false
+
+function registerStorageGauges(): void {
+  if (storageGaugesRegistered && client.register.getSingleMetric(STORAGE_GAUGES) != null) return
+  storageGaugesRegistered = true
+  if (client.register.getSingleMetric(STORAGE_GAUGES) != null) return
+
+  new client.Gauge({
+    name: STORAGE_GAUGES,
+    help: 'Bytes on disk per relay storage directory, from the cached storage snapshot',
+    labelNames: ['directory'],
+    collect() {
+      // Cleared first: a gauge keeps whatever was last set for a label, so a
+      // directory that stopped being measurable would otherwise report its
+      // last known size forever, as if it were current.
+      this.reset()
+      const snapshot = storageSnapshot()
+      if (snapshot == null) return
+      for (const [name, usage] of Object.entries(snapshot.directories ?? {})) {
+        setOrSkip(this, { directory: name }, usage?.bytes)
+      }
+      setOrSkip(this, { directory: 'total' }, snapshot.totalBytes)
+    },
+  })
+
+  new client.Gauge({
+    name: 'relay_disk_bytes',
+    help: 'Filesystem totals for the relay storage directory (total, free, available to an unprivileged writer)',
+    labelNames: ['kind'],
+    collect() {
+      this.reset()
+      const disk = storageSnapshot()?.disk
+      if (disk == null) return
+      setOrSkip(this, { kind: 'total' }, disk.totalBytes)
+      setOrSkip(this, { kind: 'free' }, disk.freeBytes)
+      setOrSkip(this, { kind: 'available' }, disk.availableBytes)
+    },
+  })
+
+  new client.Gauge({
+    name: 'relay_pins_total',
+    help: 'Pin counts by class: sync history, held open, inventory records, Helia pins. They disagree by design (see pinCounts)',
+    labelNames: ['class'],
+    collect() {
+      this.reset()
+      const pins = storageSnapshot()?.pins
+      if (pins == null) return
+      for (const [name, value] of Object.entries(pins)) {
+        setOrSkip(this, { class: name }, value)
+      }
+    },
+  })
+
+  new client.Gauge({
+    name: 'relay_storage_inventory_total',
+    help: 'Records in the persistent storage inventory, by kind',
+    labelNames: ['kind'],
+    collect() {
+      this.reset()
+      const inventory = storageSnapshot()?.inventory
+      if (inventory == null) return
+      for (const [name, value] of Object.entries(inventory)) {
+        setOrSkip(this, { kind: name }, value)
+      }
+    },
+  })
+
+  // A timestamp rather than an age, so `time() - this` keeps rising on its own
+  // once measurement stops. An age gauge would freeze at its last value, which
+  // is the one case it exists to make visible.
+  new client.Gauge({
+    name: 'relay_storage_snapshot_timestamp_seconds',
+    help: 'When the cached storage snapshot was taken. Alert on time() - this exceeding the refresh interval',
+    collect() {
+      const snapshot = storageSnapshot()
+      const age = snapshot?.ageMs
+      if (typeof age !== 'number' || !Number.isFinite(age)) return
+      this.set((Date.now() - age) / 1000)
+    },
+  })
+
+  new client.Gauge({
+    name: 'relay_storage_measure_duration_seconds',
+    help: 'What taking the last storage snapshot cost. The figure S4 needs to judge whether this is affordable on a 2 GB VM',
+    collect() {
+      const duration = storageSnapshot()?.durationMs
+      if (typeof duration === 'number' && Number.isFinite(duration)) this.set(duration / 1000)
+    },
+  })
 }
 
 /**
@@ -391,6 +550,10 @@ export class MetricsServer {
   }
 
   async getMetrics() {
+    // `register.clear()` during libp2p start drops whatever was registered
+    // before it, so the storage gauges are (re-)registered here, on the scrape
+    // itself, rather than once at wiring time.
+    if (storageMetricsProvider != null) registerStorageGauges()
     return await client.register.metrics()
   }
 

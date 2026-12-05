@@ -199,6 +199,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
         datastore,
         blockstore,
         orbitdbDirectory: join(storageDir, 'orbitdb'),
+        storageDirectory: storageDir,
         accessControllers,
       }),
       ...(debugProtocols != null

@@ -58,6 +58,9 @@ export function routeClassOf(pathname: string, context: RouteClassContext = {}):
   if (pathname === '/metrics') return 'operator-read'
   if (pathname === '/pinning/databases') return context.addressFiltered ? 'app' : 'operator-read'
   if (pathname === '/pinning/stats') return 'operator-read'
+  // The inventory says what the relay holds for whom; that is operator data
+  // even though it sits under /pinning/.
+  if (pathname.startsWith('/pinning/inventory/')) return 'operator-read'
   // An unrecognised path has no reason to be more open than the inventory is.
   // The caller still answers 404 for paths it does not serve; this only decides
   // that a new route cannot become public by being forgotten here.
