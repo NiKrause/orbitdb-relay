@@ -21,20 +21,24 @@ jobs:
       - uses: pnpm/action-setup@v6
         with:
           version: 10.33.0
-      # Deliberately **no** `registry-url`. It makes setup-node write an
-      # `.npmrc` (via NPM_CONFIG_USERCONFIG) containing
-      # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` and set
-      # NODE_AUTH_TOKEN to its placeholder `XXXXX-XXXXX-XXXXX-XXXXX` when no
-      # token is supplied. npm then sees a configured credential, skips the
-      # OIDC exchange entirely, and authenticates with the placeholder -- which
-      # the registry answers with `E404 Not Found - PUT .../orbitdb-relay`,
-      # a message that reads like the package is missing rather than like an
-      # auth failure. Trusted publishing needs no registry configuration: npm
-      # publishes to registry.npmjs.org by default and exchanges the
-      # `id-token: write` credential above for a short-lived publish token.
+      # `registry-url` has to be here: npm only runs the OIDC exchange for a
+      # registry it has configured, and without it `npm publish` stops at
+      # `ENEEDAUTH` without ever attempting one (run 47496416815).
+      #
+      # The trap is that setup-node then also exports
+      # `NODE_AUTH_TOKEN=XXXXX-XXXXX-XXXXX-XXXXX`, its own placeholder, and
+      # writes `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` into the
+      # `.npmrc`. npm authenticates with the placeholder and the registry
+      # answers `E404 Not Found - PUT .../orbitdb-relay` (runs 47495838133,
+      # 47495899483), which reads like a missing package rather than a bad
+      # credential. So the registry is configured and the placeholder is
+      # cleared on the publish step below, which leaves npm with a configured
+      # registry and no credential — the state in which it exchanges the
+      # `id-token: write` credential for a short-lived publish token.
       - uses: actions/setup-node@v6
         with:
           node-version: 24.x
+          registry-url: https://registry.npmjs.org
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
@@ -42,18 +46,20 @@ jobs:
         run: test "$(node -p "require('./package.json').version")" = "${{ inputs.version }}"
       # Trusted publishing (OIDC): the registry authenticates this workflow by
       # the `id-token: write` credential above, so there is no token to expire
-      # or lose its publish scope. Requires npm CLI >= 11.5.1, and no auth
-      # token configured for the registry -- see the setup-node step.
-      - name: Verify no registry credential is configured
+      # or lose its publish scope. Requires npm CLI >= 11.5.1, a configured
+      # registry, and no credential for it -- see the setup-node step.
+      - name: Report the trusted-publishing preconditions
         run: |
-          # A configured token, even an empty or placeholder one, silences OIDC.
-          if [ -n "${NODE_AUTH_TOKEN:-}" ] || [ -n "${NPM_CONFIG_USERCONFIG:-}" ]; then
-            echo "A registry credential is configured; npm would skip the OIDC exchange." >&2
-            echo "NODE_AUTH_TOKEN set: $([ -n "${NODE_AUTH_TOKEN:-}" ] && echo yes || echo no)" >&2
-            echo "NPM_CONFIG_USERCONFIG: ${NPM_CONFIG_USERCONFIG:-unset}" >&2
-            exit 1
+          # Printed rather than guessed at: each of these has already produced
+          # a failure that looked like something else.
+          echo "npm: $(npm --version)"
+          echo "NPM_CONFIG_USERCONFIG: ${NPM_CONFIG_USERCONFIG:-unset}"
+          echo "registry: $(npm config get registry)"
+          echo "ACTIONS_ID_TOKEN_REQUEST_URL set: $([ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && echo yes || echo no)"
+          if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
+            echo "--- .npmrc (token values are masked by the runner) ---"
+            cat "$NPM_CONFIG_USERCONFIG"
           fi
-          echo "No registry credential configured; npm will use trusted publishing."
 
       - name: Verify npm supports trusted publishing
         run: |
@@ -64,4 +70,11 @@ jobs:
             echo "npm $have is too old for trusted publishing" >&2
             exit 1
           fi
-      - run: npm publish --access public --provenance
+      # `NODE_AUTH_TOKEN: ''` clears setup-node's placeholder, so the
+      # `.npmrc` entry expands to an empty token and npm treats the registry as
+      # unauthenticated. `--loglevel verbose` is kept on purpose: the OIDC
+      # exchange is otherwise invisible, and all three earlier failures were
+      # diagnosed from what npm did *not* say.
+      - run: npm publish --access public --provenance --loglevel verbose
+        env:
+          NODE_AUTH_TOKEN: ''
