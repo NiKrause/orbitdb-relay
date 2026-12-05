@@ -195,7 +195,9 @@ itself costs. Only then pick quota values and price the two `retain` modes. A
 quota chosen without this either never fires or takes down production.
 
 This step produces a document, not code, and it is the reason the inventory
-comes before the limits.
+comes before the limits. In progress in `docs/internal/s4-storage-measurement.md`
+— the first baseline (2026-12-05) is hand-measured over SSH, because the live
+relay still runs 0.11.2 and has neither the gate nor the inventory.
 
 ### S5 — Admission control and hard quotas
 
