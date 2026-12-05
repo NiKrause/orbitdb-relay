@@ -819,7 +819,18 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       // After `initialize`, so the first measurement sees OrbitDB's directory
       // and a live Helia pin set rather than an empty one.
       storageUsage?.start();
-      setStorageMetricsProvider(storageUsage ? () => storageUsage.snapshot() : null);
+      // The usage snapshot carries no inventory summary of its own; without
+      // this merge relay_storage_inventory_total never had a value in
+      // production (0.11.4, 0.11.5), while the unit test, which hands the
+      // gauges a hand-built snapshot, passed.
+      setStorageMetricsProvider(
+        storageUsage
+          ? () => {
+              const snapshot = storageUsage.snapshot();
+              return snapshot ? { ...snapshot, inventory: inventory?.summary() ?? null } : null;
+            }
+          : null,
+      );
 
       this.libp2p = libp2p;
       this.ipfsInstance = ipfs;

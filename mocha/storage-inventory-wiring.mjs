@@ -166,6 +166,17 @@ describe('storage inventory, wired into a running relay', function () {
       assert.ok(Array.isArray(page.records))
       const media = handlers.getInventoryMedia()
       assert.ok(Array.isArray(media.records))
+
+      // The gauges read the provider the relay wired up, not a hand-built
+      // snapshot: this is where relay_storage_inventory_total went missing.
+      const { MetricsServer } = await import('../dist/services/metrics.js')
+      const text = await new MetricsServer().getMetrics()
+      assert.match(
+        text,
+        new RegExp(`relay_storage_inventory_total\\{kind="databases"\\} ${service.inventory.summary().databases}\\b`),
+      )
+      assert.match(text, /relay_storage_inventory_total\{kind="pendingWrites"\} \d+/)
+      assert.match(text, /relay_storage_bytes\{directory="blockstore"\} [1-9]/)
     } finally {
       await closeRelayServiceNode(relay)
     }
