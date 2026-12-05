@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.11.5
+
+Two additions to `/metrics` for a dashboard: the host the relay runs on, and the sync counters that were never actually exported.
+
+### Host memory and load
+- New gauges `relay_host_memory_bytes{kind="total"|"available"}`, `relay_host_load_average{period="1m"|"5m"|"15m"}` and `relay_host_cpus`. Until now `/metrics` described only the relay process (`process_resident_memory_bytes`), which cannot answer whether a 2 GB VM is full: Caddy, the page cache and the bootstrap refresher share it.
+- `available` is `os.freemem()`, which libuv reads from `MemAvailable` on Linux (checked on the production VM against `/proc/meminfo`): memory a new allocation gets without swapping, page cache included. `MemFree` alone would look alarming on any healthy Linux host.
+- Read from the kernel on each scrape: three cheap calls, no directory walk.
+
+### Fixed: `orbitdb_sync_*` never reached `/metrics`
+- `orbitdb_sync_total`, `orbitdb_sync_duration_seconds` and `relay_inbound_rejected_missing_orbitdb_heads_total` were registered at import, and `@libp2p/prometheus-metrics` clears the registry while libp2p starts. So every relay counted its failed syncs and never exported them — which is why the 42 % failure rate in S4 had no timeline. They are now re-registered on the scrape; the metric objects survive the clear, so counts from before it are kept.
+
 ### Fixed: trusted publishing never actually ran
 - The first dispatches after the trusted publisher was configured on npmjs.com all failed, and each failure looked like a different problem. What they had in common: npm never obtained a credential from the OIDC exchange.
 - `actions/setup-node` with `registry-url` writes `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` into an `.npmrc` **and** exports its own placeholder `NODE_AUTH_TOKEN=XXXXX-XXXXX-XXXXX-XXXXX`. npm authenticated with the placeholder, and the registry answered `E404 Not Found - PUT https://registry.npmjs.org/orbitdb-relay` — which reads like a missing package rather than a bad credential. The provenance statement is signed and written to the Sigstore transparency log *before* the PUT, so the run looked like it had reached the registry on good credentials and been refused by the publisher configuration.

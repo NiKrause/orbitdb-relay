@@ -1,5 +1,6 @@
 import http from 'http'
 import https from 'https'
+import os from 'os'
 import client from 'prom-client'
 import { logger } from '@libp2p/logger'
 import { base36 } from 'multiformats/bases/base36'
@@ -137,6 +138,26 @@ const relayInboundOrbitdbHeadsRejectCounter = new client.Counter({
   name: 'relay_inbound_rejected_missing_orbitdb_heads_total',
   help: 'Inbound connections closed after Identify because the remote advertised no /orbitdb/heads/* protocol',
 })
+
+/**
+ * The three metrics above are created at import, and `@libp2p/prometheus-metrics`
+ * calls `register.clear()` while libp2p starts, so they had silently vanished
+ * from `/metrics` on every relay: `orbitdb_sync_total{status="failure"}` was
+ * being counted and never exported. The objects survive the clear with their
+ * values, so registering them again on a scrape restores them with nothing lost.
+ */
+const MODULE_METRICS: client.Metric<string>[] = [
+  syncCounter,
+  syncDurationHistogram,
+  relayInboundOrbitdbHeadsRejectCounter,
+]
+
+function restoreModuleMetrics(): void {
+  for (const metric of MODULE_METRICS) {
+    const name = (metric as unknown as { name: string }).name
+    if (client.register.getSingleMetric(name) == null) client.register.registerMetric(metric)
+  }
+}
 
 /** Incremented when `RELAY_REQUIRE_ORBITDB_HEADS_PROTOCOL` closes an inbound peer after Identify. */
 export function incRelayInboundOrbitdbHeadsReject(): void {
@@ -309,6 +330,55 @@ function registerStorageGauges(): void {
     collect() {
       const duration = storageSnapshot()?.durationMs
       if (typeof duration === 'number' && Number.isFinite(duration)) this.set(duration / 1000)
+    },
+  })
+}
+
+const HOST_MEMORY_GAUGE = 'relay_host_memory_bytes'
+
+/**
+ * Memory and load of the machine the relay runs on, not of the relay process
+ * (that is `process_resident_memory_bytes`). On a 2 GB VM the question "is the
+ * box full" is about the host: the page cache, Caddy and the bootstrap refresher
+ * share it. Read from the kernel on every scrape — three cheap calls, no walk.
+ *
+ * `available` is `os.freemem()`, which libuv reads from `MemAvailable` on Linux:
+ * memory a new allocation can get without swapping, page cache included. That is
+ * the figure to alert on; `MemFree` alone looks alarming on any healthy Linux box.
+ */
+function registerHostGauges(): void {
+  if (client.register.getSingleMetric(HOST_MEMORY_GAUGE) != null) return
+
+  new client.Gauge({
+    name: HOST_MEMORY_GAUGE,
+    help: 'Memory of the host the relay runs on (total, available = MemAvailable on Linux)',
+    labelNames: ['kind'],
+    collect() {
+      this.reset()
+      setOrSkip(this, { kind: 'total' }, os.totalmem())
+      setOrSkip(this, { kind: 'available' }, os.freemem())
+    },
+  })
+
+  new client.Gauge({
+    name: 'relay_host_load_average',
+    help: 'Load average of the host over 1, 5 and 15 minutes; compare with relay_host_cpus',
+    labelNames: ['period'],
+    collect() {
+      this.reset()
+      const [one, five, fifteen] = os.loadavg()
+      setOrSkip(this, { period: '1m' }, one)
+      setOrSkip(this, { period: '5m' }, five)
+      setOrSkip(this, { period: '15m' }, fifteen)
+    },
+  })
+
+  new client.Gauge({
+    name: 'relay_host_cpus',
+    help: 'CPUs available to the relay, the scale for relay_host_load_average',
+    collect() {
+      const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length
+      setOrSkip(this, null, cpus)
     },
   })
 }
@@ -554,6 +624,8 @@ export class MetricsServer {
     // before it, so the storage gauges are (re-)registered here, on the scrape
     // itself, rather than once at wiring time.
     if (storageMetricsProvider != null) registerStorageGauges()
+    restoreModuleMetrics()
+    registerHostGauges()
     return await client.register.metrics()
   }
 

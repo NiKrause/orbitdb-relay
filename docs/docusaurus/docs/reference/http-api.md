@@ -268,6 +268,19 @@ measurement:
 | `relay_storage_snapshot_timestamp_seconds` | — | when the snapshot was taken; alert on `time() - this` |
 | `relay_storage_measure_duration_seconds` | — | what the last measurement cost |
 
+Host gauges, read from the kernel on each scrape (the machine, not the relay process — that is
+`process_resident_memory_bytes`):
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `relay_host_memory_bytes` | `kind` (`total`, `available`) | `available` is `MemAvailable` on Linux, page cache included |
+| `relay_host_load_average` | `period` (`1m`, `5m`, `15m`) | load average; compare with `relay_host_cpus` |
+| `relay_host_cpus` | — | CPUs available to the relay |
+
+`/metrics` is an **operator route**: from anywhere but loopback it needs
+`Authorization: Bearer $RELAY_OPERATOR_TOKEN`. A Prometheus scraping through a reverse proxy uses
+the same header (`authorization: { credentials: … }` in its scrape config).
+
 A figure the relay could not measure is **left unset** rather than exported as zero, and label sets
 are cleared on every scrape, so a directory that stops being measurable stops being reported
 instead of reporting its last known size forever.
