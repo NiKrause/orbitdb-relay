@@ -50,6 +50,16 @@ describe('Operator route gate', function () {
       assert.equal(routeClassOf('/pinning/databases'), 'operator-read')
     })
 
+    it('keeps the inventory listings operator-read, address filter or not', () => {
+      const { routeClassOf } = exports
+      assert.equal(routeClassOf('/pinning/inventory/databases'), 'operator-read')
+      assert.equal(routeClassOf('/pinning/inventory/media'), 'operator-read')
+      // Unlike /pinning/databases, naming one record does not make this an app
+      // call: the listing is the relay's own bookkeeping about who it holds
+      // data for, not the caller's copy of their own database.
+      assert.equal(routeClassOf('/pinning/inventory/databases', { addressFiltered: true }), 'operator-read')
+    })
+
     it('does not let an unrecognised route become public by being forgotten', () => {
       assert.equal(exports.routeClassOf('/something/new'), 'operator-read')
     })

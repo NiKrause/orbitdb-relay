@@ -58,3 +58,17 @@ export type {
   StorageInventoryInit,
 } from './services/storage-inventory.js'
 export { StorageInventory } from './services/storage-inventory.js'
+export type {
+  DirectoryUsage,
+  DiskUsage,
+  PinClassCounts,
+  StorageUsageDirectories,
+  StorageUsageSnapshot,
+  StorageUsageTrackerInit,
+} from './services/storage-usage.js'
+export {
+  StorageUsageTracker,
+  measureDirectory,
+  measureDisk,
+  storageDirectoriesFor,
+} from './services/storage-usage.js'

@@ -216,6 +216,105 @@ describe('PinningHttp request handler', function () {
       await close(server)
     }
   })
+  describe('inventory listings (S3)', () => {
+    const makeHandler = (overrides = {}) =>
+      exports.createPinningHttpRequestHandler({
+        pinning: {
+          getStats: () => ({ ok: true }),
+          getDatabases: () => ({ databases: [], total: 0 }),
+          syncDatabase: async () => ({ ok: true, extractedMediaCids: [], entryCount: 0 }),
+          ...overrides,
+        },
+      })
+
+    const withServer = async (handler, run) => {
+      const server = http.createServer(handler)
+      const addr = await listen(server)
+      try {
+        await run(`http://127.0.0.1:${addr.port}`)
+      } finally {
+        await close(server)
+      }
+    }
+
+    it('serves a page and passes cursor and limit through', async () => {
+      let seen = null
+      const handler = makeHandler({
+        getInventoryDatabases: (opts) => {
+          seen = opts
+          return { records: [{ address: '/orbitdb/a' }], total: 9, nextCursor: 'next-one' }
+        },
+      })
+      await withServer(handler, async (base) => {
+        const res = await fetch(`${base}/pinning/inventory/databases?cursor=abc&limit=2`)
+        assert.equal(res.status, 200)
+        assert.deepEqual(await res.json(), {
+          records: [{ address: '/orbitdb/a' }],
+          total: 9,
+          nextCursor: 'next-one',
+        })
+        assert.deepEqual(seen, { cursor: 'abc', limit: 2 })
+      })
+    })
+
+    it('ignores a nonsense limit instead of refusing the request', async () => {
+      let seen = 'unset'
+      const handler = makeHandler({
+        getInventoryMedia: (opts) => {
+          seen = opts
+          return { records: [], total: 0, nextCursor: null }
+        },
+      })
+      await withServer(handler, async (base) => {
+        const res = await fetch(`${base}/pinning/inventory/media?limit=lots&cursor=`)
+        assert.equal(res.status, 200)
+        assert.deepEqual(seen, {}, 'no cursor, no limit, not an error')
+      })
+    })
+
+    it('answers 503 when the relay has no inventory, not an empty one', async () => {
+      // "We hold nothing" and "we cannot say what we hold" must not look the
+      // same to anything that might act on the answer.
+      const handler = makeHandler({ getInventoryDatabases: () => null })
+      await withServer(handler, async (base) => {
+        const res = await fetch(`${base}/pinning/inventory/databases`)
+        assert.equal(res.status, 503)
+        assert.deepEqual(await res.json(), {
+          ok: false,
+          code: 'inventory_unavailable',
+          error: 'This relay has no persistent storage inventory',
+        })
+      })
+    })
+
+    it('answers 404 for an inventory listing that does not exist', async () => {
+      await withServer(makeHandler(), async (base) => {
+        const res = await fetch(`${base}/pinning/inventory/elephants`)
+        assert.equal(res.status, 404)
+        const body = await res.json()
+        assert.equal(body.code, 'unknown_inventory')
+      })
+    })
+
+    it('reports 501, not 404, on a relay whose handlers predate the inventory', async () => {
+      await withServer(makeHandler(), async (base) => {
+        const res = await fetch(`${base}/pinning/inventory/media`)
+        assert.equal(res.status, 501)
+        const body = await res.json()
+        assert.equal(body.code, 'not_implemented')
+      })
+    })
+
+    it('counts the inventory paths as managed, and as doing no work on request', async () => {
+      const mod = await import('../dist/http/pinning-http.js')
+      assert.equal(exports.isManagedPinningHttpPath('/pinning/inventory/databases'), true)
+      assert.equal(exports.isManagedPinningHttpPath('/pinning/inventory/media'), true)
+      // Reading the inventory is a cache read, so it is not rate-limited as
+      // work the way /pinning/sync is.
+      assert.equal(mod.doesWorkOnRequest('/pinning/inventory/databases'), false)
+    })
+  })
+
   describe('route switches and listen address', () => {
     const ENV = ['RELAY_PINNING_LIST_ALL', 'RELAY_PINNING_SYNC', 'RELAY_PINNING_HAS_ENTRY', 'RELAY_IPFS_GATEWAY', 'METRICS_HOST']
     let saved

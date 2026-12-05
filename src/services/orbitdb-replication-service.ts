@@ -22,7 +22,9 @@ import {
   getOrbitdbTopicSyncTimeoutMs,
 } from "../config/orbitdb-sync-env.js";
 import { StorageInventory } from "./storage-inventory.js";
+import { StorageUsageTracker, storageDirectoriesFor } from "./storage-usage.js";
 import type { PinningHttpHandlers } from "./metrics.js";
+import { setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
 import type { AccessControllerModule } from "../access/configured-access-controllers.js";
 import { syncLog } from "../utils/logger.js";
@@ -31,6 +33,14 @@ export type OrbitdbReplicationServiceInit = {
   datastore: Datastore;
   blockstore: Blockstore;
   orbitdbDirectory?: string;
+  /**
+   * The relay's storage root, the one `initializeStorage` was given.
+   *
+   * Only the S3 disk measurement needs it: the datastore and blockstore are
+   * handed in already open, so nothing else here knows where their files are.
+   * Without it the sizes are reported as unmeasured rather than guessed.
+   */
+  storageDirectory?: string;
   /** Access controllers to register besides the built-in ones, e.g. an app's own. */
   accessControllers?: AccessControllerModule[];
 };
@@ -738,6 +748,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
   private ipfsInstance: any | null;
   private databaseService: DatabaseService | null;
   private inventory: StorageInventory | null;
+  private storageUsage: StorageUsageTracker | null;
   private cleanupSyncHandlers: (() => Promise<void>) | null;
   private syncQueueStats: (() => OrbitdbSyncQueueStats) | null;
   private cleanupRegistrarHooks: (() => void) | null;
@@ -750,6 +761,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     this.ipfsInstance = null;
     this.databaseService = null;
     this.inventory = null;
+    this.storageUsage = null;
     this.cleanupSyncHandlers = null;
     this.syncQueueStats = null;
     this.cleanupRegistrarHooks = null;
@@ -781,6 +793,18 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     }
     databaseService.inventory = inventory;
 
+    // The disk figures of S3. Measured on an interval and only read from cache
+    // by `/pinning/stats` and `/metrics`, so neither route can be used to make
+    // the relay walk its own blockstore.
+    const storageUsage = this.init.storageDirectory
+      ? new StorageUsageTracker({
+          directories: storageDirectoriesFor(this.init.storageDirectory),
+          readPinCounts: () => databaseService.pinCounts(),
+          countHeliaPins: () => databaseService.countHeliaPins(),
+        })
+      : null;
+    databaseService.storageUsage = storageUsage;
+
     try {
       await databaseService.initialize(ipfs as any, this.init.orbitdbDirectory, this.init.accessControllers);
       const cleanupRegistrarHooks = installOnDemandOrbitdbHeadsSupport(
@@ -792,10 +816,16 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
         databaseService,
       );
 
+      // After `initialize`, so the first measurement sees OrbitDB's directory
+      // and a live Helia pin set rather than an empty one.
+      storageUsage?.start();
+      setStorageMetricsProvider(storageUsage ? () => storageUsage.snapshot() : null);
+
       this.libp2p = libp2p;
       this.ipfsInstance = ipfs;
       this.databaseService = databaseService;
       this.inventory = inventory;
+      this.storageUsage = storageUsage;
       this.cleanupSyncHandlers = replicationHandlers.cleanup;
       this.syncQueueStats = replicationHandlers.getQueueStats;
       this.cleanupRegistrarHooks = cleanupRegistrarHooks;
@@ -831,6 +861,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     const databaseService = this.databaseService;
     const ipfs = this.ipfsInstance;
     const inventory = this.inventory;
+    const storageUsage = this.storageUsage;
 
     this.started = false;
     this.cleanupSyncHandlers = null;
@@ -838,6 +869,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     this.cleanupRegistrarHooks = null;
     this.databaseService = null;
     this.inventory = null;
+    this.storageUsage = null;
     this.ipfsInstance = null;
     this.libp2p = null;
 
@@ -857,6 +889,16 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
     try {
       await databaseService?.stop();
+    } catch {
+      // ignore cleanup failures
+    }
+
+    // Before the relay closes the datastore and blockstore underneath it: a
+    // directory walk still running would otherwise lstat files LevelDB is
+    // removing as it closes.
+    setStorageMetricsProvider(null);
+    try {
+      await storageUsage?.stop();
     } catch {
       // ignore cleanup failures
     }

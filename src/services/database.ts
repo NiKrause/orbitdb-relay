@@ -103,6 +103,7 @@ import {
 import { syncLog, logSyncStats } from "../utils/logger.js";
 import { loggingConfig } from "../config/logging.js";
 import type { StorageInventory } from "./storage-inventory.js";
+import type { StorageUsageTracker } from "./storage-usage.js";
 import IPFSAccessController from "../access/ipfs-access-controller.js";
 import DelegatedTodoAccessController from "../access/delegated-todo-access-controller.js";
 import DeferredOrbitDBAccessController from "../access/deferred-orbitdb-access-controller.js";
@@ -323,6 +324,14 @@ export class DatabaseService {
    * keeps working without one.
    */
   inventory: StorageInventory | null;
+  /**
+   * Cached disk figures, when one is attached (S3).
+   *
+   * Read-only here: the tracker measures on its own interval and this service
+   * only hands its last snapshot to `/pinning/stats`, so no request can make
+   * the relay walk its blockstore.
+   */
+  storageUsage: StorageUsageTracker | null;
   knownDatabasesByAddress: Set<string>;
   /** Manifest `name` by OrbitDB address (for logs / pubsub). */
   orbitDbNameByAddress: Map<string, string>;
@@ -355,6 +364,7 @@ export class DatabaseService {
     this.pinningFailedSyncs = 0;
     this.pinnedDatabasesByAddress = new Map();
     this.inventory = null;
+    this.storageUsage = null;
     this.knownDatabasesByAddress = new Set();
     this.orbitDbNameByAddress = new Map();
     this.knownDatabasePeers = new Map();
@@ -941,6 +951,47 @@ export class DatabaseService {
    *
    * @returns A {@link PinningHttpHandlers} object wired to this instance.
    */
+  /**
+   * Pin counts, kept apart by where each number comes from.
+   *
+   * These are four different claims about one database and they routinely
+   * disagree, which is the point of reporting them separately:
+   *   - `syncHistory` — this process has synced it (lost on restart).
+   *   - `heldOpen` — its OrbitDB handle is open right now.
+   *   - `inventoryDatabases` — the durable record says the relay holds it.
+   *   - `heliaPinned` — Helia's own pin set, the only one that is on disk.
+   * A relay that has just restarted reports 0, 0, 120, 4000.
+   */
+  pinCounts(): Record<string, number | null> {
+    const inventory = this.inventory?.summary() ?? null;
+    const usage = this.storageUsage?.snapshot() ?? null;
+    return {
+      syncHistory: this.pinnedDatabasesByAddress.size,
+      heldOpen: this.pinnedOpenDatabases.size,
+      openDatabases: this.databaseContexts.size,
+      mediaPinnedInProcess: this.pinnedImageCids.size,
+      inventoryDatabases: inventory?.databases ?? null,
+      inventoryMedia: inventory?.mediaCids ?? null,
+      inventoryMediaPinned: inventory?.pinnedMediaCids ?? null,
+      heliaPinned: usage?.pins.heliaPinned ?? null,
+    };
+  }
+
+  /**
+   * Count the pins Helia holds.
+   *
+   * Iterating the whole pin set is the expensive part of the S3 figures, so
+   * this is only ever called by {@link StorageUsageTracker} on its interval,
+   * never from a request handler.
+   */
+  async countHeliaPins(): Promise<number> {
+    const pins = this.ipfs?.pins;
+    if (!pins?.ls) throw new Error("helia pins unavailable");
+    let total = 0;
+    for await (const _pin of pins.ls()) total += 1;
+    return total;
+  }
+
   createPinningHttpHandlers(): PinningHttpHandlers {
     return {
       getStats: () => ({
@@ -949,7 +1000,37 @@ export class DatabaseService {
         failedSyncs: this.pinningFailedSyncs,
         pinnedMediaCids: Array.from(this.pinnedImageCids),
         timestamp: new Date().toISOString(),
+        // S3: what the relay holds, and how big it is. `pins` keeps the four
+        // numbers apart on purpose — a sync history, a held-open database, an
+        // inventory record and a Helia pin are four different claims, and
+        // conflating them is what made the old `totalPinned` unusable as a
+        // storage figure.
+        pins: this.pinCounts(),
+        inventory: this.inventory?.summary() ?? null,
+        // Null until the first measurement completes; `stale` and `ageMs` say
+        // how old the figures are rather than making the caller wait for new
+        // ones.
+        storage: this.storageUsage?.snapshot() ?? null,
       }),
+      getInventoryDatabases: (opts) => {
+        const inventory = this.inventory;
+        if (!inventory) return null;
+        return inventory.listDatabases(opts ?? {});
+      },
+      getInventoryMedia: (opts) => {
+        const inventory = this.inventory;
+        if (!inventory) return null;
+        const page = inventory.listMedia(opts ?? {});
+        return {
+          ...page,
+          records: page.records.map((record) => ({
+            ...record,
+            // Reconciled against this process's own pin set, so a record the
+            // inventory calls pinned but Helia has lost is visible as such.
+            pinnedInProcess: this.pinnedImageCids.has(record.cid),
+          })),
+        };
+      },
       getDatabases: (opts?: { address?: string }) => {
         const raw = opts?.address?.trim();
         if (!raw) {
