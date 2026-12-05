@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### Fixed: trusted publishing never actually ran
+- `.github/workflows/npm-publish.yml` passed `registry-url` to `actions/setup-node`, which writes an `.npmrc` holding `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` and sets `NODE_AUTH_TOKEN` to its own placeholder `XXXXX-XXXXX-XXXXX-XXXXX` when no token is supplied. npm then saw a configured credential, skipped the OIDC exchange altogether, and authenticated with the placeholder. The registry answered `E404 Not Found - PUT https://registry.npmjs.org/orbitdb-relay`, which reads like a missing package rather than an auth failure — and the provenance statement was signed and logged to Sigstore first, so the run looked like it had got all the way to the registry.
+- Trusted publishing needs no registry configuration at all: npm publishes to registry.npmjs.org by default and exchanges the workflow's `id-token: write` credential for a short-lived publish token. `registry-url` is now deliberately absent, with the reason in the workflow so it does not get re-added.
+- A new step fails the run when `NODE_AUTH_TOKEN` or `NPM_CONFIG_USERCONFIG` is set, so a configured credential is reported as such instead of surfacing as a 404 from the registry.
+- Found on the first dispatch after the trusted publisher was configured on npmjs.com (run `47495838133`, v0.11.4). The tag and the version were fine; nothing was published, so 0.11.4 is still free.
+
 ## v0.11.4
 
 The relay can finally say how much it holds, and the plan it is following now allows that to be deleted. No behaviour change for existing clients: the new figures ride on `/pinning/stats`, the new listings are operator-only, and nothing is unpinned or released yet.
