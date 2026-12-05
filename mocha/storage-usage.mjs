@@ -328,6 +328,34 @@ describe('Storage usage', function () {
       await tracker.stop()
     })
 
+    it('exports the host memory and load, not just the process', async () => {
+      const text = await render()
+      const total = Number(text.match(/relay_host_memory_bytes\{kind="total"\} (\d+)/)?.[1])
+      const available = Number(text.match(/relay_host_memory_bytes\{kind="available"\} (\d+)/)?.[1])
+      assert.ok(total > 0, 'total memory reported')
+      assert.ok(available > 0 && available <= total, 'available is within total')
+      assert.match(text, /relay_host_load_average\{period="1m"\} [\d.]+/)
+      assert.match(text, /relay_host_load_average\{period="15m"\} [\d.]+/)
+      assert.match(text, /relay_host_cpus [1-9]\d*/)
+    })
+
+    it('still exports the sync counters after libp2p clears the registry', async () => {
+      // @libp2p/prometheus-metrics calls register.clear() while libp2p starts;
+      // before this fix orbitdb_sync_total never reached /metrics after that.
+      const { default: client } = await import('prom-client')
+      new metrics.MetricsServer().trackSync('documents', 'failure')
+      client.register.clear()
+      new metrics.MetricsServer().trackSync('documents', 'failure')
+
+      const text = await render()
+      assert.match(text, /orbitdb_sync_total\{type="documents",status="failure"\} [2-9]\d*/,
+        'the count from before the clear is kept, not restarted')
+      assert.match(text, /# TYPE orbitdb_sync_duration_seconds histogram/)
+      assert.match(text, /# TYPE relay_inbound_rejected_missing_orbitdb_heads_total counter/)
+      // The lazily registered gauges come back too.
+      assert.match(text, /relay_host_memory_bytes\{kind="total"\}/)
+    })
+
     it('survives a provider that throws', async () => {
       setStorageMetricsProvider(() => {
         throw new Error('snapshot unavailable')
