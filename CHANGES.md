@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed: `relay_storage_inventory_total` never had a value
+- The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
+
 ## v0.11.5
 
 Two additions to `/metrics` for a dashboard: the host the relay runs on, and the sync counters that were never actually exported.
