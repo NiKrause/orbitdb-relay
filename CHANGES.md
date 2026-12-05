@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.11.4
+
+The relay can finally say how much it holds, and the plan it is following now allows that to be deleted. No behaviour change for existing clients: the new figures ride on `/pinning/stats`, the new listings are operator-only, and nothing is unpinned or released yet.
 
 ### Storage read endpoints and metrics (S3)
 - `GET /pinning/stats` now also reports **what the relay holds and how big it is**: directory sizes for the Helia blockstore, the LevelDB datastore and the OrbitDB directory, filesystem total/free/available, the persistent inventory summary, and pin counts.
