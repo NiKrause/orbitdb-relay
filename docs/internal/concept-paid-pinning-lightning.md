@@ -5,14 +5,16 @@ Written 2026-12-07. It answers the seven questions of the request below, propose
 one design, names what was rejected and why, and ends with the decisions that are
 the user's to make. No code moves until those are taken.
 
-> Konzept Satoshi / Lightning based Pinning (db + files ipfs) payment layer für orbitdb-relay
-> 1. Passkey-Wallet via PRF z.B. deContact bekommt Funds
-> 2. OrbitDB-Relays melden ihre Services via UCEP (Region, Location, Reputation, Preis in Sat/EUR/USD per MB/GB)
-> 3. Auswahl Anzahl Kopien auf verschiedenen OrbitDB-Relays
-> 4. Freischalten der OrbitDB-Relays über Lightning invoice oder libp2p stream?
-> 5. Anzeige wie lange aktuell gesichert wird - wieviel MB etc.
-> 6. Welche Module müssen angepasst werden? OrbitDB-Relay
-> 7. Neues Modul, welches mit OrbitDB im Browser bzgl. OrbitDB-Zahlung und Marketplace zusammenarbeitet (welche Relays sind verfügbar wo, was kosten sie) - haben sie auch die Daten repliziert. (das sollte auch testbar sein!)
+> Concept: Satoshi / Lightning-based pinning (DBs + IPFS files), a payment layer for orbitdb-relay
+> 1. A passkey wallet via PRF, e.g. deContact, receives funds
+> 2. OrbitDB relays announce their services via UCEP (region, location, reputation, price in sat/EUR/USD per MB/GB)
+> 3. Choosing the number of copies on different OrbitDB relays
+> 4. Unlocking the OrbitDB relays via a Lightning invoice or a libp2p stream?
+> 5. Showing how long data is currently secured, how many MB, etc.
+> 6. Which modules need to change? OrbitDB-Relay
+> 7. A new module that works with OrbitDB in the browser on OrbitDB payment and the marketplace (which relays are available where, what they cost), and whether they have actually replicated the data. (This should be testable too!)
+>
+> *(Translated from the German original.)*
 
 It builds on, and does not replace:
 
@@ -392,31 +394,31 @@ receipts it holds, the relays' `lease-status` answers, and its own verification
 history. Nothing is shown that a relay merely asserted without saying so.
 
 ```
-  Meine Daten · Blog „Reisenotizen"
+  My data · Blog "Travel notes"
   ┌──────────────────────────────────────────────────────────────┐
-  │ Gesichert bis 7. Juni 2027  (3 von 3 Kopien bezahlt)          │
-  │ 0,11 MB · 412 Einträge · Modus: vollständige Historie         │
-  │ 3 Kopien verifiziert um 14:02 (8 Stichproben je Relay)       │
+  │ Secured until 7 June 2027  (3 of 3 copies paid)              │
+  │ 0.11 MB · 412 entries · mode: full history                   │
+  │ 3 copies verified at 14:02 (8 samples per relay)             │
   ├──────────────────────────────────────────────────────────────┤
-  │ relay A · DE · bis 07.06.2027 · ✔ 14:02 · 0,11 MB            │
-  │ relay B · FI · bis 07.06.2027 · ✔ 14:02 · 0,11 MB            │
-  │ relay C · NL · bis 01.03.2027 · ✔ 14:01 · 0,11 MB  ⚠ früher  │
+  │ relay A · DE · until 2027-06-07 · ✔ 14:02 · 0.11 MB          │
+  │ relay B · FI · until 2027-06-07 · ✔ 14:02 · 0.11 MB          │
+  │ relay C · NL · until 2027-03-01 · ✔ 14:01 · 0.11 MB ⚠ earlier│
   └──────────────────────────────────────────────────────────────┘
-  Kosten: 300 sat/Monat (≈ 0,30 $ · Schätzkurs)  · Guthaben reicht bis Okt. 2027
+  Cost: 300 sat/month (≈ $0.30 · estimated rate)  · balance lasts until Oct 2027
 ```
 
 Definitions, so the numbers mean one thing:
 
-- **Gesichert bis** = the date until which at least the user's chosen number of
-  copies is paid. With copies ending on different dates the line splits ("3 Kopien
-  bis 1. März, 2 bis 7. Juni").
+- **Secured until** = the date until which at least the user's chosen number of
+  copies is paid. With copies ending on different dates the line splits ("3 copies
+  until 1 March, 2 until 7 June").
 - **MB** = the relay's count for this lease (S2 inventory bytes: entries + attributed
   media), shown next to the browser's own count of the same blocks. A difference
   over a tolerance is flagged, never silently averaged.
-- **Verifiziert um** = time of the last challenge the *browser itself* ran and the
-  relay passed (point 7). A relay's own "I have it" is shown as "gemeldet", not as
-  "verifiziert".
-- **Guthaben reicht bis** = wallet balance ÷ monthly cost, if the wallet can tell
+- **Verified at** = time of the last challenge the *browser itself* ran and the
+  relay passed (point 7). A relay's own "I have it" is shown as "reported", not as
+  "verified".
+- **Balance lasts until** = wallet balance ÷ monthly cost, if the wallet can tell
   its balance.
 
 ## 6 and 7. Modules: what changes, what is new
@@ -547,7 +549,7 @@ sequenceDiagram
   participant G as Registry + attestations
   participant R as Relays (N)
   participant LN as Lightning
-  U->>M: secure "Reisenotizen", 3 copies, 6 months
+  U->>M: secure "Travel notes", 3 copies, 6 months
   M->>G: candidates (service=pinning, attested)
   M->>R: offer (each)
   M-->>U: plan: 3 relays, 1 802 sat, about 1.66 EUR at an assumed rate
@@ -556,7 +558,7 @@ sequenceDiagram
   M->>LN: pay 3 invoices
   R->>R: sync, pin, record lease, then settle
   M->>R: lease-status → active, then prove (k samples)
-  M-->>U: Gesichert bis 7. Juni · 3 Kopien verifiziert
+  M-->>U: secured until 7 June · 3 copies verified
   Note over M,R: while the app is open, periodic prove and reminders before paidUntil
   M->>R: renew → invoice → pay (any payer)
   Note over R: paidUntil passed → grace → expired
@@ -691,8 +693,8 @@ Each stage stands on its own; stages 0–2 involve no money at all.
 | **P5** | Third-party relays; attestation-based reputation; counter-signature required | #53 Stage 1/2 | #53 Stage 3/4 |
 
 What can ship first, today, without any decision below: **P0**. It is #61 done in a
-form that later carries payment, and the verification part answers "haben sie die
-Daten repliziert" for free relays as well.
+form that later carries payment, and the verification part answers "have they actually
+replicated the data" for free relays as well.
 
 ## Open decisions
 
