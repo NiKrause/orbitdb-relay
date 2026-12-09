@@ -18,8 +18,8 @@ the user's to make. No code moves until those are taken.
 
 It builds on, and does not replace:
 
-- `implementation-plan-storage-inventory-and-retention.md` — S1–S7. A **paid lease is
-  the lease of S6**, with a price attached. Its owner model, the `retain:
+- `implementation-plan-storage-inventory-and-retention.md` — S1–S7. A **paid database is
+  the lease of S6**, funded from the owner DID's credit account. Its owner model, the `retain:
   'history' | 'presence'` field and the three deletion operations of S7 are reused
   as they are.
 - `s4-storage-measurement.md` — the only real figures we have; the price example
@@ -62,12 +62,12 @@ flowchart LR
 
   Market -- "1 discover: who exists, where" --> Registry
   Market -- "reputation hints" --> Attest
-  Market -- "2 UCEP: offer · quote · lease-status · prove · has" --> R1
+  Market -- "2 UCEP: offer · attach · db-status · account-status · prove" --> R1
   Market -- "UCEP" --> R2
   Market -- "UCEP" --> R3
-  Wallet -- "3 pays BOLT11 (hold invoice)" --> LN
+  Wallet -- "3 tops up the DID's credit (BOLT11, any payer)" --> LN
   LN -- "HTLC" --> Op
-  R1 -- "make / settle / cancel invoice" --> Op
+  R1 -- "make / look up invoice" --> Op
   App -. "4 OrbitDB replication (gossipsub, heads, bitswap)" .- R1
   App -. "replication" .- R2
 ```
@@ -77,8 +77,8 @@ Four channels, each carrying one thing:
 | Channel | Carries | Why this one |
 | --- | --- | --- |
 | Aleph registry (`relay-bootstrap-v2`) | that a relay exists, its addresses, its operator wallet, a `pinning` capability hint | already there; signed; public. **No prices** (see point 2) |
-| UCEP stream `/uc/extension/pinning/<ver>` | offer, quote + invoice, lease status, replication challenges, owner-signed delete | Noise-authenticated by PeerId, works on every transport incl. AutoTLS and relayed connections, no CORS, no second origin (#61) |
-| Lightning | the money, and nothing else: one BOLT11 **hold** invoice per copy and period | any wallet can pay a BOLT11; the hold lets the relay take the money only after it has the data |
+| UCEP stream `/uc/extension/pinning/<ver>` | offer, top-up invoice, account and database status, replication challenges, DID-signed owner commands | Noise-authenticated by PeerId, works on every transport incl. AutoTLS and relayed connections, no CORS, no second origin (#61) |
+| Lightning | the money, and nothing else: plain BOLT11 invoices that top up a credit account per owner DID | any wallet can pay a BOLT11, for any DID; the relay draws on the credit only for databases it actually holds |
 | OrbitDB replication | the data itself | unchanged; the relay replicates as it does today |
 
 ## 1. Wallets: any Lightning wallet pays, the relay operator's node receives
@@ -87,10 +87,10 @@ Four channels, each carrying one thing:
 e.g. in deContact) that receives funds. That requirement is dropped. Payment is plain
 Lightning on both sides, and nobody needs a passkey-bound wallet.
 
-- **Payee = the relay operator's Lightning node.** The relay creates one BOLT11 hold
-  invoice per copy and period through its payment backend (LND, CLN, or NWC for
-  plain invoices; open decision 2) and settles it once it has the data (point 4).
-  The payee side has nothing to do with passkeys, deContact or the browser.
+- **Payee = the relay operator's Lightning node.** The relay creates plain BOLT11
+  invoices through its payment backend (NWC, LND or CLN; open decision 2). Each
+  paid invoice tops up the credit account of one owner DID (point 4). The payee side
+  has nothing to do with passkeys, deContact or the browser.
 - **Payer = any Lightning wallet the user already has.** It only has to pay a BOLT11
   invoice. The module defines one `Wallet` interface (`payInvoice(bolt11) →
   { preimage? }`, optional `balance()`) and ships non-custodial adapters only:
@@ -107,28 +107,80 @@ Lightning on both sides, and nobody needs a passkey-bound wallet.
 - An NWC connection secret is stored by the app. deContact can encrypt it under
   `HKDF(root, 'decontact/nwc/v1')` from its vault root. If the secret is lost, the
   user makes a new connection, and no funds are lost.
-- Passkeys keep one job: the owner identity that signs lease commands, an ordinary
-  OrbitDB identity signature (point 4). That is identity, not money.
+- Passkeys keep one job: the owner identity. Its DID holds the credit account and
+  signs the owner commands with an ordinary OrbitDB identity signature (point 4). That
+  is identity, not money. Any wallet can top up any DID.
 - **The libp2p PeerId is random per device** and unrelated to the passkey
   (deContact lets `@helia/libp2p` create and persist it). That is why point 4 binds
-  a lease to the owner identity and the receipt, not to a PeerId.
+  an account to the owner DID, not to a PeerId.
 
-### Not in the plan: a built-in passkey wallet
+### One credential for identity and money?
 
-This is kept for the record, in case the idea returns. It was researched on 2026-12-07
-against `orbitdb-identity-provider-webauthn-did` 0.14.1 and deContact c008ca4:
+The question: can one thing serve as both the owner identity (the DID that owns
+the databases) and the Lightning wallet, so a user does not use a passkey one time
+and a Lightning wallet the next?
 
-- Neither package has wallet, Lightning, Cashu or Nostr code today.
-- PRF output is not reliably identical across synced devices (Apple developer forum
-  thread 822523, 2026). A seed taken straight from PRF can therefore lose funds on a
-  device change. deContact's vault root avoids that: it has recovery words and one
-  slot per passkey, and would yield a seed as `HKDF(root, 'decontact/wallet/v1')`.
-- Candidates were:
-  - Cashu (NUT-13 seed). The mint holds the funds, so whoever runs the mint becomes a custodian.
-  - Breez SDK Spark. It is self-custodial, but its Lightning paths cannot be tested without mainnet.
-  - Breez Liquid. Its ~50 sat swap fee is too much for 100-sat payments.
+**First: the credit account removes most of the need.** Day to day the app only
+needs the DID: it attaches databases, reads the account and verifies copies, all
+signed by the passkey. A Lightning wallet is needed only for occasional top-ups,
+and that wallet can belong to anyone. Where one credential is still wanted, there
+are two directions.
+
+**(a) The passkey derives the wallet (passkey → wallet).**
+
+- **Breez SDK Spark, "passkey login"** (launched March 2026; spec
+  `breez/passkey-login` v0.9.1). Its derivation:
+  - `account_master = PRF(passkey, "NYOASTRTSAOYN")` gives a Nostr key (NIP-06 path
+    `m/44'/1237'/55'/0/0`). That key publishes the wallet labels to Nostr relays,
+    so one passkey can hold several wallets.
+  - Per label, `root_key = PRF(passkey, label)` becomes a BIP39 mnemonic, and that
+    mnemonic is the Spark wallet. The user can export it as a backup.
+  - The seed depends on the RP ID. A passkey registered for deContact's domain
+    yields both the OrbitDB identity and the wallet.
+- **The SDK takes a custom `PrfProvider`**: `deriveSeeds(salts) → { seeds:
+  Uint8Array[] }`, 32 bytes per salt. deContact can answer it from its vault root,
+  as `HKDF(root, 'decontact/wallet/v1/' + salt)`, instead of from raw PRF. The
+  wallet then gets deContact's recovery: recovery words plus one slot per passkey.
+  It is also safe from PRF output that differs between synced devices (Apple
+  developer forum thread 822523, 2026). The cost: another Breez app (Glow) cannot
+  open that wallet with the passkey alone, only through the exported mnemonic.
+- **Caveats:**
+  - Spark's trust model is a statechain: one honest operator, with unilateral exit.
+  - The SDK needs a Breez API key.
+  - Its Lightning paths cannot be tested without mainnet (no Lightning on Spark
+    regtest), which breaks our "no real money in tests" rule.
+  - So it would be an optional wallet adapter after P2, never a requirement.
+- **Rejected for this direction:**
+  - Cashu with a passkey-derived seed. The mint holds the funds, so whoever runs
+    the mint is a custodian.
+  - Breez Liquid. Its ~50 sat swap fee is too much on 100-sat payments.
   - Lightning Labs Wavelength. It is still alpha.
-  - LDK in WASM, Greenlight and Mutiny cannot be used in a browser.
+  - LDK in WASM, Greenlight and Mutiny. None of them runs in a browser.
+
+**(b) The wallet signs the identity (wallet → identity).** An OrbitDB identity
+provider signs only once per device: the identity signs the keystore's key, and
+that key signs the entries. So a wallet would have to sign only once. Candidates:
+
+- **A Nostr signer**: a NIP-07 extension such as Alby, or a NIP-46 remote signer. A
+  `nostr` identity provider would use the npub as the identity. Alby puts NIP-07 and
+  WebLN in one extension, and NWC is Nostr-based too. They are still two secrets in
+  one account, not one key.
+- **LNURL-auth** (LUD-04/05). The wallet derives a secp256k1 linking key per domain
+  from its seed and signs a 32-byte challenge, which could be the hash of the
+  OrbitDB public key. It needs an HTTPS callback (the relay could serve one), the
+  identity is per domain, and wallet support is uneven (not verified).
+
+Both make the wallet the owner of the data. That contradicts the decision above:
+any wallet pays, and the passkey owns. A lost or changed wallet would then mean a
+lost identity.
+
+**Recommendation:**
+
+- The passkey DID stays the identity, and any wallet tops up (v1).
+- If deContact later wants a built-in wallet, the candidate is Breez Spark through
+  a custom `PrfProvider` fed from the vault root. That gives one passkey for both,
+  with no extra secret to back up.
+- Whether to do that is open decision 1b.
 
 ## 2. How relays announce their service
 
@@ -181,9 +233,10 @@ someone else.**
       "satPerMbMonth": 1,                     // storage: entries + attributed media
       "peg": { "currency": "EUR", "baseCentsPerDbMonth": 9 }  // optional, see below
     },
-    "terms": { "minMonths": 1, "maxMonths": 12, "maxBytesPerLease": 1073741824,
+    "terms": { "maxBytesPerDb": 1073741824,
                "retain": ["history", "presence"], "graceDays": 14 },
-    "payment": ["bolt11-hold", "bolt11"],
+    "payment": ["bolt11"],
+    "account": { "maxCreditDays": 90 },      // cap on prepaid credit, see point 4
     "validUntil": "2026-12-08T00:00:00Z",
     "sig": "…"                                 // Ed25519 over the canonical JSON
   }
@@ -192,7 +245,7 @@ someone else.**
 - **Sat is the unit of account; EUR/USD are display.** The relay invoices in sat,
   so the offer states sat. Operators pay their own costs in fiat (Aleph credits are
   dollar-denominated), so an offer may declare a **peg**: the relay converts the peg
-  to sat at quote time and the quote is fixed for the lease term. The browser shows
+  to sat once a day, when the debit is computed. The browser shows
   EUR/USD from a rate source the user chooses, labelled as an estimate. Rejected:
   fiat as the unit of account — it makes every invoice depend on an exchange-rate
   oracle the client cannot verify.
@@ -233,170 +286,210 @@ What the user is told, plainly: N copies protect against N−1 relays disappeari
 or cheating. They do not prove that N physical copies exist (see point 7, "what a
 proof cannot show"). The browser itself stays a copy too — local-first.
 
-A copy can be added or dropped at any time; leases are per relay, so "3 copies"
-is three independent leases with one plan id that groups them in the UI.
+A copy can be added or dropped at any time. Accounts are per relay, so "3 copies"
+means the DID has an account at three relays, and its databases are attached to
+each of them; one plan id groups them in the UI.
 
-## 4. Unlocking a relay: invoice, stream, or token?
+## 4. Unlocking a relay: a credit account per owner DID
 
-The real question is three questions: where the price is negotiated, how the
-money moves, and what the client holds afterwards to prove the lease is theirs.
+**Changed 2026-12-09.** The first version of this concept charged per database:
+one hold invoice per copy and period. Now money goes into a **credit account per
+owner identity**, and every database that identity owns draws on it. The identity
+is the passkey DID in deContact, or whatever OrbitDB identity owns the database in
+other apps (`identity.id`, e.g. a `did:key`).
 
 ### Recommendation
 
-- **Negotiation on the UCEP stream**, `quote` command.
-- **Money as a BOLT11 *hold* invoice** returned in the quote, paid by any wallet.
-- **The relay activates the lease and settles the invoice only after its first
-  successful sync** of the database; if the sync fails it cancels the invoice and
-  the money never leaves the payer. With 42 % of syncs failing on the live relay
-  (S4 finding 3), "pay, then find out" would be a refund machine.
-- **Afterwards the client holds** the signed lease receipt and the payment
-  preimage. Owner actions additionally need a signature by an identity the
-  database's own access controller admits — S7's recommendation, unchanged.
+- **One account per (relay, owner DID).** The relay keeps a balance in sat for each
+  DID that has topped up. With N copies there are N accounts, one per relay, and
+  the module splits a top-up across them.
+- **Anyone can top up any DID with any Lightning wallet.** `topup { did, amountSat,
+  note? }` returns a plain BOLT11 invoice. The relay credits the DID when the
+  invoice settles. It does not ask who pays: the owner, another of the owner's
+  devices, or a sponsor who only knows the DID. The relay signs a top-up receipt
+  `{ did, amountSat, payment_hash, at }`, and the payer keeps the preimage.
+- **The owner attaches databases to the account.** `attach { did, dbAddress,
+  retain, maxBytes, nonce, ts, sig }` must be signed by the DID, and the relay
+  checks that the database's access controller admits that identity as a writer
+  (`verifyDelegationWriterIdentity`, `src/access/shared.ts`, S7's rule, unchanged).
+  So a DID can only put databases it really owns onto its account. A sponsor cannot
+  attach anything; a sponsor only adds credit.
+- **Credit is drawn only for what the relay actually holds.** After `attach`, the
+  relay opens and syncs the database. The daily debit starts only after the first
+  successful sync, and it is computed from the S2 inventory:
+  `base per database + MB × rate`, per day (section "Pricing"). A database that
+  never syncs costs nothing. This replaces what the hold invoice did in the first
+  version: nobody pays for a sync that failed.
+- **Balance zero → grace → expired**, per account (see below). All databases of the
+  DID at that relay share the account's fate. The owner can `detach` a database
+  to stop paying for it, or delete it (S7 op 1).
+- **A small cap on prepaid credit.** A relay that vanishes takes the unused credit
+  with it. The offer therefore states `maxCreditDays` (default 90: the account may
+  not hold more than 90 days of its current daily cost), and the module never tops
+  up beyond that.
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant B as Browser (pinning-market)
-  participant W as Wallet
+  participant P as Payer (any wallet)
+  participant B as Owner's browser (pinning-market)
   participant R as Relay (UCEP pinning)
   participant L as Operator LN backend
-  B->>R: quote { dbAddress, months, maxBytes, retain, owner? }
-  R->>L: create hold invoice (amount, payment_hash = H(preimage))
-  R-->>B: Quote { quoteId, priceSat, bolt11, expiresAt, terms }
-  B->>W: pay bolt11
-  W-->>L: HTLC accepted (funds locked, not yet taken)
-  L-->>R: invoice ACCEPTED
-  R->>R: open + sync db (≤ maxBytes), pin, record lease (S2 inventory + S6 owner)
+  P->>R: topup { did, amountSat }
+  R->>L: create invoice
+  R-->>P: bolt11
+  P->>L: pay
+  L-->>R: settled
+  R->>R: credit[did] += amountSat, signed top-up receipt
+  B->>R: attach { did, dbAddress, retain, maxBytes } signed by the DID
+  R->>R: access controller admits did? open + sync db (≤ maxBytes), pin
   alt first sync succeeded
-    R->>L: settle (reveal preimage)
-    L-->>W: preimage → payment complete
-    R-->>B: lease-status → active { leaseId, paidUntil, bytes, heads, receipt }
+    R-->>B: db-status → active { bytes, heads, dailyCostSat }
+    Note over R: every day: credit[did] -= Σ cost of its active databases
   else sync failed / over maxBytes
-    R->>L: cancel → HTLC returns to payer
-    R-->>B: lease-status → cancelled { reason }
+    R-->>B: db-status → failed { reason } (nothing debited)
   end
 ```
 
-The quote is answered with a `requestId`-keyed handle; the browser polls
-`lease-status` (UCEP's pattern for long commands — it limits a single answer to
-60 s, and an HTLC can wait minutes).
+`attach` can take minutes (a first sync), so it is answered with a
+`requestId`-keyed handle and the browser polls `db-status` (UCEP's pattern for long
+commands; it limits a single answer to 60 s).
 
-**Timing limit worth knowing:** a hold invoice locks liquidity along the route.
-Holding for minutes is normal; holding for hours makes routing nodes unhappy and
-the CLTV expiry bounds it anyway. So the relay must cap the sync it attempts while
-holding (e.g. 5 minutes); a database that needs longer is quoted as a plain
-invoice with a stated "no sync guarantee" or refused.
+### What the client holds, and who may read what
 
-### Who issues the access token, and how the relay checks it
+- **Top-up receipt**: signed by the relay's libp2p key; the payer stores it. With
+  the preimage it proves who paid what, and when.
+- **Account statement**: `account-status { did, nonce, ts, sig }`, signed by the
+  DID, returns the balance, the attached databases with their daily cost, the
+  top-ups (amount, time, optional payer note) and the daily debits, all signed by
+  the relay. Any device that holds the DID's key can read it; nobody else can.
+- **Database status is public**: `db-status { dbAddress }` needs no signature and
+  returns `{ state, coveredUntil, bytes, heads }`. Anyone who knows the address
+  can already replicate the database, so this reveals little. It is what lets the
+  owner's app show coverage that someone else paid for, and lets a sponsor check
+  the effect of a top-up.
+- **Owner commands** (attach, detach, delete, change `retain` or `maxBytes`): signed
+  by the DID and checked against the database's access controller, as above.
+- **Sponsor note** (optional): a top-up may carry `note: { from, sig }`, a label
+  signed by the payer's own identity ("from did:key:… / Anna"). The owner's app
+  shows it as "topped up by Anna". Without a note the payer stays anonymous;
+  Lightning does not reveal them.
 
-The relay issues it, and it is the relay's own record, not a bearer secret floating
-around:
-
-- **Lease receipt**: `{ leaseId, relay, dbAddress, owner?, maxBytes, retain,
-  paidUntil, payment_hash, offerId }` signed by the relay's libp2p key. Proves to a
-  third party what the relay promised; the client stores it with the database.
-- **Preimage**: only the payer learns it, and only on settlement. It proves *who
-  paid*. Presenting `{leaseId, preimage}` is enough for read-only status of a lease
-  and for renewal to a different wallet.
-- **Owner signature**: delete, change `retain`, change `maxBytes` — signed by an
-  OrbitDB identity the database's access controller admits as writer
-  (`verifyDelegationWriterIdentity`, `src/access/shared.ts`). A payer who is not the
-  owner (a sponsor) can pay and extend, never delete.
+`coveredUntil` is an estimate: balance ÷ current daily cost. It moves when the
+data grows. The UI says "at the current size".
 
 **Relation to UCEP's authorization model.** UCEP revision 2 authorizes scoped
 commands by `connection.remotePeer` only, through grants created by pairing. A
 browser's PeerId is ephemeral and unrelated to the OrbitDB identity (S7, "Who may
-ask"), so binding a paid lease to it would lose the lease with a cleared tab. This
+ask"), so binding an account to it would lose the account with a cleared tab. This
 concept therefore declares the pinning commands **public at the UCEP level** and
-authorizes inside the command (preimage, owner signature). That is allowed by
-UCEP (public commands may validate their arguments), but it is a second
-authorization model next to UCEP's. The clean fix is a UCEP revision-3 proposal —
-a `PAYMENT` pairing mode whose grant carries a `did` binding to the owner identity
-— listed under open decisions; it is not needed for a first version.
+authorizes inside the command (DID signature, access controller). That is allowed
+by UCEP (public commands may validate their arguments), but it is a second
+authorization model next to UCEP's. The clean fix is a UCEP revision-3 proposal,
+a grant that carries a `did` binding, listed under open decisions; it is not needed
+for a first version.
 
-### What happens on non-payment and on expiry
+### What happens when the credit runs out
 
 ```mermaid
 stateDiagram-v2
-  [*] --> quoted: quote
-  quoted --> lapsed_quote: invoice expires unpaid
-  quoted --> held: HTLC accepted
-  held --> cancelled: sync failed / too large → HTLC returned
-  held --> active: first sync ok → settle
-  active --> active: renew (any payer)
-  active --> grace: paidUntil reached
-  grace --> active: renew within graceDays
+  [*] --> pending: attach (signed by the DID)
+  pending --> failed: first sync failed / too large
+  pending --> active: first sync ok → daily debit starts
+  active --> active: top-up (any payer)
+  active --> grace: balance reaches 0
+  grace --> active: top-up within graceDays
   grace --> expired: graceDays over
+  active --> detached: owner detach
   active --> deleted: owner delete (S7 op 1)
   expired --> deleted: lease expiry (S7 op 2: audited, dry-run)
+  detached --> [*]
+  failed --> [*]
   deleted --> [*]
-  lapsed_quote --> [*]
-  cancelled --> [*]
 ```
 
-- **Never paid**: nothing happens. The quote lapses; the relay never synced.
-- **Paid period over**: the lease enters **grace** (default 14 days, in the offer):
-  data kept, the database still replicated, `lease-status` says `grace`, the client
-  warns. Renewal within grace continues the same lease.
-- **Grace over**: the lease is **expired** and the database falls back to whatever
-  else covers it — another lease, a free tier, an operator allowlist (S5) — and if
-  nothing does, it becomes input to **S7 operation 2** (lease expiry), with its audit
+- **Never topped up**: an `attach` to an empty account is refused. Nothing is synced.
+- **Balance reaches 0**: every active database of that DID at that relay enters
+  **grace** (default 14 days, in the offer). The data is kept and still
+  replicated, nothing is debited, `db-status` says `grace`, and the client warns.
+  A top-up within grace resumes everything.
+- **Grace over**: the databases are **expired** and fall back to whatever else
+  covers them: another account, a free tier, an operator allowlist (S5). If nothing
+  does, they become input to **S7 operation 2** (lease expiry), with its audit
   trail and dry run. Deletion is never instant and never silent.
-- **Owner deletes**: S7 operation 1. No refund by default (open decision).
+- **Owner detaches or deletes**: debits stop the same day. Unused credit stays on
+  the account for the DID's other databases. Paying it back is an open decision.
 
 ### Rejected
 
+- **One hold invoice per database, copy and period** (the first version of this
+  concept). It binds money to one database instead of to its owner. A user with
+  many databases pays many invoices, and a sponsor must pay each database
+  separately. Hold invoices also lock liquidity along the route while the relay
+  syncs, and not every backend has them (NIP-47 does not). The credit model gets
+  the same protection (no payment for a failed sync) by debiting only after the
+  first sync.
 - **A libp2p payment stream** (pay-per-interval, e.g. keysend every hour while
   connected). A browser tab is not always open; storage must outlive the tab. It
   also needs a wallet that pays unattended, which is the riskiest thing a browser
   wallet can be allowed to do.
-- **L402 over HTTP** (HTTP 402 + macaroon + preimage, e.g. Aperture). The idea —
-  "the preimage is the proof of payment, caveats restrict the token" — is adopted
-  above. The transport is not: the app-facing HTTP surface is being retired (#61),
-  and L402 assumes a server origin the browser calls. A macaroon adds attenuation
-  we have no use for yet; the signed receipt is simpler.
-- **Plain (non-hold) invoice first, pin afterwards.** Simpler, but with today's
-  sync failure rate it makes refunds routine, and Lightning has no refund primitive.
-  Kept as fallback for wallets/backends that cannot do hold invoices.
-- **Pay out of band, then tell the relay a payment_hash.** Same as above without
-  the binding of invoice to quote; nothing gained.
+- **L402 over HTTP** (HTTP 402 + macaroon + preimage, e.g. Aperture). The idea,
+  "the preimage is the proof of payment", is adopted above. The transport is not:
+  the app-facing HTTP surface is being retired (#61), and L402 assumes a server
+  origin the browser calls.
+- **An account keyed by the wallet** (e.g. its node key or an LNURL-auth key). It
+  would tie the data to one wallet and make sponsoring impossible. The DID already
+  owns the databases.
 - **UCEP pairing as the unlock** (invitation secret or SAS). Pairing proves a human
   approved a peer; it does not move money, and in-band SAS needs the operator to be
   present.
 
 ## 5. Showing how long, how much, how many
 
-The status a user sees is computed in the browser from three sources: the lease
-receipts it holds, the relays' `lease-status` answers, and its own verification
-history. Nothing is shown that a relay merely asserted without saying so.
+The status a user sees is computed in the browser from four sources: the DID's
+account statements, the public `db-status` answers, the receipts it holds, and its
+own verification history. Nothing is shown that a relay merely asserted without
+saying so.
 
 ```
-  My data · Blog "Travel notes"
+  My data · did:key:z6Mk…3xQ (passkey)
   ┌──────────────────────────────────────────────────────────────┐
-  │ Secured until 7 June 2027  (3 of 3 copies paid)              │
-  │ 0.11 MB · 412 entries · mode: full history                   │
-  │ 3 copies verified at 14:02 (8 samples per relay)             │
+  │ Credit: 1 650 sat at 3 relays · 3 copies until ~14 Feb 2027  │
+  │ (at the current size: 0.22 MB in 2 databases, 20 sat/day)    │
+  │ Top-ups: 2 by you, 1 by Anna (sponsor)                       │
   ├──────────────────────────────────────────────────────────────┤
-  │ relay A · DE · until 2027-06-07 · ✔ 14:02 · 0.11 MB          │
-  │ relay B · FI · until 2027-06-07 · ✔ 14:02 · 0.11 MB          │
-  │ relay C · NL · until 2027-03-01 · ✔ 14:01 · 0.11 MB ⚠ earlier│
+  │ Blog "Travel notes"  · 3 of 3 copies · verified 14:02        │
+  │ Contacts             · 3 of 3 copies · verified 14:01        │
+  ├──────────────────────────────────────────────────────────────┤
+  │ relay A · DE · 600 sat · ~2027-03-09 · ✔ 14:02 · 0.22 MB     │
+  │ relay B · FI · 600 sat · ~2027-03-09 · ✔ 14:02 · 0.22 MB     │
+  │ relay C · NL · 450 sat · ~2027-02-14 · ✔ 14:01 · 0.22 MB ⚠   │
   └──────────────────────────────────────────────────────────────┘
-  Cost: 300 sat/month (≈ $0.30 · estimated rate)  · balance lasts until Oct 2027
+  [ Top up ]  [ Share DID for sponsoring ]
 ```
 
 Definitions, so the numbers mean one thing:
 
-- **Secured until** = the date until which at least the user's chosen number of
-  copies is paid. With copies ending on different dates the line splits ("3 copies
-  until 1 March, 2 until 7 June").
-- **MB** = the relay's count for this lease (S2 inventory bytes: entries + attributed
-  media), shown next to the browser's own count of the same blocks. A difference
-  over a tolerance is flagged, never silently averaged.
-- **Verified at** = time of the last challenge the *browser itself* ran and the
-  relay passed (point 7). A relay's own "I have it" is shown as "reported", not as
+- **Credit** = the sum of the DID's balances at its relays, from the signed account
+  statements.
+- **Lasts until** = for each relay, balance ÷ current daily cost; the overall line
+  is the date until which at least the chosen number of copies is covered. With
+  relays ending on different dates the line splits ("3 copies until 1 March, 2 until
+  7 June"). It is an estimate and moves with the data size.
+- **Top-ups** = from the account statement. A top-up with a sponsor note shows the
+  sponsor's label; one without shows "anonymous".
+- **MB** = the relay's count for the DID's databases (S2 inventory bytes: entries +
+  attributed media), shown next to the browser's own count of the same blocks. A
+  difference over a tolerance is flagged, never silently averaged.
+- **Verified** = time of the last challenge the *browser itself* ran and the relay
+  passed (point 7). A relay's own "I have it" is shown as "reported", not as
   "verified".
-- **Balance lasts until** = wallet balance ÷ monthly cost, if the wallet can tell
-  its balance.
+- **Share DID for sponsoring** = a link or QR code with the DID and the chosen
+  relays. A sponsor's app (or a plain web page with the module) calls `topup` on
+  each relay and shows the invoices; the sponsor pays with any wallet.
+
+A database the user does not own (for example one shared with them) shows only the
+public `db-status`: covered or not, until when, how many copies.
 
 ## 6 and 7. Modules: what changes, what is new
 
@@ -424,17 +517,17 @@ flowchart LR
 
 | File | Change |
 | --- | --- |
-| `src/services/pinning-extension.ts` *(new)* | UCEP provider for `pinning`: `offer`, `quote`, `lease-status`, `lease-renew`, `lease-update`, `lease-delete`, `has`, `prove`. Replaces the planned `/le-space/pin/1.0.0` of #61, which exists on no branch yet (`has` and `hold` become `has` and `quote`). Built on `@le-space/ucep` `createProvider`; the relay does not depend on it today. |
-| `src/services/lease-store.ts` *(new)* | Datastore-backed leases: state machine above, receipts, payment hashes. This is S6's `Grant` made concrete; one record per (relay, db, period). |
-| `src/payments/backend.ts` *(new)* + `nwc.ts`, `lnd.ts`, `fake.ts` | `PaymentBackend` interface: `createHoldInvoice`, `onAccepted`, `settle`, `cancel`, `createInvoice`, `lookup`, `network()`. `fake` is the default in tests; nothing defaults to mainnet. |
-| `src/config/pricing-env.ts` *(new)* | Prices, peg, region, grace days, payment backend and its secret (`RELAY_PAYMENT_*`), `RELAY_PAYMENT_NETWORK` (refuses `mainnet` unless set explicitly). |
+| `src/services/pinning-extension.ts` *(new)* | UCEP provider for `pinning`: `offer`, `topup`, `account-status`, `attach`, `detach`, `db-status`, `db-update`, `db-delete`, `has`, `prove`. Replaces the planned `/le-space/pin/1.0.0` of #61, which exists on no branch yet (`has` and `hold` become `has` and `attach`). Built on `@le-space/ucep` `createProvider`; the relay does not depend on it today. |
+| `src/services/credit-accounts.ts` *(new)* | Datastore-backed accounts per owner DID: balance, attached databases with their state (machine above), top-up receipts, daily debits with a signed statement. The daily debit job reads per-database bytes from the S2 inventory. This is S6's `Grant` made concrete: one record per (relay, DID), one entry per attached database. |
+| `src/payments/backend.ts` *(new)* + `nwc.ts`, `lnd.ts`, `fake.ts` | `PaymentBackend` interface: `createInvoice`, `onSettled`, `lookup`, `network()`. Plain invoices only, so NWC `make_invoice` is enough and an operator needs no own node. `fake` is the default in tests; nothing defaults to mainnet. |
+| `src/config/pricing-env.ts` *(new)* | Prices, peg, region, grace days, credit cap, payment backend and its secret (`RELAY_PAYMENT_*`), `RELAY_PAYMENT_NETWORK` (refuses `mainnet` unless set explicitly). |
 | `src/config/libp2p.ts` | Register the UCEP service (one protocol id in identify, not one per database — no #51 impact). |
-| `src/services/database.ts` | Admission goes through the lease (`ReplicationPolicy.authorize` of S5); lease activation triggers open + sync + pin with owner; `maxBytes` enforced after sync; expiry feeds S7. |
-| `src/services/storage-inventory.ts` | Record gains `owner`, `leaseIds`, `bytes` per database and media CID — S2's "authorizing identity when known" filled in. |
-| `src/services/storage-usage.ts` | Per-database byte count for metering (S3 has totals; leases need per-database). |
-| `src/access/shared.ts` | Reused, not changed: `verifyDelegationWriterIdentity` checks owner-signed lease commands. |
-| `src/http/pinning-http.ts` | `GET /pinning/leases` (`operator-read`); `Deprecation` header on app-facing `/pinning/sync` and `/pinning/has-entry` once the extension ships (#61). |
-| `src/services/metrics.ts` | Gauges: leases by state, bytes under lease, sat settled/cancelled, challenge pass/fail per window. |
+| `src/services/database.ts` | Admission goes through the account (`ReplicationPolicy.authorize` of S5); `attach` triggers open + sync + pin with owner; `maxBytes` enforced after sync; expiry feeds S7. |
+| `src/services/storage-inventory.ts` | Record gains `owner` (the DID), `bytes` per database and media CID — S2's "authorizing identity when known" filled in. |
+| `src/services/storage-usage.ts` | Per-database byte count for the daily debit (S3 has totals; accounts need per-database). |
+| `src/access/shared.ts` | Reused, not changed: `verifyDelegationWriterIdentity` checks that the DID behind an `attach` or owner command is a writer of the database. |
+| `src/http/pinning-http.ts` | `GET /pinning/accounts` (`operator-read`); `Deprecation` header on app-facing `/pinning/sync` and `/pinning/has-entry` once the extension ships (#61). |
+| `src/services/metrics.ts` | Gauges: accounts, databases by state, bytes under account, sat topped up and debited, challenge pass/fail per window. |
 | `mocha/` | New suites on the replication harness (see testing). |
 
 ### Other existing packages
@@ -443,20 +536,21 @@ flowchart LR
   `region` fields in `relay-bootstrap-v2`; discovery filter `service: 'pinning'`;
   dual-key attestation required when that filter is set; #53 Stage 1
   counter-signature. The relay VM image gets the pricing and payment env.
-- **`orbitdb-identity-provider-webauthn-did`**: no changes. The owner signature for lease
-  commands is an ordinary OrbitDB identity signature that the relay already verifies.
-- **deContact (and other apps)**: a storage view (point 5) and a "pay with Lightning"
-  step (QR, WebLN or an NWC connection, point 1). Apps call the new module, never a
+- **`orbitdb-identity-provider-webauthn-did`**: no changes. Its DID is the account
+  key. The owner signature on `attach`, `account-status` and owner commands is an
+  ordinary OrbitDB identity signature that the relay already verifies.
+- **deContact (and other apps)**: a storage view (point 5), a "top up" step (QR,
+  WebLN or an NWC connection, point 1) and "share DID for sponsoring". Apps call the new module, never a
   relay directly.
 - **`ucep-spec` / `@le-space/ucep`**: nothing required for v1. Optional revision-3
-  proposal: `PAYMENT` pairing mode (grant created by a settled invoice, with `did`
-  binding).
+  proposal: a grant with a `did` binding, so DID-signed commands become part of
+  UCEP's own authorization model.
 
 ### The new module: `@le-space/pinning-market`
 
 One package, runs in the browser and in Node (Node is what makes it testable in
 CI). It owns: discovery, offers, planning N copies, paying through a wallet
-adapter, lease bookkeeping, verification, renewal reminders. It does not own a
+adapter, account bookkeeping per DID, verification, low-credit reminders. It does not own a
 wallet's keys and does not render UI (a small optional web component can come
 later).
 
@@ -468,20 +562,25 @@ const market = createPinningMarket({
   libp2p,                                   // the app's own node
   discovery: alephDiscovery({ profile: 'orbitdb-relay', service: 'pinning' }),
   wallet,                                   // any Lightning wallet (point 1): qr | webln | nwc | fake
+  identity,                                 // the owner DID (OrbitDB identity) that signs
   store,                                    // where receipts live (IndexedDB / an OrbitDB keyvalue)
   attestors: ['0x…prober1'],                // whose reputation to believe
 })
 
 const offers = await market.offers({ continent: 'EU', maxSatPerDbMonth: 200 })
-const plan   = market.plan(db, { copies: 3, months: 6, maxBytes: 10e6, retain: 'history' })
-//   plan.relays, plan.total = { sat, eur, usd, rate: { source, at } }
-const lease  = await market.buy(plan)       // quotes, pays each hold invoice, waits for 'active'
-const status = await market.status(db.address)
-//   { securedUntil, copiesPaid, bytes: { relay, local }, copies: [{ relay, state, paidUntil, verifiedAt }] }
+const plan   = market.plan(db, { copies: 3, maxBytes: 10e6, retain: 'history' })
+//   plan.relays, plan.dailyCost = { sat, eur, usd, rate: { source, at } }
+await market.topup(identity.id, { relays: plan.relays, days: 90 })   // at most maxCreditDays
+//   one invoice per relay, paid through the wallet adapter; works for any DID (sponsoring)
+await market.attach(db, plan)                // signed by the db's identity, waits for 'active'
+const account = await market.account(identity) // signed account-status at each relay
+//   { did, credit: { sat, perRelay }, coveredUntil, topups: [{ sat, at, from? }], databases: [...] }
+const status = await market.status(db.address) // public db-status, works for databases you don't own
+//   { coveredUntil, copies: [{ relay, state, bytes, verifiedAt }] }
 const proof  = await market.verify(db, { samples: 8, deadlineMs: 2000 })
-await market.renew(db.address, { months: 6 })
-await market.release(db.address)            // owner delete (S7 op 1), signed by the db identity
-market.addEventListener('expiring', e => …)
+await market.detach(db.address)              // stop paying for it, signed by the db identity
+await market.release(db.address)             // owner delete (S7 op 1), signed by the db identity
+market.addEventListener('low-credit', e => …)
 ```
 
 ### Did they actually replicate it? (point 7)
@@ -489,7 +588,7 @@ market.addEventListener('expiring', e => …)
 Three checks, cheapest first; the module runs the first two after every purchase
 and on a schedule while the app is open:
 
-1. **Heads.** `lease-status` returns the relay's heads for the database. The
+1. **Heads.** `db-status` returns the relay's heads for the database. The
    browser checks each is one of its own heads or an ancestor of one: the relay is
    in sync *as of* its own report.
 2. **Challenge.** The browser picks `k` random entry hashes from its own log
@@ -514,7 +613,7 @@ needs a proof-of-replication scheme whose cost is out of all proportion to
 megabyte-sized databases. **The sellable claim is availability from the network,
 checked by spot tests — not "provably stored on N machines".**
 
-## The lease lifecycle end to end
+## The lifecycle end to end
 
 ```mermaid
 sequenceDiagram
@@ -524,22 +623,23 @@ sequenceDiagram
   participant G as Registry + attestations
   participant R as Relays (N)
   participant LN as Lightning
-  U->>M: secure "Travel notes", 3 copies, 6 months
+  U->>M: secure "Travel notes", 3 copies
   M->>G: candidates (service=pinning, attested)
   M->>R: offer (each)
-  M-->>U: plan: 3 relays, 1 802 sat, about 1.66 EUR at an assumed rate
+  M-->>U: plan: 3 relays, 10 sat/day, top-up 901 sat for 90 days, about 0.83 EUR at an assumed rate
   U->>M: confirm
-  M->>R: quote → hold invoice (each)
-  M->>LN: pay 3 invoices
-  R->>R: sync, pin, record lease, then settle
-  M->>R: lease-status → active, then prove (k samples)
-  M-->>U: secured until 7 June · 3 copies verified
-  Note over M,R: while the app is open, periodic prove and reminders before paidUntil
-  M->>R: renew → invoice → pay (any payer)
-  Note over R: paidUntil passed → grace → expired
+  M->>R: topup { did } → invoice (each)
+  M->>LN: pay 3 invoices (or: a sponsor pays them)
+  M->>R: attach { dbAddress } signed by the DID (each)
+  R->>R: AC check, sync, pin → active, daily debit starts
+  M->>R: db-status → active, then prove (k samples)
+  M-->>U: covered until ~7 June · 3 copies verified
+  Note over M,R: while the app is open: periodic prove, account-status, low-credit warnings
+  M->>R: topup again (any payer, any wallet)
+  Note over R: balance 0 → grace → expired
   R->>R: S7 op 2: audited deletion (dry-run first)
   U->>M: or: delete my database
-  M->>R: lease-delete (owner-signed) → S7 op 1
+  M->>R: db-delete (DID-signed) → S7 op 1
 ```
 
 ## Pricing: a worked example from real figures
@@ -574,8 +674,10 @@ name:
 | Photo album (media pinned) | 200 MB | 3 | 12 | (100 + 200) × 3 × 12 = **10 800 sat ≈ 10.80 USD ≈ 9.94 €** |
 | Archive with media | 2 GB | 2 | 12 | (100 + 2 048) × 2 × 12 ≈ **51 552 sat ≈ 51.55 USD** |
 
-Lightning routing fees on a few hundred sat are a few sat; prepaying several months
-keeps them small. These prices are a starting point for the S4 series (rows 3 and
+The relay draws these amounts **daily** from the DID's credit (monthly price ÷ 30),
+so the table shows the cost over the whole period. It is paid in top-ups of at
+most `maxCreditDays` each (90 days by default), automatically through NWC or by
+hand. Lightning routing fees on a few hundred sat are a few sat. These prices are a starting point for the S4 series (rows 3 and
 4 due 12-12 and 12-19), not a decision.
 
 ## Testability
@@ -589,7 +691,7 @@ test suites assert the invoice prefix (`lnbcrt…` regtest, `lntbs…` signet).
 flowchart TB
   subgraph L1["Level 1 — unit (every push, ms)"]
     U1["pricing, plan selection, diversity rules"]
-    U2["lease state machine"]
+    U2["account and database state machine, daily debit"]
     U3["challenge hashing"]
   end
   subgraph L2["Level 2 — integration, no Lightning (every push, mocha)"]
@@ -610,40 +712,47 @@ flowchart TB
 
 - **Level 2 is the one that must always run.** It reuses
   `mocha/lib/relay-replication-harness.mjs` with three relays and a fake backend.
-  Scenarios: buy 2 of 3 → both active, third untouched; sync fails while held →
-  invoice cancelled, no lease; renew by a second payer; expiry with a fake clock →
-  grace → expired → S7 dry run lists the database; owner delete with a valid and an
-  invalid signature; **a cheating relay** (answers `has: true`, dropped the blocks)
-  is caught by `prove`; `maxBytes` exceeded → lease refuses further growth.
+  Scenarios: top up and attach at 2 of 3 relays → both active, third untouched;
+  first sync fails → database `failed`, nothing debited; `attach` to an empty
+  account refused; `attach` signed by a DID the access controller does not admit →
+  refused; a **sponsor** tops up the DID from a second wallet → same account,
+  `db-status` shows the new `coveredUntil`; debits with a fake clock → balance 0 →
+  grace → expired → S7 dry run lists the database; top-up above `maxCreditDays`
+  refused; owner detach and delete with a valid and an invalid signature; **a
+  cheating relay** (answers `has: true`, dropped the blocks) is caught by `prove`;
+  `maxBytes` exceeded → no further growth.
 - **Level 3** replaces the fake with LND (or CLN) on regtest in Docker Compose
   (bitcoind + two Lightning nodes, a script that mines, funds and opens one channel),
-  so hold invoice accept/settle/cancel runs against real node software. Same suites,
+  so invoice creation and settlement run against real node software, and a second
+  payer node tops up a DID it does not own. Same suites,
   different backend switch. Ready-made stacks exist (`nigiri start --ln`,
   `BoltzExchange/regtest`); the setup script mines 101 blocks, funds, opens a channel,
   mines 6.
 - **Level 4** drives a minimal test page with Playwright: the market UI flow, the
-  status line of point 5, and payment through a stubbed WebLN provider and the fake
-  wallet.
+  status view of point 5 (including a sponsored top-up shown to the owner), the DID
+  signature through Chrome's CDP virtual authenticator, and payment through a stubbed
+  WebLN provider and the fake wallet.
 
 ## Security and abuse
 
 | Threat | Answer |
 | --- | --- |
-| **Paying for someone else's database** | Allowed and harmless: a sponsor can pay and extend, never delete or change terms (owner signature required). The relay pins content for whoever pays; abuse handling is the operator's (S7 op 2, takedown), and the offer says so. |
-| **Spam databases** | Payment is the spam filter. `quote` costs the relay nothing (no sync before an HTLC is held); `quote` is rate-limited per PeerId (UCEP `RATE_LIMITED`); `maxBytes` caps what a lease can grow to; unpaid databases stay on the short default lease (S5). |
-| **Relay takes payment and does not pin** | Hold invoice: no settlement without a successful first sync. Afterwards: challenges detect it, the client stops renewing and (optionally) publishes a negative attestation; short periods limit the loss; N copies limit the damage. No enforceable refund — stated, not hidden. |
-| **Price manipulation in the registry** | Prices are not in the registry. Offers are signed by the relay key and fetched live; the quote locks the price. Sybil relays from one operator are visible as one `ownerAddress` once #53 Stage 1 binds peer to wallet both ways; different wallets for one operator are only caught by probers (ASN/IP). |
-| **Privacy: who pays for what** | The relay learns which databases a payment covers and, for owner commands, the owner identity. Lightning's onion routing hides the payer's node from the relay. Leases and receipts are kept locally (or in an encrypted OrbitDB), never published. Registry and attestations hold no customer data. |
-| **Refunds** | Lightning has none. Policy proposal: on operator takedown, pro-rata credit (a new lease elsewhere, or a refund to an invoice the client supplies). Open decision. |
+| **Paying for someone else's data** | Allowed and harmless: anyone can top up any DID. A sponsor adds credit and nothing else: only the DID can attach, detach or delete databases. The relay pins content for whoever pays; abuse handling is the operator's (S7 op 2, takedown), and the offer says so. |
+| **Spam databases** | Payment is the spam filter. `topup` costs the relay one invoice and is rate-limited per PeerId (UCEP `RATE_LIMITED`); `attach` needs credit and a DID signature; `maxBytes` caps what a database can grow to; unpaid databases stay on the short default lease (S5). |
+| **Relay takes payment and does not pin** | Nothing is debited before the first successful sync, and debits are per day. Afterwards, challenges detect a relay that drops data; the client stops topping up and (optionally) publishes a negative attestation. The `maxCreditDays` cap limits what a vanishing relay can take, and N copies limit the damage. No enforceable refund: stated, not hidden. |
+| **Price manipulation in the registry** | Prices are not in the registry. Offers are signed by the relay key and fetched live; a price change applies to future days only and must be announced in the offer (`validUntil`). Sybil relays from one operator are visible as one `ownerAddress` once #53 Stage 1 binds peer to wallet both ways; different wallets for one operator are only caught by probers (ASN/IP). |
+| **Privacy: who pays for what** | The account links all databases of one DID at that relay, which their access controllers mostly reveal already. An app that wants them unlinkable uses separate identities. Lightning's onion routing hides the payer's node from the relay; a sponsor is named only through an optional signed note. Account statements are readable only with the DID's signature; receipts are kept locally (or in an encrypted OrbitDB), never published. Registry and attestations hold no customer data. |
+| **Refunds** | Lightning has none. Unused credit stays on the account. Policy proposal: on operator takedown or shutdown, pay the balance out to an invoice the owner supplies (DID-signed). Open decision. |
 | **Compromised relay VM** | The payment backend secret on the VM may create and look up invoices only, never pay (NWC permissions, LND invoice macaroon). A stolen VM cannot drain the operator's wallet. |
 | **Lost wallet or leaked NWC secret** | The module never holds funds or keys. The wallet is the user's own. A leaked NWC secret is capped by its budget and revoked in the wallet. |
-| **Replay** | A preimage is bound to `quoteId` and `dbAddress`; the receipt is signed; owner commands carry a nonce and a timestamp. |
+| **Replay** | A top-up receipt is bound to the DID and the `payment_hash`; DID-signed commands carry the relay's PeerId, a nonce and a timestamp. |
 
 **Legal and regulatory — open questions, not advice:**
 
-- The design keeps Le Space non-custodial. If a built-in balance were added later
-  (a Cashu mint, a hosted wallet), would that make it a custodian of customer funds
-  (e-money / payment services / MiCA questions)?
+- Each relay holds prepaid credit for its own service only: not transferable
+  between relays, not paid out except on shutdown. Is that outside e-money and
+  payment-services rules (e.g. a limited-network exclusion), and does the
+  `maxCreditDays` cap matter for that? Le Space holds no wallet funds and no keys.
 - Selling storage to EU consumers: VAT place-of-supply rules (OSS), invoices and
   receipts (GoBD — and #53's "invoices cannot be local-first").
 - A protocol fee on third-party relays (#53 Stage 4): money transmission, KYC.
@@ -657,9 +766,9 @@ Each stage stands on its own; stages 0–2 involve no money at all.
 | Stage | Ships | Depends on | Slots into |
 | --- | --- | --- | --- |
 | **P0** | UCEP `pinning` extension with `offer` (prices shown as "beta, free"), `has`, `prove`; module read-only: offers, plan, verify | S2/S3 (done) | replaces #61 |
-| **P1** | Free leases with expiry, owner, `retain`; the whole lifecycle incl. grace and S7 deletion — without payment; status view (point 5) | S6, S7 | S6/S7 |
-| **P2** | Payments on `fake` + regtest; hold-invoice flow; wallet adapters QR/WebLN/NWC; public demo on signet/Mutinynet | P1, Level 3 CI | S5 quotas = `maxBytes` |
-| **P3** | Mainnet on **our relay only**, small caps per lease, after the legal questions | P2, legal | #53 Stage 3 |
+| **P1** | Accounts per DID with free credit: `attach`, `db-status`, `account-status`, expiry, `retain`; the whole lifecycle incl. grace and S7 deletion, without payment; status view (point 5) | S6, S7 | S6/S7 |
+| **P2** | Payments on `fake` + regtest; top-up invoices, daily debit, sponsoring; wallet adapters QR/WebLN/NWC; public demo on signet/Mutinynet | P1, Level 3 CI | S5 quotas = `maxBytes` |
+| **P3** | Mainnet on **our relay only**, a small `maxCreditDays`, after the legal questions | P2, legal | #53 Stage 3 |
 | **P4** | Third-party relays; attestation-based reputation; counter-signature required | #53 Stage 1/2 | #53 Stage 3/4 |
 
 What can ship first, today, without any decision below: **P0**. It is #61 done in a
@@ -669,14 +778,19 @@ replicated the data" for free relays as well.
 ## Open decisions
 
 1. **Wallet** (point 1): **decided 2026-12-09**. Users pay with any Lightning wallet
-   (QR, WebLN, NWC), and there is no built-in passkey wallet. Nothing is left open here.
-2. **Payment backend for operators**: hold invoices are native in LND
-   (`AddHoldInvoice`/`SettleInvoice`/`CancelInvoice`), a plugin in CLN, and not part
-   of core NIP-47. Recommendation: LND (invoice-only macaroon) for our relay; NWC as
-   a plain-invoice backend for operators who want no node; the interface for all.
+   (QR, WebLN, NWC), and there is no required passkey wallet.
+   - 1b. **Optional built-in wallet in deContact**: Breez Spark through a custom
+     `PrfProvider` fed from the vault root (one passkey for identity and wallet), or
+     none? See "One credential for identity and money?".
+2. **Payment backend for operators**: with plain invoices only, NWC `make_invoice`
+   is enough (no own node); LND (invoice-only macaroon) or CLN for operators who run
+   one. Recommendation: NWC for our relay first, the interface for all.
+2b. **Credit model** (point 4, changed 2026-12-09): account per owner DID
+   (recommended), with `maxCreditDays` (proposed 90). What happens to unused credit on
+   detach, takedown or shutdown?
 3. **Tariff**: base per database + per MB (recommended) or per MB only; values from
    the S4 series; sat-denominated with optional EUR peg?
-4. **Grace period** and what an expired lease falls back to (free tier size).
+4. **Grace period** and what an expired database falls back to (free tier size).
 5. **Refund policy** on takedown or relay failure.
 6. **UCEP**: v1 with public commands and in-command authorization (recommended), or
    first write the revision-3 `PAYMENT` pairing mode?
