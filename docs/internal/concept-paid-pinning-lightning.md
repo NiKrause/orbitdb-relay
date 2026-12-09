@@ -43,7 +43,7 @@ flowchart LR
   subgraph Browser["Browser (local-first app)"]
     App["OrbitDB app<br/>(deContact, orbit-blog, …)"]
     Market["@le-space/pinning-market<br/>(new module)"]
-    Wallet["Wallet adapter<br/>PRF-Cashu · NWC · WebLN · QR"]
+    Wallet["Wallet adapter<br/>any Lightning wallet: QR · WebLN · NWC"]
     App --> Market
     Market --> Wallet
   end
@@ -81,77 +81,54 @@ Four channels, each carrying one thing:
 | Lightning | the money, and nothing else: one BOLT11 **hold** invoice per copy and period | any wallet can pay a BOLT11; the hold lets the relay take the money only after it has the data |
 | OrbitDB replication | the data itself | unchanged; the relay replicates as it does today |
 
-## 1. A passkey wallet that receives funds
+## 1. Wallets: any Lightning wallet pays, the relay operator's node receives
 
-### What exists
+**Changed 2026-12-09.** Point 1 of the request asked for a passkey wallet (via PRF,
+e.g. in deContact) that receives funds. That requirement is dropped. Payment is plain
+Lightning on both sides, and nobody needs a passkey-bound wallet.
 
-Checked on 2026-12-07 against `orbitdb-identity-provider-webauthn-did` 0.14.1 and
-deContact `origin/main` (c008ca4):
+- **Payee = the relay operator's Lightning node.** The relay creates one BOLT11 hold
+  invoice per copy and period through its payment backend (LND, CLN, or NWC for
+  plain invoices; open decision 2) and settles it once it has the data (point 4).
+  The payee side has nothing to do with passkeys, deContact or the browser.
+- **Payer = any Lightning wallet the user already has.** It only has to pay a BOLT11
+  invoice. The module defines one `Wallet` interface (`payInvoice(bolt11) →
+  { preimage? }`, optional `balance()`) and ships non-custodial adapters only:
 
-- **The provider already uses PRF**, with `eval.first` and a fixed per-RP input
-  `SHA-256("orbitdb-identity-provider-webauthn-did:prf:v2:" + rpId)`
-  (`src/webauthn/prf-input.js`). Everything else is HKDF-SHA256 over that output
-  with domain-separating `info` strings (`src/keystore/prf-keys.js`,
-  `deriveSubkey(prf, info)`): the derived OrbitDB signing key
-  (`…:signing-key:v1`), the keystore encryption key (`orbitdb/keystore-prf`).
-  A PRF-less authenticator is refused.
-- **deContact does not use the raw PRF output as its identity.** It keeps one
-  **vault root** (32 bytes; for a new vault, the first passkey's PRF output) sealed
-  in one slot per passkey, plus a BIP39 recovery-words slot, device linking and a
-  vault file (`src/lib/identity/vault.js`). Its identity is
-  `createSecretSigner(root, { info: 'decontact/identity/v1' })`, an Ed25519
-  `did:key`; sealing keys come from the same root under `decontact/seal/v1`.
-- **No wallet, Lightning, Cashu or Nostr code** exists in either.
+| Adapter | How | Auto-renewal | CI without real money |
+| --- | --- | --- | --- |
+| **QR / BOLT11** | the app shows the invoice; any wallet scans or copies it | no: each renewal is paid by hand | trivial (fake / regtest) |
+| **WebLN** | a browser extension (Alby etc.) pays, if present | no: one prompt per payment | fake provider |
+| **Nostr Wallet Connect** (NIP-47) | the user connects their own wallet (Alby Hub etc.) with a budget | **yes**: budgets (`max_amount`, monthly renewal in Alby's implementation) match a monthly fee | hosted faucet (`faucet.nwc.dev`) or a self-hosted wallet on regtest (unverified) |
+| **fake** | test backend, invoices settle on a test call | — | this is the CI wallet |
+
+- Le Space holds no funds and no wallet keys, and point 4 works with any wallet in
+  the world.
+- An NWC connection secret is stored by the app. deContact can encrypt it under
+  `HKDF(root, 'decontact/nwc/v1')` from its vault root. If the secret is lost, the
+  user makes a new connection, and no funds are lost.
+- Passkeys keep one job: the owner identity that signs lease commands, an ordinary
+  OrbitDB identity signature (point 4). That is identity, not money.
 - **The libp2p PeerId is random per device** and unrelated to the passkey
   (deContact lets `@helia/libp2p` create and persist it). That is why point 4 binds
   a lease to the owner identity and the receipt, not to a PeerId.
 
-Two facts from outside decide the design:
+### Not in the plan: a built-in passkey wallet
 
-- **PRF output is not reliably identical across synced devices.** Apple says it
-  should be; developers report iPhone-created passkeys giving a different PRF result
-  on a Mac, and across iOS versions (Apple developer forum thread 822523, 2026). A
-  wallet whose only copy of the seed is "PRF of this passkey" can lose its funds on
-  a device change.
-- **deContact's vault already solves that**: the passkey only *unlocks* the root;
-  the root survives as recovery words and in the other passkeys' slots.
+This is kept for the record, in case the idea returns. It was researched on 2026-12-07
+against `orbitdb-identity-provider-webauthn-did` 0.14.1 and deContact c008ca4:
 
-So the wallet seed must **not** be the PRF output. It is a subkey of the vault
-root: `walletSeed = HKDF(root, info = 'decontact/wallet/v1')` (32 bytes, used as
-BIP39 entropy where a library wants a mnemonic). It inherits every recovery path
-deContact already has, and the PRF quirk above stops mattering. For apps without a
-vault, the provider's `deriveSubkey` can produce the same from PRF — with the
-warning that they then need a backup of their own.
-
-### Options
-
-| Option | Browser-only | Custody | Recovery when the passkey is lost | CI without real money | Verdict |
-| --- | --- | --- | --- | --- | --- |
-| **External wallet via QR / BOLT11** (any wallet, WebLN if present) | yes | user's own | not our problem | trivial (fake / regtest) | **always available**, the baseline; no auto-renewal |
-| **Nostr Wallet Connect** (NIP-47) to the user's wallet (Alby Hub etc.) | yes, websockets only | user's own | the connection secret is encrypted under `HKDF(root, 'decontact/nwc/v1')`; lost → make a new connection, no funds lost | hosted faucet (`faucet.nwc.dev`) or a self-hosted wallet on regtest (unverified) | **recommended for auto-renewal**: budgets (`max_amount`, monthly renewal in Alby's implementation) match a monthly fee exactly |
-| **Cashu ecash, NUT-13 seed = wallet seed** (`cashu-ts`) | yes, pure TS over HTTP | **the mint** holds the funds | NUT-09 restore from the seed, if the mint URL is known and the mint still supports restore | excellent: `cdk-mintd` / nutshell with a fake Lightning backend, no node | **recommended as the built-in "passkey wallet"** for small balances; funding = a mint quote's BOLT11 paid from anywhere |
-| **Breez SDK – Spark**, mnemonic = wallet seed | yes (WASM, IndexedDB) | statechain: one honest operator, unilateral exit | from the seed | **weak**: no Lightning on Spark regtest; vendor docs say to test Lightning on mainnet | strongest self-custody; blocked on our "never real money in tests" rule until a local environment exists |
-| Breez SDK – Liquid (Boltz swaps) | yes | Liquid federation + swap | from the seed | unverified | fixed swap fee (~50 sat) is too much on 100-sat payments |
-| Lightning Labs Wavelength (Ark, WASM in a worker) | yes | Ark operator, unilateral exit | 16 bytes caller-supplied entropy | signet/testnet open | **alpha** (announced 2026-07-21); watch |
-| LDK in WASM, Greenlight, Mutiny | no / no / dead | — | — | — | out: no supported browser target; Mutiny shut down in 2024 |
-
-### Recommendation
-
-- The module defines one `Wallet` interface (`payInvoice(bolt11) → { preimage? }`,
-  optional `balance()`, `receive(amountSat) → bolt11`), and apps choose adapters.
-- **v1 ships only non-custodial adapters**: QR/WebLN and NWC. Le Space holds no
-  funds and no wallet keys, and point 4 works with any wallet in the world.
-- **The "passkey wallet that receives funds" of point 1 is Cashu**, seeded from
-  deContact's vault root, labelled as pocket money (a balance cap in the UI), on a
-  **test mint first** (P3). Receiving funds = a mint quote: the wallet shows a
-  BOLT11, anyone pays it, ecash appears. Paying a relay = melt against the relay's
-  hold invoice. Which mint, and whether Le Space must never run one itself, is a
-  legal and product decision (see open decisions) — running one makes us a
-  custodian.
-- **Spark stays the self-custodial alternative**, re-evaluated when its Lightning
-  paths can run without mainnet.
-- Not verified and needed before P3: whether a Cashu melt returns the preimage
-  (the receipt does not depend on it, the "who paid" proof does).
+- Neither package has wallet, Lightning, Cashu or Nostr code today.
+- PRF output is not reliably identical across synced devices (Apple developer forum
+  thread 822523, 2026). A seed taken straight from PRF can therefore lose funds on a
+  device change. deContact's vault root avoids that: it has recovery words and one
+  slot per passkey, and would yield a seed as `HKDF(root, 'decontact/wallet/v1')`.
+- Candidates were:
+  - Cashu (NUT-13 seed). The mint holds the funds, so whoever runs the mint becomes a custodian.
+  - Breez SDK Spark. It is self-custodial, but its Lightning paths cannot be tested without mainnet.
+  - Breez Liquid. Its ~50 sat swap fee is too much for 100-sat payments.
+  - Lightning Labs Wavelength. It is still alpha.
+  - LDK in WASM, Greenlight and Mutiny cannot be used in a browser.
 
 ## 2. How relays announce their service
 
@@ -466,13 +443,11 @@ flowchart LR
   `region` fields in `relay-bootstrap-v2`; discovery filter `service: 'pinning'`;
   dual-key attestation required when that filter is set; #53 Stage 1
   counter-signature. The relay VM image gets the pricing and payment env.
-- **`orbitdb-identity-provider-webauthn-did`**: nothing mandatory. `deriveSubkey`
-  already exists; document it as the supported way for an app *without* a vault to
-  get a wallet seed or an NWC-encryption key, with a reserved `info` namespace and
-  the cross-device PRF warning. The owner signature for lease commands is an
-  ordinary OrbitDB identity signature the relay already verifies.
-- **deContact (and other apps)**: a "Speicher" view (point 5) and the wallet UI
-  (point 1); apps call the new module, never a relay directly.
+- **`orbitdb-identity-provider-webauthn-did`**: no changes. The owner signature for lease
+  commands is an ordinary OrbitDB identity signature that the relay already verifies.
+- **deContact (and other apps)**: a storage view (point 5) and a "pay with Lightning"
+  step (QR, WebLN or an NWC connection, point 1). Apps call the new module, never a
+  relay directly.
 - **`ucep-spec` / `@le-space/ucep`**: nothing required for v1. Optional revision-3
   proposal: `PAYMENT` pairing mode (grant created by a settled invoice, with `did`
   binding).
@@ -492,7 +467,7 @@ import { alephDiscovery } from '@le-space/aleph-bootstrap'
 const market = createPinningMarket({
   libp2p,                                   // the app's own node
   discovery: alephDiscovery({ profile: 'orbitdb-relay', service: 'pinning' }),
-  wallet,                                   // see point 1: cashu(prf) | nwc | webln | qr | fake
+  wallet,                                   // any Lightning wallet (point 1): qr | webln | nwc | fake
   store,                                    // where receipts live (IndexedDB / an OrbitDB keyvalue)
   attestors: ['0x…prober1'],                // whose reputation to believe
 })
@@ -626,11 +601,9 @@ flowchart TB
   end
   subgraph L3["Level 3 — regtest Lightning (nightly / label, Docker)"]
     BTC["bitcoind regtest"] --- LND1["LND (payer)"] --- LND2["LND (relay operator)"]
-    MINT["Cashu mint (nutshell / cdk) on regtest"]
   end
   subgraph L4["Level 4 — browser (Playwright)"]
     P["test page: OrbitDB + module + wallet"]
-    VA["CDP virtual authenticator with PRF"]
   end
   L1 --> L2 --> L3 --> L4
 ```
@@ -647,13 +620,10 @@ flowchart TB
   so hold invoice accept/settle/cancel runs against real node software. Same suites,
   different backend switch. Ready-made stacks exist (`nigiri start --ln`,
   `BoltzExchange/regtest`); the setup script mines 101 blocks, funds, opens a channel,
-  mines 6. The Cashu wallet needs no Lightning at all in CI: `cdk-mintd` (or
-  nutshell) with its fake Lightning backend fills quotes automatically. Breez Spark
-  cannot be covered here — one more reason it is not the v1 wallet.
+  mines 6.
 - **Level 4** drives a minimal test page with Playwright: the market UI flow, the
-  status line of point 5, and the PRF wallet derivation through Chrome's CDP virtual
-  authenticator (PRF support in it is to be confirmed on the Chrome version CI
-  uses; otherwise inject the PRF output through a test hook).
+  status line of point 5, and payment through a stubbed WebLN provider and the fake
+  wallet.
 
 ## Security and abuse
 
@@ -663,16 +633,17 @@ flowchart TB
 | **Spam databases** | Payment is the spam filter. `quote` costs the relay nothing (no sync before an HTLC is held); `quote` is rate-limited per PeerId (UCEP `RATE_LIMITED`); `maxBytes` caps what a lease can grow to; unpaid databases stay on the short default lease (S5). |
 | **Relay takes payment and does not pin** | Hold invoice: no settlement without a successful first sync. Afterwards: challenges detect it, the client stops renewing and (optionally) publishes a negative attestation; short periods limit the loss; N copies limit the damage. No enforceable refund — stated, not hidden. |
 | **Price manipulation in the registry** | Prices are not in the registry. Offers are signed by the relay key and fetched live; the quote locks the price. Sybil relays from one operator are visible as one `ownerAddress` once #53 Stage 1 binds peer to wallet both ways; different wallets for one operator are only caught by probers (ASN/IP). |
-| **Privacy: who pays for what** | The relay learns which databases a payment covers and, for owner commands, the owner identity. Lightning's onion routing hides the payer's node from the relay; with the Cashu wallet the mint sees which invoice is melted, but blind signatures keep it from linking that to the user's deposits. Leases and receipts are kept locally (or in an encrypted OrbitDB), never published. Registry and attestations hold no customer data. |
+| **Privacy: who pays for what** | The relay learns which databases a payment covers and, for owner commands, the owner identity. Lightning's onion routing hides the payer's node from the relay. Leases and receipts are kept locally (or in an encrypted OrbitDB), never published. Registry and attestations hold no customer data. |
 | **Refunds** | Lightning has none. Policy proposal: on operator takedown, pro-rata credit (a new lease elsewhere, or a refund to an invoice the client supplies). Open decision. |
 | **Compromised relay VM** | The payment backend secret on the VM may create and look up invoices only, never pay (NWC permissions, LND invoice macaroon). A stolen VM cannot drain the operator's wallet. |
-| **Lost or stolen passkey** | See point 1: what the wallet holds is meant to be small change. |
+| **Lost wallet or leaked NWC secret** | The module never holds funds or keys. The wallet is the user's own. A leaked NWC secret is capped by its budget and revoked in the wallet. |
 | **Replay** | A preimage is bound to `quoteId` and `dbAddress`; the receipt is signed; owner commands carry a nonce and a timestamp. |
 
 **Legal and regulatory — open questions, not advice:**
 
-- If Le Space runs a Cashu mint or any custodial balance, does that make it a
-  custodian of customer funds (e-money / payment services / MiCA questions)?
+- The design keeps Le Space non-custodial. If a built-in balance were added later
+  (a Cashu mint, a hosted wallet), would that make it a custodian of customer funds
+  (e-money / payment services / MiCA questions)?
 - Selling storage to EU consumers: VAT place-of-supply rules (OSS), invoices and
   receipts (GoBD — and #53's "invoices cannot be local-first").
 - A protocol fee on third-party relays (#53 Stage 4): money transmission, KYC.
@@ -688,9 +659,8 @@ Each stage stands on its own; stages 0–2 involve no money at all.
 | **P0** | UCEP `pinning` extension with `offer` (prices shown as "beta, free"), `has`, `prove`; module read-only: offers, plan, verify | S2/S3 (done) | replaces #61 |
 | **P1** | Free leases with expiry, owner, `retain`; the whole lifecycle incl. grace and S7 deletion — without payment; status view (point 5) | S6, S7 | S6/S7 |
 | **P2** | Payments on `fake` + regtest; hold-invoice flow; wallet adapters QR/WebLN/NWC; public demo on signet/Mutinynet | P1, Level 3 CI | S5 quotas = `maxBytes` |
-| **P3** | Passkey PRF wallet in deContact on a test mint | P2, point 1 decision | — |
-| **P4** | Mainnet on **our relay only**, small caps per lease, after the legal questions | P3, legal | #53 Stage 3 |
-| **P5** | Third-party relays; attestation-based reputation; counter-signature required | #53 Stage 1/2 | #53 Stage 3/4 |
+| **P3** | Mainnet on **our relay only**, small caps per lease, after the legal questions | P2, legal | #53 Stage 3 |
+| **P4** | Third-party relays; attestation-based reputation; counter-signature required | #53 Stage 1/2 | #53 Stage 3/4 |
 
 What can ship first, today, without any decision below: **P0**. It is #61 done in a
 form that later carries payment, and the verification part answers "have they actually
@@ -698,10 +668,8 @@ replicated the data" for free relays as well.
 
 ## Open decisions
 
-1. **Wallet** (point 1): v1 with QR/WebLN + NWC only (recommended), and the built-in
-   passkey wallet as Cashu on a test mint in P3 — or Spark instead, accepting that
-   its Lightning paths cannot be tested without mainnet? And: may Le Space ever run
-   a mint?
+1. **Wallet** (point 1): **decided 2026-12-09**. Users pay with any Lightning wallet
+   (QR, WebLN, NWC), and there is no built-in passkey wallet. Nothing is left open here.
 2. **Payment backend for operators**: hold invoices are native in LND
    (`AddHoldInvoice`/`SettleInvoice`/`CancelInvoice`), a plugin in CLN, and not part
    of core NIP-47. Recommendation: LND (invoice-only macaroon) for our relay; NWC as
@@ -719,4 +687,4 @@ replicated the data" for free relays as well.
    default.
 9. **Module name**: `@le-space/pinning-market` (proposed) — or `relay-lease`,
    `orbitdb-pinning-client`.
-10. **Legal**: the questions above, before P4.
+10. **Legal**: the questions above, before P3.
