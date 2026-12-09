@@ -6,7 +6,7 @@ one design, names what was rejected and why, and ends with the decisions that ar
 the user's to make. No code moves until those are taken.
 
 > Concept: Satoshi / Lightning-based pinning (DBs + IPFS files), a payment layer for orbitdb-relay
-> 1. A passkey wallet via PRF, e.g. deContact, receives funds
+> 1. ~~A passkey wallet via PRF, e.g. deContact, receives funds~~ → **changed 2026-12-09:** the user pays with any Lightning wallet; the relay operator's Lightning node receives (section 1)
 > 2. OrbitDB relays announce their services via UCEP (region, location, reputation, price in sat/EUR/USD per MB/GB)
 > 3. Choosing the number of copies on different OrbitDB relays
 > 4. Unlocking the OrbitDB relays via a Lightning invoice or a libp2p stream?
