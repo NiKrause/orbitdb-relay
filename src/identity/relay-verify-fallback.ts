@@ -2,8 +2,8 @@ import {
   OrbitDBWebAuthnIdentityProviderFunction,
   verifyVarsigIdentity
 } from '@le-space/orbitdb-identity-provider-webauthn-did'
-import OrbitDBIdentityProviderDID from '@orbitdb/identity-provider-did'
 
+import { verifyDidIdentity } from './did-identity.js'
 import { verifyWorkerEd25519Identity } from './worker-ed25519.js'
 
 /**
@@ -58,7 +58,7 @@ export function createRelayVerifyIdentityFallback(
 
 export function defaultRelayVerifyIdentityDeps(): RelayVerifyIdentityDeps {
   return {
-    verifyDidIdentity: async (identity: any) => await OrbitDBIdentityProviderDID.verifyIdentity(identity),
+    verifyDidIdentity,
     verifyWebauthnIdentity: async (identity: any) =>
       await (OrbitDBWebAuthnIdentityProviderFunction as any).verifyIdentity(identity),
     verifyVarsigIdentity: async (identity: any) => await verifyVarsigIdentity(identity),

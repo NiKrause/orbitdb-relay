@@ -13,7 +13,7 @@ passkey-backed identities. It uses the same stack as
 | Provider | Source | Notes |
 | --- | --- | --- |
 | **`publickey`** | `@orbitdb/core` | The default OrbitDB identity provider. |
-| **`did`** | `@orbitdb/identity-provider-did` | DID-based identities (for example Ed25519 `did:key`). |
+| **`did`** | the relay (`src/identity/did-identity.ts`) | Identities as `@orbitdb/identity-provider-did` creates them; `did:key` is resolved. |
 | **`webauthn`** | worker WebAuthn + keystore | Verifies passkey-backed identities (for example Ed25519 `did:key` via the keystore). |
 | **`webauthn-varsig`** | hardware varsig identities | Verification uses the **embedded public key only**; no passkey lives on the server. |
 
@@ -23,7 +23,9 @@ The relay does not hold users' passkeys. It only needs to **verify** signatures 
 replicates. The verification fallback (`src/identity/relay-verify-fallback.ts`) routes each entry
 by its identity `type`:
 
-- `did` identities are verified through the DID provider.
+- `did` identities are verified by the relay's own verifier: the JWS in `signatures.publicKey` must verify
+  over the identity's signing key and must have been made by the DID the identity names. A proof that
+  cannot be read is a refusal.
 - `webauthn` identities are verified via the worker WebAuthn provider's `verifyIdentity`.
 - `webauthn-varsig` identities are verified using the public key embedded in the identity — the
   hardware authenticator is never contacted from the server.

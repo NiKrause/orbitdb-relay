@@ -82,8 +82,6 @@ import {
   verifyVarsigIdentity,
   withoutStaleIdentityCache,
 } from "@le-space/orbitdb-identity-provider-webauthn-did";
-import OrbitDBIdentityProviderDID from "@orbitdb/identity-provider-did";
-import * as KeyDIDResolver from "key-did-resolver";
 import { unixfs } from "@helia/unixfs";
 import { CID } from "multiformats/cid";
 import * as Block from "multiformats/block";
@@ -116,6 +114,7 @@ import {
   createRelayVerifyIdentityFallback,
   defaultRelayVerifyIdentityDeps,
 } from "../identity/relay-verify-fallback.js";
+import { RelayDidIdentityProvider } from "../identity/did-identity.js";
 import { inspectWorkerEd25519Identity } from "../identity/worker-ed25519.js";
 
 const DEFERRED_ACL_PREFIX = "/orbitdb-deferred/";
@@ -1637,9 +1636,8 @@ export class DatabaseService {
    * `orbitdb` controller. It then creates the OrbitDB instance with a relay
    * identities object that adds a `verifyIdentityFallback`: the relay must
    * verify writers signed under mixed modes (e.g. varsig plus non-varsig DID
-   * signatures), and the DID provider's `verifyIdentity` throws or leaks
-   * unhandled rejections for non-`did` shapes, so the fallback only runs DID
-   * JWS verification for actual `did` identities.
+   * signatures); the fallback routes each identity to the verifier of its
+   * `type`, and `did` identities to {@link verifyDidIdentity}.
    *
    * @param ipfs - A running IPFS/Helia node (must expose `libp2p`, `blockstore`
    * and `pins`). Stored on `this.ipfs`.
@@ -1650,8 +1648,10 @@ export class DatabaseService {
    * `accessControllers` option); they may not replace a built-in type.
    */
   async initialize(ipfs: any, directory?: string, accessControllers: AccessControllerModule[] = []) {
-    OrbitDBIdentityProviderDID.setDIDResolver(KeyDIDResolver.getResolver());
-    useIdentityProvider(OrbitDBIdentityProviderDID as any);
+    // `did` identities are verified by the relay's own provider, which waits for
+    // the proof and requires it to come from the DID the identity names
+    // (identity/did-identity.ts).
+    useIdentityProvider(RelayDidIdentityProvider as any);
     // Worker WebAuthn + keystore (type: webauthn); hardware varsig (type: webauthn-varsig)
     useIdentityProvider(OrbitDBWebAuthnIdentityProviderFunction as any);
     useIdentityProvider({
@@ -1678,9 +1678,7 @@ export class DatabaseService {
     // Add a fallback verifier for mixed writer modes (e.g. varsig + non-varsig DID signatures).
     const relayIdentities = {
       ...baseIdentities,
-      // Only run DID JWS verification for `did` identities. The DID provider's verifyIdentity
-      // builds a JWS from signatures.publicKey; calling it for webauthn / varsig shapes hits
-      // dids ("No kid found in jws") or unhandled rejections because verifyJWS is not awaited upstream.
+      // Routed by `identity.type`: DID JWS verification runs for `did` identities only.
       verifyIdentityFallback: createRelayVerifyIdentityFallback(
         defaultRelayVerifyIdentityDeps(),
       ),

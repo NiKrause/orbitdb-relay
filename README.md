@@ -167,7 +167,7 @@ The delegated todo access controller is part of the relay (`src/access/delegated
 The relay registers OrbitDB identity providers so it can verify oplog entries from peers that use passkey-backed identities (same stack as `@le-space/orbitdb-identity-provider-webauthn-did`):
 
 - `publickey` — default from `@orbitdb/core`
-- `did` — `@orbitdb/identity-provider-did`
+- `did` — identities as `@orbitdb/identity-provider-did` creates them, verified by the relay (`src/identity/did-identity.ts`): the proof must verify and come from the DID the identity names
 - `webauthn` — worker WebAuthn + keystore (e.g. Ed25519 `did:key` via keystore)
 - `webauthn-varsig` — hardware varsig identities (verification uses embedded public key only; no passkey on the server)
 

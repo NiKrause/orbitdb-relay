@@ -92,9 +92,9 @@
     "@multiformats/multiaddr": "^13.0.3",
     "@multiformats/multiaddr-matcher": "^1.7.0",
     "@orbitdb/core": "^4.0.2",
-    "@orbitdb/identity-provider-did": "^1.0.2",
     "blockstore-level": "^4.0.1",
     "datastore-level": "^13.0.1",
+    "dids": "^4.0.4",
     "dotenv": "^16.5.0",
     "helia": "^7.1.0",
     "interface-blockstore": "^7.0.1",
@@ -108,8 +108,12 @@
     "ws": "8.18.3"
   },
   "devDependencies": {
+    "@orbitdb/identity-provider-did": "^1.0.2",
     "@types/node": "^22.13.1",
     "@types/ws": "8.18.1",
+    "blockstore-core": "^7.0.1",
+    "datastore-core": "^12.0.1",
+    "key-did-provider-ed25519": "^4.0.2",
     "mocha": "^11.7.2",
     "typescript": "^5.8.3"
   },
