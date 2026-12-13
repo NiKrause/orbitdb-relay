@@ -49,6 +49,8 @@ export interface OrbitdbReplicationServiceApi {
   createPinningHttpHandlers(): PinningHttpHandlers;
   syncAllOrbitDBRecords(dbAddress: string): Promise<void>;
   readonly ipfs?: any | null;
+  /** The OrbitDB instance, once the service started; null before and after. */
+  readonly orbitdb?: any | null;
   start(): Promise<void>;
   stop(): Promise<void>;
   afterStart?(): Promise<void>;
@@ -933,6 +935,10 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
   get ipfs(): any | null {
     return this.ipfsInstance;
+  }
+
+  get orbitdb(): any | null {
+    return this.databaseService?.orbitdb ?? null;
   }
 
   createPinningHttpHandlers(): PinningHttpHandlers {

@@ -191,6 +191,24 @@ export function incWebSocketProtocolError(code: string): void {
   webSocketProtocolErrorCounter().labels(code).inc()
 }
 
+const UNHANDLED_REJECTIONS = 'relay_unhandled_rejections_total'
+
+/**
+ * Incremented for every promise rejection nobody handled
+ * (`services/unhandled-rejection-guard.ts`). Registered on first use, for the
+ * same reason as {@link webSocketProtocolErrorCounter}.
+ */
+export function incUnhandledRejection(): void {
+  const existing = client.register.getSingleMetric(UNHANDLED_REJECTIONS) as client.Counter<string> | undefined
+  const counter =
+    existing ??
+    new client.Counter({
+      name: UNHANDLED_REJECTIONS,
+      help: 'Promise rejections nobody handled; the relay logged them and kept running',
+    })
+  counter.inc()
+}
+
 /**
  * Storage figures as Prometheus gauges (S3).
  *

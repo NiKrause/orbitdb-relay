@@ -1,4 +1,5 @@
 import { createLibp2p } from 'libp2p'
+import type { Libp2p } from '@libp2p/interface'
 import { fromString as uint8ArrayFromString } from 'uint8arrays/from-string'
 import { privateKeyFromProtobuf } from '@libp2p/crypto/keys'
 import { join } from 'node:path'
@@ -11,6 +12,11 @@ import {
   webSocketLimitsFromEnv,
 } from './services/client-limits.js'
 import { guardWebSocketProtocolErrors } from './services/websocket-error-guard.js'
+import {
+  guardUnhandledRejections,
+  unhandledRejectionModeFromEnv,
+  type UnhandledRejectionMode,
+} from './services/unhandled-rejection-guard.js'
 import { initializeStorage } from './services/storage.js'
 import { MetricsServer } from './services/metrics.js'
 import { orbitdbReplicationService, type OrbitdbReplicationServiceApi } from './services/orbitdb-replication-service.js'
@@ -37,6 +43,14 @@ export type RelayOptions = {
    */
   accessControllers?: AccessControllerModule[]
   storageDir?: string
+  /**
+   * What a promise rejection nobody handled does to the process. `log`
+   * (default): it is counted and logged and the relay keeps running. `exit`:
+   * Node's default, the process ends. Without it RELAY_UNHANDLED_REJECTIONS
+   * decides. The listener is on `process`, so it covers the embedding
+   * application's rejections too, until `stop()`.
+   */
+  unhandledRejections?: UnhandledRejectionMode
   debugProtocols?: ConnectivityDebugProtocolsServiceInit
   pinningHttp?: {
     enabled?: boolean
@@ -48,6 +62,12 @@ export type RelayOptions = {
 
 export type RelayRuntime = {
   stop: () => Promise<void>
+  /** The relay's libp2p node, started. For example to `handle()` a protocol of your own. */
+  readonly libp2p: Libp2p
+  /** The Helia node on top of it, or null once the relay stopped. */
+  readonly ipfs: any | null
+  /** The relay's OrbitDB instance, or null once the relay stopped. */
+  readonly orbitdb: any | null
 }
 
 function readBooleanEnvVar(name: string): boolean | undefined {
@@ -184,6 +204,11 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
   // load configured access controllers before touching storage: a module that is
   // missing or exports none stops the relay here, with the reason
   const accessControllers = [...(opts.accessControllers ?? []), ...(await loadAccessControllersFromEnv())]
+  // From here on the relay handles input from peers; a rejection left unhandled
+  // anywhere below is reported instead of ending the process
+  // (services/unhandled-rejection-guard.ts).
+  const stopGuardingRejections =
+    (opts.unhandledRejections ?? unhandledRejectionModeFromEnv()) === 'log' ? guardUnhandledRejections() : () => {}
   const storage = await initializeStorage(storageDir)
   const { blockstore, datastore } = storage
 
@@ -273,6 +298,13 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
   }
 
   return {
+    libp2p: libp2p as unknown as Libp2p,
+    get ipfs() {
+      return orbitdbReplication.ipfs ?? null
+    },
+    get orbitdb() {
+      return orbitdbReplication.orbitdb ?? null
+    },
     stop: async () => {
       clearInterval(identifyPayloadTimer)
       stopReleasingReservations()
@@ -302,6 +334,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
       } catch {
         // ignore
       }
+      stopGuardingRejections()
     },
   }
 }

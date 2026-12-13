@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### `did` identities are verified by the relay itself
+- An identity of type `did` is accepted only when the proof in `signatures.publicKey` is a valid JWS over the identity's signing key **and** was made by the DID the identity names. Verification is awaited, and every failure is a refusal (`false`): a proof that cannot be parsed, a DID that does not resolve, a signature by another DID or over other data. New `src/identity/did-identity.ts`, registered for type `did` and used by the verification fallback.
+- `@orbitdb/identity-provider-did` is no longer used for verification and is now a development dependency (the tests create identities with it, as an app does). Identities it creates verify unchanged: `mocha/did-identity-verification.mjs` covers verification, the `ipfs` access controller, and replication of a `did` writer through a relay. `did:key` is the method resolved, as before. `dids` is a direct dependency now.
+- Update relays that replicate databases written by `did` identities.
+
+### A promise rejection nobody handled no longer ends the relay
+- `startRelay()` listens for `unhandledRejection`: each one is counted in the new `relay_unhandled_rejections_total` and logged with its stack, at most one line per minute carrying the number it stands for. The listener is removed by `stop()`. New `src/services/unhandled-rejection-guard.ts`; its header says how this differs from an `uncaughtException` net, which the relay still does not have.
+- `RELAY_UNHANDLED_REJECTIONS=exit` (or `startRelay({ unhandledRejections: 'exit' })`) keeps Node's default, the process ending. Alert on the counter: a rejection that used to restart the relay is now only visible there and in the log.
+
+### `startRelay()` returns the relay's handles
+- The runtime now carries `libp2p`, `ipfs` (Helia) and `orbitdb` beside `stop()`, so an embedding application can, for example, `libp2p.handle()` a protocol of its own right after start. `ipfs` and `orbitdb` are `null` once the relay stopped. `orbitdbReplicationService` exposes `orbitdb` the same way. Additive; existing callers are unaffected.
+
+### Tests
+- `blockstore-core` and `datastore-core`, which two test files import, are declared as development dependencies; `pnpm test` stopped at loading them on a fresh install.
+
 ### Fixed: `relay_storage_inventory_total` never had a value
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
 

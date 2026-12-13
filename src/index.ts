@@ -72,3 +72,11 @@ export {
   measureDisk,
   storageDirectoriesFor,
 } from './services/storage-usage.js'
+export type { UnhandledRejectionMode, UnhandledRejectionReporterInit } from './services/unhandled-rejection-guard.js'
+export {
+  UNHANDLED_REJECTIONS_ENV,
+  createUnhandledRejectionReporter,
+  guardUnhandledRejections,
+  unhandledRejectionModeFromEnv,
+} from './services/unhandled-rejection-guard.js'
+export { DID_IDENTITY_TYPE, RelayDidIdentityProvider, verifyDidIdentity } from './identity/did-identity.js'
