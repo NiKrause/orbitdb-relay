@@ -168,8 +168,10 @@ export const createHeliaNode = async () => {
  * A bare relay: libp2p with the OrbitDB replication service mounted and
  * nothing else, so a test can reach `services.orbitdbReplication` directly.
  */
-export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, accessControllers }) => {
-  const [{ initializeStorage }, { orbitdbReplicationService }] = await Promise.all([
+export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, accessControllers, peerRelays }) => {
+  // `peerRelays` (an init object, `{}` for the defaults) mounts the peer relay
+  // service beside the replication service, as `startRelay` does.
+  const [{ initializeStorage }, { orbitdbReplicationService, peerRelayService }] = await Promise.all([
     import('../../dist/services/storage.js'),
     import('../../dist/index.js'),
   ])
@@ -196,6 +198,9 @@ export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, acce
         storageDirectory: storageDir,
         accessControllers,
       }),
+      ...(peerRelays != null && typeof peerRelayService === 'function'
+        ? { peerRelays: peerRelayService(peerRelays) }
+        : {}),
     },
   })
 

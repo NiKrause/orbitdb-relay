@@ -332,6 +332,11 @@ export class DatabaseService {
    * the relay walk its blockstore.
    */
   storageUsage: StorageUsageTracker | null;
+  /**
+   * The blockstore on disk, when the embedder hands it over. `holdsOnDisk`
+   * asks it rather than `ipfs.blockstore`, which may go to the network.
+   */
+  localBlockstore: { has: (cid: any) => boolean | Promise<boolean> } | null;
   knownDatabasesByAddress: Set<string>;
   /** Manifest `name` by OrbitDB address (for logs / pubsub). */
   orbitDbNameByAddress: Map<string, string>;
@@ -365,6 +370,7 @@ export class DatabaseService {
     this.pinnedDatabasesByAddress = new Map();
     this.inventory = null;
     this.storageUsage = null;
+    this.localBlockstore = null;
     this.knownDatabasesByAddress = new Set();
     this.orbitDbNameByAddress = new Map();
     this.knownDatabasePeers = new Map();
@@ -634,6 +640,55 @@ export class DatabaseService {
    */
   isHeldOpen(dbAddress: string): boolean {
     return this.pinnedOpenDatabases.has(dbAddress);
+  }
+
+  /**
+   * Whether the relay holds this database on its disk, decided without asking
+   * the network: the inventory has a record of it (the relay has worked for
+   * it), or its manifest is in the local blockstore (the relay opened it, or
+   * fetched the manifest when an app subscribed to it). A database open right
+   * now counts as well.
+   *
+   * Used for a database a peer relay is subscribed to: one held here is opened
+   * so that the peer gets it, one not held is left alone.
+   */
+  async holdsOnDisk(dbAddress: string): Promise<boolean> {
+    if (!dbAddress?.startsWith(ORBITDB_PREFIX)) return false;
+    if (
+      this.pinnedOpenDatabases.has(dbAddress) ||
+      this.pinnedDatabasesByAddress.has(dbAddress) ||
+      this.inventory?.getDatabase(dbAddress) != null
+    ) {
+      return true;
+    }
+    const blockstore = this.localBlockstore;
+    if (blockstore == null) return false;
+    try {
+      const cid = CID.parse(parseAddress(dbAddress).hash, base58btc);
+      return (await blockstore.has(cid)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Publish the heads of a database this relay holds open to the database's
+   * topic.
+   *
+   * For a database opened from disk because a peer relay is subscribed to it:
+   * the peer subscribed before the database was open here, so OrbitDB saw no
+   * new subscription to answer with a heads exchange, and a sync pass that
+   * received nothing announces nothing. Without this the peer would wait for
+   * the next write.
+   */
+  async announceHeads(dbAddress: string): Promise<void> {
+    const db = this.pinnedOpenDatabases.get(dbAddress);
+    if (!db || this.isShuttingDown) return;
+    await this.republishHeadsToSubscribers(
+      dbAddress,
+      db,
+      this.orbitDbNameByAddress.get(dbAddress) ?? null,
+    );
   }
 
   /**

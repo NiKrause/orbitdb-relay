@@ -29,6 +29,15 @@ import { DatabaseService } from "./database.js";
 import type { AccessControllerModule } from "../access/configured-access-controllers.js";
 import { syncLog } from "../utils/logger.js";
 
+/**
+ * Tells which peers are other relays (`services/peer-relays.ts`). The answer
+ * may take as long as the peer's identify.
+ */
+export type PeerRelayClassifier = {
+  isPeerRelay(peer: unknown): boolean | Promise<boolean>;
+  isKnownPeerRelay(peer: unknown): boolean;
+};
+
 export type OrbitdbReplicationServiceInit = {
   datastore: Datastore;
   blockstore: Blockstore;
@@ -43,6 +52,12 @@ export type OrbitdbReplicationServiceInit = {
   storageDirectory?: string;
   /** Access controllers to register besides the built-in ones, e.g. an app's own. */
   accessControllers?: AccessControllerModule[];
+  /**
+   * Name of the libp2p service that tells which peers are other relays
+   * (`peerRelayService`). Default `peerRelays`; when the node has no such
+   * service every peer is treated alike, as before.
+   */
+  peerRelayServiceName?: string;
 };
 
 export interface OrbitdbReplicationServiceApi {
@@ -332,7 +347,9 @@ type OrbitdbReplicationHandlers = {
 export function setupOrbitdbReplicationHandlers(
   libp2p: Libp2pFacade,
   databaseService: DatabaseService,
+  options: { peerRelays?: PeerRelayClassifier | null } = {},
 ): OrbitdbReplicationHandlers {
+  const peerRelays = options.peerRelays ?? null;
   const syncQueue = new PQueue({ concurrency: 2 });
   const subscribedOrbitdbTopics = new Set<string>();
   const queuedOrbitdbSyncTopics = new Set<string>();
@@ -505,10 +522,14 @@ export function setupOrbitdbReplicationHandlers(
    *
    * @returns true when the sync finished inside the timeout.
    */
-  const runTopicSyncWithTimeout = async (topic: string): Promise<boolean> => {
+  const runTopicSyncWithTimeout = async (
+    topic: string,
+    announceHeads = false,
+  ): Promise<boolean> => {
     const work = (async () => {
       await ensureOrbitdbTopicSubscribed(topic);
       await databaseService.syncAllOrbitDBRecords(topic);
+      if (announceHeads) await databaseService.announceHeads(topic);
     })();
     // The detached run outlives the race on timeout; keep its rejection handled.
     work.catch(() => {});
@@ -549,7 +570,12 @@ export function setupOrbitdbReplicationHandlers(
     syncRetryBackoff.set(topic, { notBefore: Date.now() + delayMs, delayMs });
   };
 
-  const scheduleOrbitdbTopicSync = (topic: string) => {
+  /**
+   * @param announceHeads publish the database's heads once the sync has it
+   * open: for a database opened for a peer relay, see
+   * {@link DatabaseService.announceHeads}.
+   */
+  const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
     if (!topic?.startsWith("/orbitdb/") || queuedOrbitdbSyncTopics.has(topic))
       return;
     // OrbitDB replicates a database the relay holds open by itself, and the
@@ -565,7 +591,7 @@ export function setupOrbitdbReplicationHandlers(
       .add(async () => {
         activeSyncStartedAt.set(topic, Date.now());
         try {
-          if (await runTopicSyncWithTimeout(topic)) {
+          if (await runTopicSyncWithTimeout(topic, announceHeads)) {
             syncRetryBackoff.delete(topic);
           } else {
             noteSyncSetback(topic);
@@ -585,6 +611,26 @@ export function setupOrbitdbReplicationHandlers(
       });
   };
 
+  /**
+   * A database a peer relay is subscribed to. This relay does not take a
+   * database because another relay has it:
+   *   - held open here: OrbitDB exchanges by itself, nothing to do;
+   *   - held on disk, not open (after a restart): opened and its heads
+   *     published, so the peer gets it;
+   *   - not held: left alone. No manifest is fetched and no sync is queued.
+   * It is fetched from the peer relay once an app that reaches this relay
+   * subscribes to it, by the ordinary path below.
+   */
+  const servePeerRelayTopic = (topic: string) => {
+    if (databaseService.isHeldOpen(topic)) return;
+    void databaseService
+      .holdsOnDisk(topic)
+      .then((held) => {
+        if (held && !isShuttingDown) scheduleOrbitdbTopicSync(topic, true);
+      })
+      .catch(() => {});
+  };
+
   const pubsubMessageHandler = (event: any) => {
     if (isShuttingDown) return;
     const msg = event.detail;
@@ -600,30 +646,55 @@ export function setupOrbitdbReplicationHandlers(
       );
     }
     if (msg.topic?.startsWith("/orbitdb/")) {
+      if (peerRelays?.isKnownPeerRelay(msg.from) === true) {
+        servePeerRelayTopic(msg.topic);
+        return;
+      }
       fetchManifestChainOnFirstSight(msg.topic);
       scheduleOrbitdbTopicSync(msg.topic);
     }
   };
 
+  const handleSubscriptions = (
+    peerId: unknown,
+    subscriptions: any[],
+    fromPeerRelay: boolean,
+  ) => {
+    if (isShuttingDown) return;
+    for (const subscription of subscriptions) {
+      if (subscription.subscribe !== false && peerId != null) {
+        databaseService.rememberDatabasePeer(subscription.topic, peerId);
+      }
+      if (fromPeerRelay) {
+        if (subscription.subscribe !== false) {
+          servePeerRelayTopic(subscription.topic);
+        }
+        continue;
+      }
+      fetchManifestChainOnFirstSight(subscription.topic);
+      scheduleOrbitdbTopicSync(subscription.topic);
+    }
+  };
+
   const subscriptionChangeHandler = (event: any) => {
     if (isShuttingDown) return;
-    if (event.detail?.subscriptions) {
-      for (const subscription of event.detail.subscriptions) {
-        if (subscription.topic?.startsWith("/orbitdb/")) {
-          if (
-            subscription.subscribe !== false &&
-            event.detail?.peerId != null
-          ) {
-            databaseService.rememberDatabasePeer(
-              subscription.topic,
-              event.detail.peerId,
-            );
-          }
-          fetchManifestChainOnFirstSight(subscription.topic);
-          scheduleOrbitdbTopicSync(subscription.topic);
-        }
-      }
+    const subscriptions = (event.detail?.subscriptions ?? []).filter(
+      (subscription: any) => subscription?.topic?.startsWith("/orbitdb/"),
+    );
+    if (subscriptions.length === 0) return;
+    const peerId = event.detail?.peerId;
+    // A peer's subscriptions can arrive before its identify has completed, so
+    // the answer may have to be waited for. Without a peer relay service the
+    // handler stays synchronous.
+    const verdict = peerRelays?.isPeerRelay(peerId) ?? false;
+    if (typeof verdict === "boolean") {
+      handleSubscriptions(peerId, subscriptions, verdict);
+      return;
     }
+    verdict.then(
+      (fromPeerRelay) => handleSubscriptions(peerId, subscriptions, fromPeerRelay),
+      () => handleSubscriptions(peerId, subscriptions, false),
+    );
   };
 
   /**
@@ -792,6 +863,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       );
     }
     databaseService.inventory = inventory;
+    databaseService.localBlockstore = this.init.blockstore as any;
 
     // The disk figures of S3. Measured on an interval and only read from cache
     // by `/pinning/stats` and `/metrics`, so neither route can be used to make
@@ -814,6 +886,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       const replicationHandlers = setupOrbitdbReplicationHandlers(
         libp2p,
         databaseService,
+        { peerRelays: this.findPeerRelayService() },
       );
 
       // After `initialize`, so the first measurement sees OrbitDB's directory
@@ -952,6 +1025,22 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
   async syncAllOrbitDBRecords(dbAddress: string): Promise<void> {
     await this.requireDatabaseService().syncAllOrbitDBRecords(dbAddress);
+  }
+
+  /** The node's peer relay service, if it has one. */
+  private findPeerRelayService(): PeerRelayClassifier | null {
+    try {
+      const service = this.components[
+        this.init.peerRelayServiceName ?? "peerRelays"
+      ];
+      return typeof service?.isPeerRelay === "function" &&
+        typeof service?.isKnownPeerRelay === "function"
+        ? service
+        : null;
+    } catch {
+      // libp2p's components throw for a service that is not there.
+      return null;
+    }
   }
 
   private requireDatabaseService(): DatabaseService {
