@@ -23,6 +23,13 @@ Relays find each other and stop copying each other's databases; heads that Orbit
 - `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` and `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER` set gossipsub's bounds on what one peer may announce; unset, gossipsub's defaults stay. The second needs gossipsub 17 or later and has no effect with the gossipsub 16 this package installs.
 - New dependency `@le-space/aleph-bootstrap`, loaded only when the Aleph list is switched on. Docs: `docs/docusaurus/docs/concepts/peer-relays.md`.
 
+### A promise rejection nobody handled no longer ends the relay
+- `startRelay()` listens for `unhandledRejection`: each one is counted in the new `relay_unhandled_rejections_total` and logged with its stack, at most one line per minute carrying the number it stands for. The listener is removed by `stop()`. New `src/services/unhandled-rejection-guard.ts`; its header says how this differs from an `uncaughtException` net, which the relay still does not have.
+- `RELAY_UNHANDLED_REJECTIONS=exit` (or `startRelay({ unhandledRejections: 'exit' })`) keeps Node's default, the process ending. Alert on the counter: a rejection that used to restart the relay is now only visible there and in the log.
+
+### `startRelay()` returns the relay's handles
+- The runtime now carries `libp2p`, `ipfs` (Helia) and `orbitdb` beside `stop()`, so an embedding application can, for example, `libp2p.handle()` a protocol of its own right after start. `ipfs` and `orbitdb` are `null` once the relay stopped. `orbitdbReplicationService` exposes `orbitdb` the same way. Additive; existing callers are unaffected.
+
 ### Fixed: `relay_storage_inventory_total` never had a value
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
 

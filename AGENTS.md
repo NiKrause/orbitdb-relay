@@ -46,6 +46,8 @@ The primary consumer is the CLI `orbitdb-relay`, but the library export also exp
 9. Print startup markers:
    - Logs `Relay PeerId: ...` and the node’s multiaddrs (used by Playwright in downstream tests)
 
+`startRelay()` returns `{ stop, libp2p, ipfs, orbitdb }`; `ipfs` and `orbitdb` are getters that answer `null` after `stop()`.
+
 Shutdown:
 
 - CLI wires `SIGINT`/`SIGTERM` to `runtime.stop()` (best-effort cleanup).
@@ -185,6 +187,7 @@ Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 
 - `DATASTORE_PATH` / `RELAY_DATASTORE_PATH`: storage directory root
 - `TEST_PRIVATE_KEY` / `RELAY_PRIV_KEY`: hex-encoded protobuf private key bytes (only used when running with `--test`)
+- `RELAY_UNHANDLED_REJECTIONS=exit`: keep Node's default (the process ends on an unhandled promise rejection). Default `log`; see Sharp Edges
 - `RELAY_ACCESS_CONTROLLERS`: comma-separated modules with additional OrbitDB access controllers (`src/access/configured-access-controllers.ts`); built-in types cannot be replaced
 
 ### libp2p network
@@ -280,6 +283,7 @@ Note: `src/utils/logger.ts` uses `@libp2p/logger` namespaces under `le-space:rel
 - Sync waits for update events before enqueueing pin jobs; if no update is observed during timeout, no new media pin enqueue occurs in that sync run.
 - Shutdown now attempts coordinated queue/listener teardown, metrics server close, OrbitDB stop, and IPFS/libp2p stop; ordering still matters when extending lifecycle code.
 - An inbound WebSocket frame `ws` refuses to parse (unmasked from a client, invalid opcode, reserved bit) is reported as an `'error'` event on the `ws` `WebSocket`, which `@libp2p/websockets` does not listen for, so Node rethrows it and the process exits — two unauthenticated bytes, a remote DoS. The guard is `guardWebSocketProtocolErrors` (`src/services/websocket-error-guard.ts`), wired in `startRelay` right after the client limiter, and it wraps the same `wsServer.handleUpgrade` to attach a handler to every socket the listener hands out. Keep it attached; there is no `process.on('uncaughtException')` net behind it, on purpose (see the module's header). The relay warns at startup when a `/ws` listener exists that the guard did not reach. Refusals are logged at most once per minute, with the number they stand for, and counted in `relay_websocket_protocol_errors_total{code}`.
+- `startRelay` listens for `unhandledRejection` (`src/services/unhandled-rejection-guard.ts`): the rejection is counted in `relay_unhandled_rejections_total` and logged under flood control, and the relay keeps running. The listener is on `process`, so it also covers the application that embeds `startRelay`, until `stop()`. This is not the `uncaughtException` net the WebSocket guard argues against, and there still is none; the module's header says why the two differ. A new code path must not lean on it: handle your rejections, and treat a rising counter as a bug report.
 - `@libp2p/prometheus-metrics` calls `register.clear()` while libp2p starts, so a `prom-client` metric created at module load (as `orbitdb_sync_total` is) is dropped from the default registry and never reaches `/metrics`. `incWebSocketProtocolError` registers its counter on first use to dodge that; a new metric should do the same.
 - Under heavy load, **Node** can rarely **abort** in **`CipherJob` / `errors->Empty()`** (OpenSSL/WebCrypto thread pool), often involving **`@peculiar/webcrypto`** (libp2p TLS/WebRTC). Mitigations: **`UV_THREADPOOL_SIZE`** (e.g. `1` to serialize), **`RELAY_DISABLE_WEBRTC`**, or a different Node patch build — see **`docs/docusaurus/docs/getting-started/systemd.md`** (Troubleshooting).
 

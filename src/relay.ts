@@ -1,4 +1,5 @@
 import { createLibp2p } from 'libp2p'
+import type { Libp2p } from '@libp2p/interface'
 import { fromString as uint8ArrayFromString } from 'uint8arrays/from-string'
 import { privateKeyFromProtobuf } from '@libp2p/crypto/keys'
 import { join } from 'node:path'
@@ -11,6 +12,11 @@ import {
   webSocketLimitsFromEnv,
 } from './services/client-limits.js'
 import { guardWebSocketProtocolErrors } from './services/websocket-error-guard.js'
+import {
+  guardUnhandledRejections,
+  unhandledRejectionModeFromEnv,
+  type UnhandledRejectionMode,
+} from './services/unhandled-rejection-guard.js'
 import { initializeStorage } from './services/storage.js'
 import { MetricsServer } from './services/metrics.js'
 import { orbitdbReplicationService, type OrbitdbReplicationServiceApi } from './services/orbitdb-replication-service.js'
@@ -44,6 +50,14 @@ export type RelayOptions = {
    * what `RELAY_PEERS`, `RELAY_PEER_*` set.
    */
   peerRelays?: PeerRelayServiceInit
+  /**
+   * What a promise rejection nobody handled does to the process. `log`
+   * (default): it is counted and logged and the relay keeps running. `exit`:
+   * Node's default, the process ends. Without it RELAY_UNHANDLED_REJECTIONS
+   * decides. The listener is on `process`, so it covers the embedding
+   * application's rejections too, until `stop()`.
+   */
+  unhandledRejections?: UnhandledRejectionMode
   debugProtocols?: ConnectivityDebugProtocolsServiceInit
   pinningHttp?: {
     enabled?: boolean
@@ -55,6 +69,12 @@ export type RelayOptions = {
 
 export type RelayRuntime = {
   stop: () => Promise<void>
+  /** The relay's libp2p node, started. For example to `handle()` a protocol of your own. */
+  readonly libp2p: Libp2p
+  /** The Helia node on top of it, or null once the relay stopped. */
+  readonly ipfs: any | null
+  /** The relay's OrbitDB instance, or null once the relay stopped. */
+  readonly orbitdb: any | null
 }
 
 function readBooleanEnvVar(name: string): boolean | undefined {
@@ -200,130 +220,149 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
   // load configured access controllers before touching storage: a module that is
   // missing or exports none stops the relay here, with the reason
   const accessControllers = [...(opts.accessControllers ?? []), ...(await loadAccessControllersFromEnv())]
-  const storage = await initializeStorage(storageDir)
-  const { blockstore, datastore } = storage
+  // From here on the relay handles input from peers; a rejection left unhandled
+  // anywhere below is reported instead of ending the process
+  // (services/unhandled-rejection-guard.ts).
+  const stopGuardingRejections =
+    (opts.unhandledRejections ?? unhandledRejectionModeFromEnv()) === 'log' ? guardUnhandledRejections() : () => {}
+  try {
+    const storage = await initializeStorage(storageDir)
+    const { blockstore, datastore } = storage
 
-  let privateKey = storage.privateKey
-  const injectedPrivateKeyHex = process.env.RELAY_PRIV_KEY || (isTestMode ? process.env.TEST_PRIVATE_KEY : undefined)
-  if (injectedPrivateKeyHex) {
-    privateKey = privateKeyFromProtobuf(uint8ArrayFromString(injectedPrivateKeyHex, 'hex'))
-  }
-
-  const libp2p = await createLibp2p(
-    createLibp2pConfig(privateKey, datastore, {
-      orbitdbReplication: orbitdbReplicationService({
-        datastore,
-        blockstore,
-        orbitdbDirectory: join(storageDir, 'orbitdb'),
-        storageDirectory: storageDir,
-        accessControllers,
-      }),
-      // Other relays this one stays connected to, and how it tells a relay
-      // from an app. With nothing set it dials nobody.
-      peerRelays: peerRelayService({ ...peerRelayInitFromEnv(), ...(opts.peerRelays ?? {}) }),
-      ...(debugProtocols != null
-        ? {
-            connectivityDebugProtocols: connectivityDebugProtocolsService(debugProtocols),
-          }
-        : {}),
-      // The attest relay as a libp2p protocol, handed to the attest relay
-      // beside this one (relay-button's image runs it on 127.0.0.1:8787).
-      ...(!['off', 'false', '0'].includes(String(process.env.RELAY_ATTEST_BRIDGE ?? '').toLowerCase())
-        ? {
-            attestBridge: attestBridgeService({ bridgeUrl: process.env.RELAY_ATTEST_BRIDGE_URL || undefined }),
-          }
-        : {}),
-    }),
-  )
-  attachOrbitdbHeadsStreamLogging(libp2p as any)
-  // Limits per client by its own IP, also behind the proxy (services/client-limits.ts).
-  guardWebSocketUpgrades(libp2p as any, createClientLimiter(webSocketLimitsFromEnv()))
-  // A frame ws refuses to parse must close that one connection, not the relay
-  // (services/websocket-error-guard.ts). The guard reaches the listeners'
-  // WebSocketServer; say so when a WebSocket listener exists that it did not,
-  // because then an unmasked frame is again enough to stop the process.
-  const guardedWebSocketListeners = guardWebSocketProtocolErrors(libp2p as any)
-  if (guardedWebSocketListeners === 0 && libp2p.getMultiaddrs().some((ma) => ma.toString().includes('/ws'))) {
-    console.warn(
-      '⚠️  No WebSocket listener could be guarded against frame errors; an unparseable frame may stop the relay (services/websocket-error-guard.ts)',
-    )
-  }
-  const stopReleasingReservations = releaseReservationsOnDisconnect(libp2p as any)
-  const orbitdbReplication = (libp2p as any).services.orbitdbReplication as OrbitdbReplicationServiceApi
-  const cleanupEventHandlers = await setupEventHandlers(libp2p as any)
-
-  const metricsServer = new MetricsServer({
-    getLibp2p: () => libp2p as any,
-    pinning: pinningWithPeerRelays(
-      orbitdbReplication.createPinningHttpHandlers(),
-      (libp2p as any).services.peerRelays as PeerRelayServiceApi,
-    ),
-    getHelia: () => orbitdbReplication.ipfs ?? null,
-    pinningHttp: {
-      enabled: opts.pinningHttp?.enabled ?? true,
-      fallbackMode: opts.pinningHttp?.fallbackMode ?? 'pinned-first-network-fallback',
-      catTimeoutMs: opts.pinningHttp?.catTimeoutMs,
-      syncTimeoutMs: opts.pinningHttp?.syncTimeoutMs,
-    },
-  })
-  await metricsServer.start()
-  metricsServer.attachAutoTlsFromLibp2p(libp2p as any)
-
-  // Identify is dropped whole once it passes the client's maxMessageSize, so a
-  // relay can lose `hop` from every peer's view without anything failing
-  // locally (#50). Report the number rather than wait for the symptom. The
-  // config keeps `/orbitdb/heads/*` out of identify, so they are not counted.
-  const identifySummary = () =>
-    summariseIdentifyPayload(libp2p as any, undefined, { excludeOrbitdbHeads: true })
-  setIdentifyPayloadProvider(identifySummary)
-  const warnIdentifyPayload = createIdentifyPayloadWarner((message, detail) => {
-    console.warn(`⚠️  ${message}`, detail)
-  })
-  warnIdentifyPayload(identifySummary())
-  const identifyPayloadTimer = setInterval(() => {
-    try {
-      warnIdentifyPayload(identifySummary())
-    } catch {
-      // observability must never take the relay down
+    let privateKey = storage.privateKey
+    const injectedPrivateKeyHex = process.env.RELAY_PRIV_KEY || (isTestMode ? process.env.TEST_PRIVATE_KEY : undefined)
+    if (injectedPrivateKeyHex) {
+      privateKey = privateKeyFromProtobuf(uint8ArrayFromString(injectedPrivateKeyHex, 'hex'))
     }
-  }, 60_000)
-  identifyPayloadTimer.unref?.()
 
-  if (loggingConfig.enableGeneralLogs) {
-    log('Relay PeerId: %s', libp2p.peerId.toString())
-    log('p2p addr: %o', libp2p.getMultiaddrs().map((ma) => ma.toString()))
-  }
+    const libp2p = await createLibp2p(
+      createLibp2pConfig(privateKey, datastore, {
+        orbitdbReplication: orbitdbReplicationService({
+          datastore,
+          blockstore,
+          orbitdbDirectory: join(storageDir, 'orbitdb'),
+          storageDirectory: storageDir,
+          accessControllers,
+        }),
+        // Other relays this one stays connected to, and how it tells a relay
+        // from an app. With nothing set it dials nobody.
+        peerRelays: peerRelayService({ ...peerRelayInitFromEnv(), ...(opts.peerRelays ?? {}) }),
+        ...(debugProtocols != null
+          ? {
+              connectivityDebugProtocols: connectivityDebugProtocolsService(debugProtocols),
+            }
+          : {}),
+        // The attest relay as a libp2p protocol, handed to the attest relay
+        // beside this one (relay-button's image runs it on 127.0.0.1:8787).
+        ...(!['off', 'false', '0'].includes(String(process.env.RELAY_ATTEST_BRIDGE ?? '').toLowerCase())
+          ? {
+              attestBridge: attestBridgeService({ bridgeUrl: process.env.RELAY_ATTEST_BRIDGE_URL || undefined }),
+            }
+          : {}),
+      }),
+    )
+    attachOrbitdbHeadsStreamLogging(libp2p as any)
+    // Limits per client by its own IP, also behind the proxy (services/client-limits.ts).
+    guardWebSocketUpgrades(libp2p as any, createClientLimiter(webSocketLimitsFromEnv()))
+    // A frame ws refuses to parse must close that one connection, not the relay
+    // (services/websocket-error-guard.ts). The guard reaches the listeners'
+    // WebSocketServer; say so when a WebSocket listener exists that it did not,
+    // because then an unmasked frame is again enough to stop the process.
+    const guardedWebSocketListeners = guardWebSocketProtocolErrors(libp2p as any)
+    if (guardedWebSocketListeners === 0 && libp2p.getMultiaddrs().some((ma) => ma.toString().includes('/ws'))) {
+      console.warn(
+        '⚠️  No WebSocket listener could be guarded against frame errors; an unparseable frame may stop the relay (services/websocket-error-guard.ts)',
+      )
+    }
+    const stopReleasingReservations = releaseReservationsOnDisconnect(libp2p as any)
+    const orbitdbReplication = (libp2p as any).services.orbitdbReplication as OrbitdbReplicationServiceApi
+    const cleanupEventHandlers = await setupEventHandlers(libp2p as any)
 
-  return {
-    stop: async () => {
-      clearInterval(identifyPayloadTimer)
-      stopReleasingReservations()
-      setIdentifyPayloadProvider(null)
+    const metricsServer = new MetricsServer({
+      getLibp2p: () => libp2p as any,
+      pinning: pinningWithPeerRelays(
+        orbitdbReplication.createPinningHttpHandlers(),
+        (libp2p as any).services.peerRelays as PeerRelayServiceApi,
+      ),
+      getHelia: () => orbitdbReplication.ipfs ?? null,
+      pinningHttp: {
+        enabled: opts.pinningHttp?.enabled ?? true,
+        fallbackMode: opts.pinningHttp?.fallbackMode ?? 'pinned-first-network-fallback',
+        catTimeoutMs: opts.pinningHttp?.catTimeoutMs,
+        syncTimeoutMs: opts.pinningHttp?.syncTimeoutMs,
+      },
+    })
+    await metricsServer.start()
+    metricsServer.attachAutoTlsFromLibp2p(libp2p as any)
+
+    // Identify is dropped whole once it passes the client's maxMessageSize, so a
+    // relay can lose `hop` from every peer's view without anything failing
+    // locally (#50). Report the number rather than wait for the symptom. The
+    // config keeps `/orbitdb/heads/*` out of identify, so they are not counted.
+    const identifySummary = () =>
+      summariseIdentifyPayload(libp2p as any, undefined, { excludeOrbitdbHeads: true })
+    setIdentifyPayloadProvider(identifySummary)
+    const warnIdentifyPayload = createIdentifyPayloadWarner((message, detail) => {
+      console.warn(`⚠️  ${message}`, detail)
+    })
+    warnIdentifyPayload(identifySummary())
+    const identifyPayloadTimer = setInterval(() => {
       try {
-        await cleanupEventHandlers?.()
+        warnIdentifyPayload(identifySummary())
       } catch {
-        // ignore
+        // observability must never take the relay down
       }
-      try {
-        await metricsServer.stop()
-      } catch {
-        // ignore
-      }
-      try {
-        await libp2p.stop()
-      } catch {
-        // ignore
-      }
-      try {
-        await datastore.close()
-      } catch {
-        // ignore
-      }
-      try {
-        await blockstore.close()
-      } catch {
-        // ignore
-      }
-    },
+    }, 60_000)
+    identifyPayloadTimer.unref?.()
+
+    if (loggingConfig.enableGeneralLogs) {
+      log('Relay PeerId: %s', libp2p.peerId.toString())
+      log('p2p addr: %o', libp2p.getMultiaddrs().map((ma) => ma.toString()))
+    }
+
+    return {
+      libp2p: libp2p as unknown as Libp2p,
+      get ipfs() {
+        return orbitdbReplication.ipfs ?? null
+      },
+      get orbitdb() {
+        return orbitdbReplication.orbitdb ?? null
+      },
+      stop: async () => {
+        clearInterval(identifyPayloadTimer)
+        stopReleasingReservations()
+        setIdentifyPayloadProvider(null)
+        try {
+          await cleanupEventHandlers?.()
+        } catch {
+          // ignore
+        }
+        try {
+          await metricsServer.stop()
+        } catch {
+          // ignore
+        }
+        try {
+          await libp2p.stop()
+        } catch {
+          // ignore
+        }
+        try {
+          await datastore.close()
+        } catch {
+          // ignore
+        }
+        try {
+          await blockstore.close()
+        } catch {
+          // ignore
+        }
+        stopGuardingRejections()
+      },
+    }
+  } catch (error) {
+    // a relay that did not start leaves no listener behind
+    stopGuardingRejections()
+    throw error
   }
 }
