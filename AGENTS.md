@@ -147,18 +147,21 @@ Important caveat for agents:
 
 ### 6. Peer relays (relays connected to each other)
 
-Operator reference: `docs/docusaurus/docs/concepts/peer-relays.md`. Opt-in; with nothing set no relay is dialled.
+Operator reference: `docs/docusaurus/docs/concepts/peer-relays.md`. Dialling is opt-in (with nothing set no relay is dialled); recognising is on by default (`RELAY_PEER_PROTOCOL=off`).
 
 `src/services/peer-relays.ts` is a libp2p service (`peerRelays`, mounted by `startRelay`) with two jobs:
 
-- **Find, choose, keep.** `RELAY_PEERS` are always dialled. `RELAY_PEER_DISCOVERY=aleph` reads the open list of announced relays (`alephPeerRelaySource` in `src/config/peer-relays-env.ts`, `@le-space/aleph-bootstrap`, imported on first read). Every listed relay is unknown: at most `RELAY_PEER_MAX`, at random, public addresses only (`isPublicDialAddress`: host names are resolved and checked, `/dnsaddr` and circuits refused), never itself. "Answers" = connection + identify + gossipsub + (peer protocol or circuit hop). One that does not answer is hung up on, loses its place and waits out a doubling backoff. A lost one gets one redial.
-- **Recognise.** The service handles `/orbitdb-relay/peer/1.0.0` only so that identify announces it. `isPeerRelay(peer)` is true for a peer that announces it and for a peer this relay dialled as a peer relay; it waits for identify when a peer's subscriptions arrive first (gossipsub adds a peer on its inbound stream, before identify).
+- **Find, choose, keep.** `RELAY_PEERS` are always dialled, before and independently of the list. `RELAY_PEER_DISCOVERY=aleph` reads the open list of announced relays (`alephPeerRelaySource` in `src/config/peer-relays-env.ts`, `@le-space/aleph-bootstrap`, imported on first read; 5 pages, each read by itself, under the read's abort signal). Every listed relay is unknown: at most `RELAY_PEER_MAX`, at random, never itself, at most 256 entries and 8 addresses each. `isPublicDialAddress` is a strict allow-list: public IP + `tcp`, `tcp/ws`, `udp/quic-v1` or `udp/webrtc-direct/certhash` + `/p2p/<id>`. No host names for list entries: nothing is looked up, and the address dialled is the address checked. "Answers" = connection + identify + gossipsub + (peer protocol or circuit hop). One that does not answer loses its place and waits out a doubling backoff; only the connection that dial opened is closed. A lost one is redialled after a second; from the second loss of a connection that did not last `stableMs` the backoff applies.
+- **Recognise.** The service handles `/orbitdb-relay/peer/1.0.0` only so that identify announces it. `isPeerRelay(peer)` is true for a peer that announces it, for a named relay, and for a listed relay whose place is `connected`; it waits for identify when a peer's subscriptions arrive first (gossipsub adds a peer on its inbound stream, before identify).
 
 `setupOrbitdbReplicationHandlers` asks that service (found by name in the libp2p components, `findPeerRelayService`; absent, every peer is treated alike). For a topic a **peer relay** is subscribed to (`servePeerRelayTopic`): held open → nothing; `DatabaseService.holdsOnDisk()` (inventory record or manifest in the local blockstore, no network) → queue a sync, which opens it, then `DatabaseService.announceHeads()` (the peer subscribed before the database was open, so OrbitDB sees no new subscription to answer); not held → ignored, no fast lane, no sync. `rememberDatabasePeer` still records the peer relay.
 
 - A relay does not take a database because a peer relay has it. Do not add a path that opens, fetches or subscribes on a peer relay's subscription for a database `holdsOnDisk()` is false for.
 - A claim to be a relay gets a peer less, never more. Keep it that way: nothing may be granted on `isPeerRelay`.
-- A peer id from the list alone must never make a peer a "peer relay" — only a completed dial to it (authenticated by noise) or its own announcement does.
+- A peer id from the list alone must never make a peer a "peer relay" — only a completed dial to it (authenticated by noise) or its own announcement does. A place in state `waiting` or `dialling` is not one (`holdsPlace`).
+- A list entry must never cost a connected peer its connection: `connect()` does not dial a listed peer that is connected already and closes only a connection its own dial opened. libp2p's `openConnection` returns an existing connection without dialling, so "the dial succeeded" does not mean "this service opened it".
+- After `connect()` the place is `connected` only if a connection is still open; `onDisconnect` acts on `connected` places only, so a peer that went during the check would otherwise never be dialled again.
+- Stop aborts the list read and running dials (`stopping`). Keep new waits under that signal.
 - Two relays cannot run in one process (OrbitDB's `./orbitdb/identities` lock); `mocha/lib/relay-child.mjs` forks one process per relay.
 
 ### 7. Prometheus metrics endpoint

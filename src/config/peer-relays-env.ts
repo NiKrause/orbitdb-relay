@@ -46,36 +46,53 @@ export type AlephPeerRelaySourceOptions = {
   fetch?: typeof fetch
 }
 
+/** Pages of the list that are read, 50 posts each. */
+export const ALEPH_PEER_RELAY_PAGES = 5
+
 /**
  * The relays announced on Aleph, read with `@le-space/aleph-bootstrap`, the
  * package the apps use. The package is loaded on the first read, so a relay
  * that does not use the list does not load it.
  *
  * `browserDialableOnly: false`: this is a server, it can dial TCP and QUIC.
- * The package keeps public addresses only; the peer relay service checks each
- * address again before it dials.
+ *
+ * `discoverAlephBootstrapRecords` stops at the first page that yields a
+ * usable relay, which is what an app wants: one relay to start from. Here the
+ * choice among the candidates is random, so each of the first
+ * `ALEPH_PEER_RELAY_PAGES` pages is asked for by itself and the results are
+ * put together, the newer record of a peer first.
+ *
+ * The package keeps public addresses only; the peer relay service applies its
+ * own, narrower rule to every address before it dials.
  */
 export function alephPeerRelaySource(options: AlephPeerRelaySourceOptions = {}): PeerRelaySource {
-  return async (): Promise<PeerRelayCandidate[]> => {
+  return async ({ signal }): Promise<PeerRelayCandidate[]> => {
     const { discoverAlephBootstrapRecords, filterPublicMultiaddrs } = await import('@le-space/aleph-bootstrap')
-    const records = await discoverAlephBootstrapRecords({
-      profile: options.profile ?? DEFAULT_PEER_RELAY_ALEPH_PROFILE,
-      ...(options.registrationId != null ? { registrationId: options.registrationId } : {}),
-      ...(options.apiHost ? { apiHost: options.apiHost } : {}),
-      ...(options.channel ? { channel: options.channel } : {}),
-      ...(options.ref ? { ref: options.ref } : {}),
-      ...(options.requireDualKeyAttestation ? { requireDualKeyAttestation: true } : {}),
-      ...(options.fetch ? { fetch: options.fetch } : {}),
-      browserDialableOnly: false,
-    })
-    const candidates: PeerRelayCandidate[] = []
-    for (const record of records) {
-      const content = record.content
-      if (content == null || typeof content.peerId !== 'string') continue
-      const multiaddrs = filterPublicMultiaddrs(content.multiaddrs ?? [], { browserDialableOnly: false })
-      if (multiaddrs.length > 0) candidates.push({ peerId: content.peerId, multiaddrs })
+    const baseFetch = options.fetch ?? globalThis.fetch
+    const candidates = new Map<string, PeerRelayCandidate>()
+    for (let page = 1; page <= ALEPH_PEER_RELAY_PAGES; page++) {
+      signal.throwIfAborted()
+      const records = await discoverAlephBootstrapRecords({
+        profile: options.profile ?? DEFAULT_PEER_RELAY_ALEPH_PROFILE,
+        ...(options.registrationId != null ? { registrationId: options.registrationId } : {}),
+        ...(options.apiHost ? { apiHost: options.apiHost } : {}),
+        ...(options.channel ? { channel: options.channel } : {}),
+        ...(options.ref ? { ref: options.ref } : {}),
+        ...(options.requireDualKeyAttestation ? { requireDualKeyAttestation: true } : {}),
+        // The package sets no deadline on its requests; this one ends with the read.
+        fetch: ((input: any, init?: any) => baseFetch(input, { ...init, signal })) as typeof fetch,
+        browserDialableOnly: false,
+        page,
+        maxPages: 1,
+      })
+      for (const record of records) {
+        const content = record.content
+        if (content == null || typeof content.peerId !== 'string' || candidates.has(content.peerId)) continue
+        const multiaddrs = filterPublicMultiaddrs(content.multiaddrs ?? [], { browserDialableOnly: false })
+        if (multiaddrs.length > 0) candidates.set(content.peerId, { peerId: content.peerId, multiaddrs })
+      }
     }
-    return candidates
+    return Array.from(candidates.values())
   }
 }
 

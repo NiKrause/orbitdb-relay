@@ -7,18 +7,18 @@
  *    Relays read from a list (`init.discover`, the Aleph registry in
  *    production) are candidates: the list is open, so every entry is treated
  *    as unknown. Up to `max` of them are dialled, chosen at random, on public
- *    addresses only, never this relay itself. One that answers keeps its
+ *    IP addresses only, never this relay itself. One that answers keeps its
  *    place; one that does not loses it to another candidate and is not tried
  *    again until a backoff has passed.
  *
  * 2. **Recognise.** A relay that runs this service announces
  *    `/orbitdb-relay/peer/1.0.0` in identify. `isPeerRelay()` is true for a
- *    peer that announces it and for a peer this relay dialled as a peer relay.
- *    The replication handlers use it: a database a peer relay is subscribed to
- *    is not taken because of that subscription
- *    (`services/orbitdb-replication-service.ts`). Saying "I am a relay"
- *    therefore gets a peer less, not more, which is why the announcement
- *    needs no proof.
+ *    peer that announces it, for a relay the operator named, and for a listed
+ *    relay once a dial to it has completed and it answered. The replication
+ *    handlers use it: a database a peer relay is subscribed to is not taken
+ *    because of that subscription (`services/orbitdb-replication-service.ts`).
+ *    Saying "I am a relay" therefore gets a peer less, not more, which is why
+ *    the announcement needs no proof.
  *
  * "Answers" means: the connection opened, identify completed within
  * `identifyTimeoutMs`, the peer speaks gossipsub (`/meshsub/…`; OrbitDB's
@@ -27,11 +27,13 @@
  * protocol above or the circuit relay hop protocol, which relays older than
  * this service announce too.
  *
+ * A list entry is somebody's claim about a peer id. It decides nothing about
+ * a peer that is connected already: such a peer keeps its connection whatever
+ * the list says, and is a peer relay only by its own announcement.
+ *
  * With no named relays and no list, nothing is dialled; only the recognition
  * half runs.
  */
-import { lookup } from 'node:dns/promises'
-
 import { logger } from '@libp2p/logger'
 import { isPrivateIp } from '@libp2p/utils'
 import { multiaddr, type Multiaddr } from '@multiformats/multiaddr'
@@ -48,11 +50,14 @@ const PEER_RELAY_TAG_VALUE = 100
 
 export const DEFAULT_PEER_RELAY_MAX = 8
 export const DEFAULT_PEER_RELAY_REFRESH_MS = 15 * 60_000
+/** Entries of one list read that are kept, and addresses of one entry. */
+export const PEER_RELAY_MAX_CANDIDATES = 256
+export const PEER_RELAY_MAX_ADDRESSES = 8
 
 /** One relay as a list names it. */
 export type PeerRelayCandidate = { peerId: string; multiaddrs: string[] }
 /** Reads the list of announced relays. May throw; the last list is then kept. */
-export type PeerRelaySource = () => Promise<PeerRelayCandidate[]>
+export type PeerRelaySource = (options: { signal: AbortSignal }) => Promise<PeerRelayCandidate[]>
 
 export type PeerRelayServiceInit = {
   /** Multiaddrs of relays the operator named, each ending in `/p2p/<peer id>`. Always dialled. */
@@ -63,6 +68,8 @@ export type PeerRelayServiceInit = {
   max?: number
   /** How often the list is read again. */
   refreshMs?: number
+  /** How long one read of the list may take. */
+  listTimeoutMs?: number
   /** How often places are checked and free ones filled. */
   maintainMs?: number
   /** How long a dial may take. */
@@ -71,6 +78,8 @@ export type PeerRelayServiceInit = {
   identifyTimeoutMs?: number
   /** How long a lost peer relay is given before it is dialled again. */
   redialDelayMs?: number
+  /** A connection that lasted this long was a good one: the next loss starts without a backoff. */
+  stableMs?: number
   /** First wait after a failure; doubles with each further one, up to `maxBackoffMs`. */
   backoffMs?: number
   maxBackoffMs?: number
@@ -78,8 +87,8 @@ export type PeerRelayServiceInit = {
   recognise?: boolean
   /** For tests. */
   random?: () => number
-  /** Addresses a host name resolves to. For tests; `dns.lookup` otherwise. */
-  resolveHost?: (host: string) => Promise<string[]>
+  /** Which listed addresses may be dialled. For tests on 127.0.0.1; `isPublicDialAddress` otherwise. */
+  addressFilter?: (addr: string) => boolean
 }
 
 export type PeerRelayStats = {
@@ -109,7 +118,7 @@ export interface PeerRelayServiceApi {
   /** Like `isPeerRelay`, from what is known now; never waits. */
   isKnownPeerRelay(peer: unknown): boolean
   stats(): PeerRelayStats
-  /** One pass: read the list when due, dial what is missing. */
+  /** One pass: dial what is missing, read the list when due. */
   maintain(): Promise<void>
 }
 
@@ -121,6 +130,7 @@ type Place = {
   /** Not dialled before this time. */
   notBefore: number
   delayMs: number
+  connectedAt: number
 }
 
 type IdentifiedPeer = { relay: boolean; gossipsub: boolean; hop: boolean }
@@ -133,51 +143,56 @@ function peerIdOfAddress(addr: string): string | null {
   return index > 0 && parts[index + 1] ? parts[index + 1] : null
 }
 
+/** The shapes a listed address may have after its IP: what the relay's transports dial directly. */
+const DIRECT_SHAPES = new Set([
+  'tcp',
+  'tcp/ws',
+  'udp/quic-v1',
+  'udp/webrtc-direct/certhash',
+  'udp/webrtc-direct/certhash/certhash',
+])
+
+function isPublicIp(family: string, ip: string): boolean {
+  if (isPrivateIp(ip) !== false) return false
+  if (family === 'ip4') return Number(ip.split('.')[0]) < 224
+  // Global unicast (2000::/3) only. The first group is written without
+  // leading zeros, so four digits starting with 2 or 3 is exactly that range.
+  return /^[23][0-9a-f]{3}:/.test(ip)
+}
+
 /**
- * Whether an address from the open list may be dialled: a public IP, or a
- * host name that resolves to public IPs only. Circuit addresses and
- * `/dnsaddr` are refused: a peer relay has to be reachable directly, and a
- * `/dnsaddr` record can name any address.
+ * Whether an address from the open list may be dialled: a public IP followed
+ * by one of the transports the relay dials directly, and a peer id. Nothing
+ * else: no host names (the address dialled is then the address checked, and
+ * no lookup is made for a list entry), no `/dnsaddr`, no circuit, no `/sni/`,
+ * nothing stacked behind the transport.
+ *
+ * A relay that is reachable by host name only can be named in `RELAY_PEERS`.
  */
-export async function isPublicDialAddress(
-  addr: string,
-  resolveHost: (host: string) => Promise<string[]>,
-): Promise<boolean> {
-  let components: Array<{ name: string; value?: string }>
+export function isPublicDialAddress(addr: string): boolean {
+  let components: Array<{ name: string; value?: string | null }>
   try {
-    components = multiaddr(addr).getComponents() as any
+    // Through the binary form, so that the IP is in its canonical spelling.
+    components = multiaddr(multiaddr(addr).bytes).getComponents() as any
   } catch {
     return false
   }
-  if (components.some((c) => c.name === 'p2p-circuit' || c.name === 'dnsaddr')) return false
-  const host = components[0]
-  if (host?.value == null) return false
-  if (host.name === 'ip4' || host.name === 'ip6') return isPrivateIp(host.value) === false
-  if (host.name === 'dns' || host.name === 'dns4' || host.name === 'dns6') {
-    const name = host.value.toLowerCase()
-    if (name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local')) return false
-    try {
-      const ips = await resolveHost(host.value)
-      return ips.length > 0 && ips.every((ip) => isPrivateIp(ip) === false)
-    } catch {
-      return false
-    }
-  }
-  return false
-}
-
-async function lookupAll(host: string): Promise<string[]> {
-  return (await lookup(host, { all: true })).map((entry) => entry.address)
+  const [host, ...rest] = components
+  const last = rest.pop()
+  if (host?.value == null || last?.name !== 'p2p' || !last.value) return false
+  if (host.name !== 'ip4' && host.name !== 'ip6') return false
+  if (!DIRECT_SHAPES.has(rest.map((c) => c.name).join('/'))) return false
+  return isPublicIp(host.name, host.value)
 }
 
 export class PeerRelayService implements PeerRelayServiceApi {
   readonly [Symbol.toStringTag] = '@le-space/orbitdb-relay-peer-relays'
 
   private readonly components: any
-  private readonly init: Required<Omit<PeerRelayServiceInit, 'named' | 'discover' | 'random' | 'resolveHost'>>
+  private readonly init: Required<Omit<PeerRelayServiceInit, 'named' | 'discover' | 'random' | 'addressFilter'>>
   private readonly discover: PeerRelaySource | null
   private readonly random: () => number
-  private readonly resolveHost: (host: string) => Promise<string[]>
+  private readonly addressFilter: (addr: string) => boolean
 
   private readonly places = new Map<string, Place>()
   private candidates = new Map<string, PeerRelayCandidate>()
@@ -185,32 +200,37 @@ export class PeerRelayService implements PeerRelayServiceApi {
   private readonly backoff = new Map<string, { notBefore: number; delayMs: number }>()
   /** What identify said about each connected peer. */
   private readonly identified = new Map<string, IdentifiedPeer>()
-  private readonly identifyWaiters = new Map<string, Array<() => void>>()
+  private readonly identifyWaiters = new Map<string, Set<() => void>>()
 
   private listReadAt = 0
   private listEverRead = false
   private timer: ReturnType<typeof setInterval> | null = null
   private soon: ReturnType<typeof setTimeout> | null = null
+  private soonAt = 0
   private running: Promise<void> | null = null
   private again = false
   private started = false
+  /** Aborted on stop: ends a list read and the dials that are under way. */
+  private stopping = new AbortController()
 
   constructor(components: any, init: PeerRelayServiceInit = {}) {
     this.components = components
     this.init = {
       max: init.max ?? DEFAULT_PEER_RELAY_MAX,
       refreshMs: init.refreshMs ?? DEFAULT_PEER_RELAY_REFRESH_MS,
+      listTimeoutMs: init.listTimeoutMs ?? 30_000,
       maintainMs: init.maintainMs ?? 30_000,
       dialTimeoutMs: init.dialTimeoutMs ?? 15_000,
       identifyTimeoutMs: init.identifyTimeoutMs ?? 10_000,
       redialDelayMs: init.redialDelayMs ?? 1_000,
+      stableMs: init.stableMs ?? 60_000,
       backoffMs: init.backoffMs ?? 60_000,
       maxBackoffMs: init.maxBackoffMs ?? 60 * 60_000,
       recognise: init.recognise ?? true,
     }
     this.discover = init.discover ?? null
     this.random = init.random ?? Math.random
-    this.resolveHost = init.resolveHost ?? lookupAll
+    this.addressFilter = init.addressFilter ?? isPublicDialAddress
 
     const self = text(components.peerId)
     for (const addr of init.named ?? []) {
@@ -222,7 +242,17 @@ export class PeerRelayService implements PeerRelayServiceApi {
       if (peerId === self) continue
       const place = this.places.get(peerId)
       if (place) place.addrs.push(addr)
-      else this.places.set(peerId, { peerId, addrs: [addr], named: true, state: 'waiting', notBefore: 0, delayMs: 0 })
+      else {
+        this.places.set(peerId, {
+          peerId,
+          addrs: [addr],
+          named: true,
+          state: 'waiting',
+          notBefore: 0,
+          delayMs: 0,
+          connectedAt: 0,
+        })
+      }
     }
   }
 
@@ -244,23 +274,34 @@ export class PeerRelayService implements PeerRelayServiceApi {
     this.identified.delete(peerId)
     this.wake(peerId)
     const place = this.places.get(peerId)
-    if (place == null || place.state !== 'connected') return
-    // Given one more dial after a short wait: a connection also drops when
-    // the database service reconnects a subscriber on purpose.
+    if (place != null && place.state === 'connected') this.lost(place)
+  }
+
+  /**
+   * A kept peer relay has no connection any more. It is dialled again after a
+   * short wait: a connection also drops when the database service reconnects
+   * a subscriber on purpose. A connection that did not last `stableMs` does
+   * not count as a good one, and the wait doubles from one loss to the next.
+   */
+  private lost(place: Place): void {
+    const lasted = Date.now() - place.connectedAt
+    if (lasted >= this.init.stableMs) place.delayMs = 0
+    const wait = Math.max(this.init.redialDelayMs, place.delayMs)
+    place.delayMs = Math.min(Math.max(place.delayMs * 2, this.init.backoffMs), this.init.maxBackoffMs)
     place.state = 'waiting'
-    place.notBefore = Date.now() + this.init.redialDelayMs
-    log('lost %s, dialling again', peerId)
-    this.maintainSoon(this.init.redialDelayMs)
+    place.notBefore = Date.now() + wait
+    log('lost %s, dialling again in %d s', place.peerId, Math.round(wait / 1000))
+    this.maintainSoon(wait)
   }
 
   private wake(peerId: string): void {
     const waiters = this.identifyWaiters.get(peerId)
     if (waiters == null) return
-    this.identifyWaiters.delete(peerId)
-    for (const resolve of waiters) resolve()
+    for (const resolve of Array.from(waiters)) resolve()
   }
 
   async start(): Promise<void> {
+    this.stopping = new AbortController()
     this.components.events.addEventListener('peer:identify', this.onIdentify)
     this.components.events.addEventListener('peer:disconnect', this.onDisconnect)
     if (this.init.recognise) {
@@ -290,6 +331,7 @@ export class PeerRelayService implements PeerRelayServiceApi {
     if (this.soon != null) clearTimeout(this.soon)
     this.timer = null
     this.soon = null
+    this.stopping.abort()
     for (const peerId of Array.from(this.identifyWaiters.keys())) this.wake(peerId)
     await this.running?.catch(() => {})
   }
@@ -302,19 +344,29 @@ export class PeerRelayService implements PeerRelayServiceApi {
     }
   }
 
+  /**
+   * A relay the operator named is a peer relay from the start. A listed one
+   * is only once a dial to it has completed and it answered: the entry alone
+   * says nothing about the peer that carries that id.
+   */
+  private holdsPlace(peerId: string): boolean {
+    const place = this.places.get(peerId)
+    return place != null && (place.named || place.state === 'connected')
+  }
+
   isKnownPeerRelay(peer: unknown): boolean {
     if (peer == null) return false
     const peerId = text(peer)
-    return this.places.has(peerId) || this.identified.get(peerId)?.relay === true
+    return this.holdsPlace(peerId) || this.identified.get(peerId)?.relay === true
   }
 
   isPeerRelay(peer: unknown): boolean | Promise<boolean> {
     if (peer == null) return false
     const peerId = text(peer)
-    if (this.places.has(peerId)) return true
+    if (this.holdsPlace(peerId)) return true
     const known = this.identified.get(peerId)
     if (known != null) return known.relay
-    if (!this.init.recognise || !this.hasOpenConnection(peer)) return false
+    if (!this.init.recognise || this.openConnections(peerId).length === 0) return false
     return this.waitForIdentify(peerId, this.init.identifyTimeoutMs).then(() => this.isKnownPeerRelay(peerId))
   }
 
@@ -363,8 +415,13 @@ export class PeerRelayService implements PeerRelayServiceApi {
     return await this.running
   }
 
+  /** A pass in `delayMs`, unless one is due sooner anyway. */
   private maintainSoon(delayMs: number): void {
-    if (!this.started || this.soon != null) return
+    if (!this.started) return
+    const at = Date.now() + delayMs + 10
+    if (this.soon != null && this.soonAt <= at) return
+    if (this.soon != null) clearTimeout(this.soon)
+    this.soonAt = at
     this.soon = setTimeout(() => {
       this.soon = null
       void this.maintain()
@@ -374,14 +431,19 @@ export class PeerRelayService implements PeerRelayServiceApi {
 
   private async maintainOnce(): Promise<void> {
     if (!this.started) return
-    const now = Date.now()
-    if (this.discover != null && (!this.listEverRead || now - this.listReadAt >= this.init.refreshMs)) {
-      await this.readList()
-    }
+    let now = Date.now()
 
+    // Places that exist first, named ones among them: they do not wait for
+    // the list.
     const dials: Array<Promise<void>> = []
     for (const place of this.places.values()) {
       if (place.state === 'waiting' && now >= place.notBefore) dials.push(this.dial(place))
+    }
+
+    if (this.discover != null && (!this.listEverRead || now - this.listReadAt >= this.init.refreshMs)) {
+      await this.readList()
+      if (!this.started) return
+      now = Date.now()
     }
 
     const self = text(this.components.peerId)
@@ -401,37 +463,56 @@ export class PeerRelayService implements PeerRelayServiceApi {
         state: 'waiting',
         notBefore: 0,
         delayMs: this.backoff.get(candidate.peerId)?.delayMs ?? 0,
+        connectedAt: 0,
       }
       this.places.set(candidate.peerId, place)
       taken++
       dials.push(this.dial(place))
     }
     await Promise.allSettled(dials)
+
+    // A place that waits for its next dial gets a pass when that is due, not
+    // only at the next interval.
+    let next = Infinity
+    for (const place of this.places.values()) {
+      if (place.state === 'waiting') next = Math.min(next, place.notBefore)
+    }
+    const wait = next - Date.now()
+    if (wait < this.init.maintainMs) this.maintainSoon(Math.max(wait, 0))
   }
 
   private async readList(): Promise<void> {
+    // Whatever comes of it, the list is not asked again before the next
+    // refresh is due.
+    this.listReadAt = Date.now()
+    this.listEverRead = true
+    const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(this.init.listTimeoutMs)])
     try {
-      const list = await this.discover!()
+      const list = await new Promise<PeerRelayCandidate[]>((resolve, reject) => {
+        // The read may not honour the signal, so the wait ends with it too.
+        signal.addEventListener('abort', () => reject(new Error('timed out or stopped')), { once: true })
+        this.discover!({ signal }).then(resolve, reject)
+      })
       const next = new Map<string, PeerRelayCandidate>()
       for (const entry of list) {
-        if (typeof entry?.peerId !== 'string' || !Array.isArray(entry.multiaddrs)) continue
-        // An address has to name the peer the entry is for.
-        const multiaddrs = entry.multiaddrs.filter(
-          (addr) => typeof addr === 'string' && peerIdOfAddress(addr) === entry.peerId,
-        )
+        if (next.size >= PEER_RELAY_MAX_CANDIDATES) break
+        if (typeof entry?.peerId !== 'string' || !Array.isArray(entry.multiaddrs) || next.has(entry.peerId)) continue
+        // An address has to name the peer the entry is for, and to be one
+        // this relay dials for a list entry.
+        const multiaddrs = entry.multiaddrs
+          .filter((addr) => typeof addr === 'string' && peerIdOfAddress(addr) === entry.peerId && this.addressFilter(addr))
+          .slice(0, PEER_RELAY_MAX_ADDRESSES)
         if (multiaddrs.length > 0) next.set(entry.peerId, { peerId: entry.peerId, multiaddrs })
       }
       this.candidates = next
-      this.listReadAt = Date.now()
-      this.listEverRead = true
-      // A relay that left the list needs no backoff record any more.
-      for (const peerId of Array.from(this.backoff.keys())) if (!next.has(peerId)) this.backoff.delete(peerId)
+      // A backoff is kept until it has run out, also for a relay that is not
+      // on the list at the moment.
+      const now = Date.now()
+      for (const [peerId, wait] of this.backoff) {
+        if (now >= wait.notBefore && !next.has(peerId)) this.backoff.delete(peerId)
+      }
       log('list read, %d relays', next.size)
     } catch (error: any) {
-      // Not read again before the next refresh is due either: a list that
-      // cannot be read is not asked on every pass.
-      this.listReadAt = Date.now()
-      this.listEverRead = true
       log('list could not be read, keeping the last one: %s', error?.message || String(error))
     }
   }
@@ -445,9 +526,12 @@ export class PeerRelayService implements PeerRelayServiceApi {
       reason = error?.message || String(error)
     }
     if (!this.started) return
+    // The peer may have gone while the dial was being checked; its disconnect
+    // was then seen before this place was `connected`.
+    if (reason === '' && this.openConnections(place.peerId).length === 0) reason = 'connection closed'
     if (reason === '') {
       place.state = 'connected'
-      place.delayMs = 0
+      place.connectedAt = Date.now()
       this.backoff.delete(place.peerId)
       log('connected to %s (%s), %d connected', place.peerId, place.named ? 'named' : 'from the list', this.stats().connected)
       return
@@ -471,10 +555,21 @@ export class PeerRelayService implements PeerRelayServiceApi {
 
   /** @returns `''` when the peer answers, else why it does not */
   private async connect(place: Place): Promise<string> {
+    const wasConnected = this.openConnections(place.peerId).length > 0
+    if (!place.named && wasConnected) {
+      // Connected already, by its own doing or for another reason. It takes
+      // the place if it is a relay; if not, nothing is done to it.
+      await this.waitForIdentify(place.peerId, this.init.identifyTimeoutMs)
+      const known = this.identified.get(place.peerId)
+      if (!(known != null && known.gossipsub && (known.relay || known.hop))) return 'connected already, not as a relay'
+      await this.tag(this.openConnections(place.peerId)[0]?.remotePeer)
+      return ''
+    }
+
     const addrs: Multiaddr[] = []
     for (const addr of place.addrs) {
       // The operator's own choice is dialled whatever its address.
-      if (!place.named && !(await isPublicDialAddress(addr, this.resolveHost))) continue
+      if (!place.named && !this.addressFilter(addr)) continue
       try {
         addrs.push(multiaddr(addr))
       } catch {
@@ -484,7 +579,7 @@ export class PeerRelayService implements PeerRelayServiceApi {
     if (addrs.length === 0) return 'no public address'
 
     const connection = await this.components.connectionManager.openConnection(addrs, {
-      signal: AbortSignal.timeout(this.init.dialTimeoutMs),
+      signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(this.init.dialTimeoutMs)]),
     })
     if (text(connection?.remotePeer) !== place.peerId) return 'another peer answered'
 
@@ -497,42 +592,53 @@ export class PeerRelayService implements PeerRelayServiceApi {
         // Kept all the same: the operator named it.
         log('named relay %s is connected, but: %s', place.peerId, why)
       } else {
-        await Promise.resolve(this.components.connectionManager.closeConnections(connection.remotePeer)).catch(() => {})
+        // Only the connection this dial opened is closed. One that was there
+        // before, or that the peer opened meanwhile, is not this service's.
+        if (!wasConnected && connection?.direction === 'outbound') {
+          await Promise.resolve(connection.close?.()).catch(() => {})
+        }
         return why
       }
     }
-
-    // The peer store entry is dropped on disconnect, so this is set again on
-    // every connect.
-    await Promise.resolve(
-      this.components.peerStore?.merge?.(connection.remotePeer, {
-        tags: { [PEER_RELAY_TAG]: { value: PEER_RELAY_TAG_VALUE } },
-      }),
-    ).catch(() => {})
+    await this.tag(connection.remotePeer)
     return ''
   }
 
-  private hasOpenConnection(peer: unknown): boolean {
+  /** The peer store entry is dropped on disconnect, so the tag is set again on every connect. */
+  private async tag(peer: unknown): Promise<void> {
+    if (peer == null) return
+    await Promise.resolve(
+      this.components.peerStore?.merge?.(peer, {
+        tags: { [PEER_RELAY_TAG]: { value: PEER_RELAY_TAG_VALUE } },
+      }),
+    ).catch(() => {})
+  }
+
+  private openConnections(peerId: string): any[] {
     try {
-      const connections = this.components.connectionManager.getConnections(peer)
-      return Array.isArray(connections) && connections.some((c: any) => c?.status === 'open')
+      const connections = this.components.connectionManager.getConnections()
+      return Array.isArray(connections)
+        ? connections.filter((c: any) => c?.status === 'open' && text(c.remotePeer) === peerId)
+        : []
     } catch {
-      return false
+      return []
     }
   }
 
   private async waitForIdentify(peerId: string, timeoutMs: number): Promise<void> {
-    if (this.identified.has(peerId)) return
+    if (this.identified.has(peerId) || this.stopping.signal.aborted) return
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(done, timeoutMs)
-      timer.unref?.()
-      function done() {
+      const waiters = this.identifyWaiters.get(peerId) ?? new Set<() => void>()
+      this.identifyWaiters.set(peerId, waiters)
+      const done = () => {
         clearTimeout(timer)
+        waiters.delete(done)
+        if (waiters.size === 0 && this.identifyWaiters.get(peerId) === waiters) this.identifyWaiters.delete(peerId)
         resolve()
       }
-      const waiters = this.identifyWaiters.get(peerId) ?? []
-      waiters.push(done)
-      this.identifyWaiters.set(peerId, waiters)
+      const timer = setTimeout(done, timeoutMs)
+      timer.unref?.()
+      waiters.add(done)
     })
   }
 }

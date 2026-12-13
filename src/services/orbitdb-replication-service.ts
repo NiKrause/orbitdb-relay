@@ -352,6 +352,13 @@ export function setupOrbitdbReplicationHandlers(
   const peerRelays = options.peerRelays ?? null;
   const syncQueue = new PQueue({ concurrency: 2 });
   const subscribedOrbitdbTopics = new Set<string>();
+  /** Topics whose heads are published once their sync has the database open. */
+  const announceAfterSync = new Set<string>();
+  /**
+   * The "held on disk?" reads for a peer relay's topics, a few at a time: a
+   * peer relay sends all its subscriptions at once when it connects.
+   */
+  const peerRelayTopicQueue = new PQueue({ concurrency: 8 });
   const queuedOrbitdbSyncTopics = new Set<string>();
   /** Topic -> when its task took a slot, for the `activeTopics` readout. */
   const activeSyncStartedAt = new Map<string, number>();
@@ -522,14 +529,13 @@ export function setupOrbitdbReplicationHandlers(
    *
    * @returns true when the sync finished inside the timeout.
    */
-  const runTopicSyncWithTimeout = async (
-    topic: string,
-    announceHeads = false,
-  ): Promise<boolean> => {
+  const runTopicSyncWithTimeout = async (topic: string): Promise<boolean> => {
     const work = (async () => {
       await ensureOrbitdbTopicSubscribed(topic);
       await databaseService.syncAllOrbitDBRecords(topic);
-      if (announceHeads) await databaseService.announceHeads(topic);
+      if (announceAfterSync.delete(topic)) {
+        await databaseService.announceHeads(topic);
+      }
     })();
     // The detached run outlives the race on timeout; keep its rejection handled.
     work.catch(() => {});
@@ -576,8 +582,11 @@ export function setupOrbitdbReplicationHandlers(
    * {@link DatabaseService.announceHeads}.
    */
   const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
-    if (!topic?.startsWith("/orbitdb/") || queuedOrbitdbSyncTopics.has(topic))
-      return;
+    if (!topic?.startsWith("/orbitdb/")) return;
+    // Noted before the check below: a sync an app's subscription queued for
+    // the same topic then publishes the heads for the peer relay as well.
+    if (announceHeads) announceAfterSync.add(topic);
+    if (queuedOrbitdbSyncTopics.has(topic)) return;
     // OrbitDB replicates a database the relay holds open by itself, and the
     // database service pins its media from `update` events. A sync per
     // message only took a slot from databases the relay has not seen yet.
@@ -591,7 +600,7 @@ export function setupOrbitdbReplicationHandlers(
       .add(async () => {
         activeSyncStartedAt.set(topic, Date.now());
         try {
-          if (await runTopicSyncWithTimeout(topic, announceHeads)) {
+          if (await runTopicSyncWithTimeout(topic)) {
             syncRetryBackoff.delete(topic);
           } else {
             noteSyncSetback(topic);
@@ -599,6 +608,10 @@ export function setupOrbitdbReplicationHandlers(
         } finally {
           activeSyncStartedAt.delete(topic);
           queuedOrbitdbSyncTopics.delete(topic);
+          // Asked for while the sync was already past its own announce.
+          if (announceAfterSync.delete(topic) && !isShuttingDown) {
+            void databaseService.announceHeads(topic).catch(() => {});
+          }
         }
       })
       .catch((error: any) => {
@@ -623,10 +636,12 @@ export function setupOrbitdbReplicationHandlers(
    */
   const servePeerRelayTopic = (topic: string) => {
     if (databaseService.isHeldOpen(topic)) return;
-    void databaseService
-      .holdsOnDisk(topic)
-      .then((held) => {
-        if (held && !isShuttingDown) scheduleOrbitdbTopicSync(topic, true);
+    void peerRelayTopicQueue
+      .add(async () => {
+        if (isShuttingDown || databaseService.isHeldOpen(topic)) return;
+        if (await databaseService.holdsOnDisk(topic)) {
+          scheduleOrbitdbTopicSync(topic, true);
+        }
       })
       .catch(() => {});
   };
@@ -738,6 +753,9 @@ export function setupOrbitdbReplicationHandlers(
       syncQueue.clear();
       fastLaneQueue.pause();
       fastLaneQueue.clear();
+      peerRelayTopicQueue.pause();
+      peerRelayTopicQueue.clear();
+      announceAfterSync.clear();
       fastLaneAbort.abort();
       // Cleared tasks never reach their `finally`, so drop their markers here.
       queuedOrbitdbSyncTopics.clear();

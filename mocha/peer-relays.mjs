@@ -7,10 +7,18 @@ import assert from 'node:assert/strict'
  * runs the same rules between real relay nodes.
  */
 
-const SELF = '12D3KooWSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfSelfS'
-const peer = (n) => `12D3KooWPeer${String(n).padStart(40, '0')}`
+import { generateKeyPair } from '@libp2p/crypto/keys'
+import { base58btc } from 'multiformats/bases/base58'
+
+// Real peer ids: an address is only dialled if it parses, peer id included.
+const newPeerId = async () =>
+  base58btc.encode((await generateKeyPair('Ed25519')).publicKey.toMultihash().bytes).slice(1)
+const SELF = await newPeerId()
+const PEERS = await Promise.all(Array.from({ length: 1001 }, newPeerId))
+const peer = (n) => PEERS[n]
 const publicAddr = (n, id = peer(n)) => `/ip4/203.0.${Math.floor(n / 200)}.${(n % 200) + 1}/tcp/9091/p2p/${id}`
 
+const PEER_RELAY_TAG_NAME = 'orbitdb-relay-peer'
 const RELAY_PROTOCOLS = ['/meshsub/1.2.0', '/libp2p/circuit/relay/0.2.0/hop']
 
 async function waitFor(predicate, label, timeoutMs = 5000) {
@@ -25,16 +33,28 @@ async function waitFor(predicate, label, timeoutMs = 5000) {
 /**
  * libp2p components as the service uses them. `answers` decides what a dial
  * to a peer id leads to: an array of protocols (identify completes with
- * them), `'refuse'` (the dial fails) or `'silent'` (identify never completes).
+ * them), `'refuse'` (the dial fails), `'silent'` (identify never completes)
+ * or `'hang'` (the dial stays open until the test or the signal ends it).
  */
 function createFakeNode(answers = () => RELAY_PROTOCOLS) {
   const events = new EventTarget()
   const open = new Map()
+  const connectionOf = (id, direction) => ({
+    remotePeer: { toString: () => id },
+    status: 'open',
+    direction,
+    close: async () => {
+      node.closed.push(id)
+      node.drop(id)
+    },
+  })
   const node = {
     dialled: [],
     tags: new Map(),
     closed: [],
     handled: [],
+    /** Runs inside `peerStore.merge`, i.e. after identify and before the place is `connected`. */
+    onMerge: null,
     components: {
       peerId: { toString: () => SELF },
       events,
@@ -43,37 +63,43 @@ function createFakeNode(answers = () => RELAY_PROTOCOLS) {
         unhandle: async () => {},
       },
       peerStore: {
-        merge: async (id, data) => void node.tags.set(String(id), Object.keys(data.tags ?? {})),
+        merge: async (id, data) => {
+          node.tags.set(String(id), Object.keys(data.tags ?? {}))
+          await node.onMerge?.(String(id))
+        },
       },
       connectionManager: {
-        getConnections: (id) => (open.has(String(id)) ? [{ status: 'open' }] : []),
-        closeConnections: async (id) => {
-          node.closed.push(String(id))
-          node.drop(String(id))
-        },
-        openConnection: async (addrs) => {
+        getConnections: () => Array.from(open.values()),
+        // As libp2p: a peer that is connected already is not dialled again.
+        openConnection: async (addrs, options = {}) => {
           const text = addrs.map(String)
           const id = text[0].split('/p2p/')[1]
+          if (open.has(id)) return open.get(id)
           node.dialled.push({ id, addrs: text })
           const answer = answers(id)
           if (answer === 'refuse') throw new Error('connection refused')
-          const remotePeer = { toString: () => id }
-          open.set(id, remotePeer)
+          if (answer === 'hang') {
+            await new Promise((_, reject) => {
+              options.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            })
+          }
+          open.set(id, connectionOf(id, 'outbound'))
           if (Array.isArray(answer)) {
             setTimeout(() => node.identify(id, answer), 1)
           }
-          return { remotePeer, status: 'open' }
+          return open.get(id)
         },
       },
     },
-    /** A peer that connected by itself, or whose identify completes now. */
+    /** A peer that connected by itself. */
     connect(id) {
-      open.set(id, { toString: () => id })
+      open.set(id, connectionOf(id, 'inbound'))
     },
+    isOpen: (id) => open.has(id),
     identify(id, protocols) {
       if (!open.has(id)) return
       events.dispatchEvent(
-        new CustomEvent('peer:identify', { detail: { peerId: open.get(id), protocols } }),
+        new CustomEvent('peer:identify', { detail: { peerId: open.get(id).remotePeer, protocols } }),
       )
     },
     drop(id) {
@@ -89,7 +115,6 @@ const FAST = {
   identifyTimeoutMs: 60,
   redialDelayMs: 5,
   backoffMs: 3_600_000,
-  resolveHost: async () => ['93.184.216.34'],
 }
 
 describe('peer relays', function () {
@@ -182,6 +207,7 @@ describe('peer relays', function () {
     const dials = node.dialled.length
     await service.maintain()
     assert.equal(node.dialled.length, dials, 'a backed-off relay was dialled again')
+    assert.equal(service.isKnownPeerRelay(peer(4)), false, 'a relay that lost its place is no peer relay')
   })
 
   it('dials a lost relay again and keeps it when it comes back', async () => {
@@ -207,32 +233,58 @@ describe('peer relays', function () {
     assert.equal(service.stats().named, 0)
   })
 
-  it('does not dial a private address from the list, and dials an operator-named one', async () => {
-    const node = createFakeNode()
-    const resolveHost = async (host) => (host === 'inside.example' ? ['10.0.0.7'] : ['93.184.216.34'])
-    const privateAddrs = [
-      `/ip4/127.0.0.1/tcp/9091/p2p/${peer(1)}`,
-      `/ip4/10.1.2.3/tcp/9091/p2p/${peer(1)}`,
-      `/ip4/192.168.1.5/tcp/9091/ws/p2p/${peer(1)}`,
-      `/ip4/169.254.169.254/tcp/80/p2p/${peer(1)}`,
-      `/ip6/::1/tcp/9091/p2p/${peer(1)}`,
-      `/ip6/fd00::1/tcp/9091/p2p/${peer(1)}`,
-      `/dns4/localhost/tcp/9091/p2p/${peer(1)}`,
-      `/dns4/inside.example/tcp/9091/p2p/${peer(1)}`,
-      `/dnsaddr/relay.example/p2p/${peer(1)}`,
-      `/ip4/93.184.216.34/tcp/9091/p2p/${peer(9)}/p2p-circuit/p2p/${peer(1)}`,
+  it('dials a listed relay on a public IP address only, and an operator-named one whatever its address', async () => {
+    const id = peer(1)
+    const dialled = [
+      `/ip4/93.184.216.34/tcp/9091/p2p/${id}`,
+      `/ip4/93.184.216.34/tcp/9092/ws/p2p/${id}`,
+      `/ip4/93.184.216.34/udp/9094/quic-v1/p2p/${id}`,
+      `/ip6/2a00:1450:4001:81b::200e/tcp/9091/p2p/${id}`,
+      `/ip6/2A00:1450:4001:081B:0:0:0:200E/udp/9094/quic-v1/p2p/${id}`,
     ]
-    for (const addr of privateAddrs) {
-      assert.equal(await isPublicDialAddress(addr, resolveHost), false, addr)
-    }
-    assert.equal(await isPublicDialAddress(`/dns4/relay.example/tcp/443/tls/ws/p2p/${peer(1)}`, resolveHost), true)
+    const notDialled = [
+      // private, loopback, link-local, shared, multicast
+      `/ip4/127.0.0.1/tcp/9091/p2p/${id}`,
+      `/ip4/10.1.2.3/tcp/9091/p2p/${id}`,
+      `/ip4/192.168.1.5/tcp/9091/ws/p2p/${id}`,
+      `/ip4/169.254.169.254/tcp/80/p2p/${id}`,
+      `/ip4/100.64.0.1/tcp/9091/p2p/${id}`,
+      `/ip4/224.0.0.1/tcp/9091/p2p/${id}`,
+      `/ip4/0.0.0.0/tcp/9091/p2p/${id}`,
+      `/ip6/::1/tcp/9091/p2p/${id}`,
+      `/ip6/fd00::1/tcp/9091/p2p/${id}`,
+      `/ip6/fe80::1/tcp/9091/p2p/${id}`,
+      // an IPv4 address inside an IPv6 one
+      `/ip6/::127.0.0.1/tcp/9091/p2p/${id}`,
+      `/ip6/::ffff:10.0.0.1/tcp/9091/p2p/${id}`,
+      `/ip6/64:ff9b::7f00:1/tcp/9091/p2p/${id}`,
+      `/ip6/2002:7f00:1::1/tcp/9091/p2p/${id}`,
+      `/ip6/2001:db8::1/tcp/9091/p2p/${id}`,
+      // host names: the address dialled has to be the address checked
+      `/dns4/relay.example/tcp/9091/p2p/${id}`,
+      `/dns6/relay.example/tcp/9091/p2p/${id}`,
+      `/dns/relay.example/tcp/443/tls/ws/p2p/${id}`,
+      `/dns4/localhost/tcp/9091/p2p/${id}`,
+      `/dnsaddr/relay.example/p2p/${id}`,
+      `/ip4/93.184.216.34/tcp/443/tls/sni/relay.example/ws/p2p/${id}`,
+      `/ip4/93.184.216.34/tcp/443/tls/sni/localhost/ws/p2p/${id}`,
+      // anything behind or instead of a direct transport
+      `/ip4/93.184.216.34/tcp/1/ip4/127.0.0.1/tcp/2/p2p/${id}`,
+      `/ip4/93.184.216.34/tcp/9091/p2p/${peer(9)}/p2p-circuit/p2p/${id}`,
+      `/ip4/93.184.216.34/tcp/9091`,
+      `/ip4/93.184.216.34/p2p/${id}`,
+      'not a multiaddr',
+    ]
+    for (const addr of dialled) assert.equal(isPublicDialAddress(addr), true, addr)
+    for (const addr of notDialled) assert.equal(isPublicDialAddress(addr), false, addr)
 
+    const node = createFakeNode()
     const namedPrivate = `/ip4/192.168.7.7/tcp/9091/p2p/${peer(3)}`
+    const namedHost = `/dns4/relay.example/tcp/443/tls/ws/p2p/${peer(6)}`
     await start(node, {
-      named: [namedPrivate],
-      resolveHost,
+      named: [namedPrivate, namedHost],
       discover: async () => [
-        { peerId: peer(1), multiaddrs: privateAddrs },
+        { peerId: peer(1), multiaddrs: notDialled.filter((addr) => addr.endsWith(id)) },
         // One private and one public address: only the public one is dialled.
         { peerId: peer(2), multiaddrs: [`/ip4/10.9.9.9/tcp/9091/p2p/${peer(2)}`, publicAddr(2)] },
         // An address that names another peer than its entry is dropped.
@@ -240,11 +292,183 @@ describe('peer relays', function () {
       ],
     })
 
-    const dialled = Object.fromEntries(node.dialled.map((d) => [d.id, d.addrs]))
-    assert.deepEqual(Object.keys(dialled).sort(), [peer(2), peer(3)].sort())
-    assert.deepEqual(dialled[peer(2)], [publicAddr(2)])
-    assert.deepEqual(dialled[peer(3)], [namedPrivate])
-    assert.equal(service.stats().connected, 2)
+    const byPeer = Object.fromEntries(node.dialled.map((d) => [d.id, d.addrs]))
+    assert.deepEqual(Object.keys(byPeer).sort(), [peer(2), peer(3), peer(6)].sort())
+    assert.deepEqual(byPeer[peer(2)], [publicAddr(2)])
+    assert.deepEqual(byPeer[peer(3)], [namedPrivate])
+    assert.deepEqual(byPeer[peer(6)], [namedHost])
+    assert.equal(service.stats().connected, 3)
+    assert.equal(service.stats().candidates, 1, 'an entry without a usable address is no candidate')
+  })
+
+  it('keeps a bounded number of entries of a list, and of addresses of an entry', async () => {
+    const node = createFakeNode()
+    const many = Array.from({ length: 200 }, (_, n) => `/ip4/93.184.${n}.1/tcp/9091/p2p/${peer(0)}`)
+    const list = [
+      { peerId: peer(0), multiaddrs: many },
+      ...Array.from({ length: 1000 }, (_, n) => ({ peerId: peer(n + 1), multiaddrs: [publicAddr(n + 1)] })),
+    ]
+    await start(node, { max: 1, random: () => 0, discover: async () => list })
+    assert.equal(service.stats().candidates, 256)
+    assert.deepEqual(node.dialled, [{ id: peer(0), addrs: many.slice(0, 8) }])
+  })
+
+  it('leaves a peer alone that is connected already and is not a relay, whatever the list says', async () => {
+    const node = createFakeNode()
+    // An app: gossipsub, no relay server, no peer protocol.
+    node.connect(peer(1))
+    node.identify(peer(1), ['/meshsub/1.2.0'])
+    await start(node, { discover: async () => [{ peerId: peer(1), multiaddrs: [publicAddr(1)] }] })
+
+    assert.equal(node.isOpen(peer(1)), true, 'the app lost its connection')
+    assert.deepEqual(node.closed, [])
+    assert.equal(service.isKnownPeerRelay(peer(1)), false)
+    assert.equal(service.stats().connected, 0)
+    assert.equal(service.stats().backedOff, 1)
+
+  })
+
+  it('gives a place to a relay that connected by itself, without a dial', async () => {
+    const node = createFakeNode()
+    let list = []
+    await start(node, { refreshMs: 0, discover: async () => list })
+    node.connect(peer(2))
+    node.identify(peer(2), RELAY_PROTOCOLS)
+    list = [{ peerId: peer(2), multiaddrs: [publicAddr(2)] }]
+    await service.maintain()
+
+    assert.deepEqual(node.dialled, [])
+    assert.equal(service.stats().connected, 1)
+    assert.deepEqual(node.tags.get(peer(2)), [PEER_RELAY_TAG])
+  })
+
+  it('does not take a listed peer for a relay before a dial to it has completed', async () => {
+    const node = createFakeNode((id) => (id === peer(1) ? 'hang' : RELAY_PROTOCOLS))
+    service = peerRelayService({
+      ...FAST,
+      dialTimeoutMs: 200,
+      named: [publicAddr(7)],
+      discover: async () => [{ peerId: peer(1), multiaddrs: [publicAddr(1)] }],
+    })(node.components)
+    await service.start()
+    await service.afterStart()
+    await waitFor(() => node.dialled.some((d) => d.id === peer(1)), 'the dial to start')
+
+    // The entry is somebody's claim; the dial has not completed.
+    assert.equal(service.isKnownPeerRelay(peer(1)), false)
+    assert.equal(service.isPeerRelay(peer(1)), false)
+    // A relay the operator named is one from the start.
+    assert.equal(service.isKnownPeerRelay(peer(7)), true)
+    await service.maintain()
+    assert.equal(service.isKnownPeerRelay(peer(1)), false)
+  })
+
+  it('does not count a relay as connected that went while it was being checked', async () => {
+    const node = createFakeNode()
+    let drops = 1
+    node.onMerge = (id) => {
+      if (drops-- > 0) node.drop(id)
+    }
+    await start(node, { named: [publicAddr(7)], backoffMs: 5 })
+    assert.equal(service.stats().connected, 0, 'counted as connected without a connection')
+
+    // And it is dialled again.
+    await waitFor(async () => {
+      await service.maintain()
+      return service.stats().connected === 1
+    }, 'the named relay to be dialled again')
+    assert.equal(node.isOpen(peer(7)), true)
+  })
+
+  it('waits longer before each redial of a relay whose connections do not last', async () => {
+    const node = createFakeNode()
+    await start(node, { named: [publicAddr(7)], redialDelayMs: 5, backoffMs: 400, stableMs: 60_000 })
+    assert.equal(node.dialled.length, 1)
+
+    // First loss: one quick redial.
+    node.drop(peer(7))
+    await waitFor(() => service.stats().connected === 1, 'the first redial')
+    assert.equal(node.dialled.length, 2)
+
+    // It goes again at once: now the backoff applies.
+    node.drop(peer(7))
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    await service.maintain()
+    assert.equal(node.dialled.length, 2, 'redialled without a backoff')
+    await waitFor(() => service.stats().connected === 1, 'the redial after the backoff')
+    assert.equal(node.dialled.length, 3)
+  })
+
+  it('forgets the backoff after a connection that lasted', async () => {
+    const node = createFakeNode()
+    await start(node, { named: [publicAddr(7)], redialDelayMs: 5, backoffMs: 60_000, stableMs: 30 })
+    for (let round = 0; round < 3; round++) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      node.drop(peer(7))
+      await waitFor(() => service.stats().connected === 1, `redial ${round + 1}`)
+    }
+    assert.equal(node.dialled.length, 4)
+  })
+
+  it('dials named relays and stops, also while the list does not answer', async () => {
+    const node = createFakeNode()
+    let aborted = false
+    service = peerRelayService({
+      ...FAST,
+      named: [publicAddr(7)],
+      discover: ({ signal }) =>
+        new Promise(() => {
+          signal.addEventListener('abort', () => (aborted = true))
+        }),
+    })(node.components)
+    await service.start()
+    await service.afterStart()
+    await waitFor(() => service.stats().connected === 1, 'the named relay, without the list')
+
+    const stopped = Date.now()
+    await service.beforeStop()
+    assert.ok(Date.now() - stopped < 1000, 'stop waited for the list')
+    assert.equal(aborted, true, 'the read was not told to stop')
+  })
+
+  it('gives up a list read that takes too long, and stops during a dial', async () => {
+    const node = createFakeNode(() => 'hang')
+    let reads = 0
+    await start(node, {
+      listTimeoutMs: 50,
+      discover: () => {
+        reads++
+        return new Promise(() => {})
+      },
+    })
+    assert.equal(reads, 1)
+    assert.equal(service.stats().candidates, 0)
+    assert.notEqual(service.stats().listReadAt, null)
+    await service.beforeStop()
+
+    // A dial that is under way ends with the stop.
+    service = peerRelayService({ ...FAST, dialTimeoutMs: 60_000, named: [publicAddr(7)] })(node.components)
+    await service.start()
+    await service.afterStart()
+    await waitFor(() => node.dialled.length === 1, 'the dial to start')
+    const stopped = Date.now()
+    await service.beforeStop()
+    assert.ok(Date.now() - stopped < 1000, 'stop waited for the dial')
+  })
+
+  it('keeps no record of a wait for identify that has ended', async () => {
+    const node = createFakeNode()
+    await start(node, { identifyTimeoutMs: 30 })
+    node.connect(peer(1))
+    const answers = await Promise.all(Array.from({ length: 500 }, () => service.isPeerRelay(peer(1))))
+    assert.ok(answers.every((answer) => answer === false))
+    assert.equal(service.identifyWaiters.size, 0)
+
+    // Ended by identify, or by the peer going, as well.
+    const pending = [service.isPeerRelay(peer(1)), service.isPeerRelay(peer(1))]
+    node.identify(peer(1), ['/meshsub/1.2.0'])
+    await Promise.all(pending)
+    assert.equal(service.identifyWaiters.size, 0)
   })
 
   it('keeps a named relay beside a full set, and keeps trying it', async () => {
@@ -283,7 +507,7 @@ describe('peer relays', function () {
     assert.equal(service.stats().connected, 1)
   })
 
-  it('reads the Aleph list through a replaceable fetch, scoped by profile', async () => {
+  it('reads the Aleph list through a replaceable fetch, scoped by profile, beyond its first page', async () => {
     const { peerRelayInitFromEnv } = await import('../dist/index.js')
     const requested = []
     const post = (n, content) => ({
@@ -293,28 +517,32 @@ describe('peer relays', function () {
       ref: 'simple-todo-bootstrap',
       type: 'relay-bootstrap-v2',
       time: Date.now() / 1000,
-      content: { peerId: peer(n), updatedAt: Date.now(), profile: 'orbitdb-relay', ...content },
+      content: { peerId: peer(n), updatedAt: Date.now() - n, profile: 'orbitdb-relay', ...content },
     })
-    const fetch = async (url) => {
+    const pages = {
+      1: [
+        post(1, { multiaddrs: [publicAddr(1), `/ip4/192.168.1.9/tcp/9091/p2p/${peer(1)}`] }),
+        post(2, { multiaddrs: [`/ip4/127.0.0.1/tcp/9091/p2p/${peer(2)}`] }),
+        post(3, { multiaddrs: [publicAddr(3)], profile: 'uc-go-peer' }),
+        post(4, { multiaddrs: [publicAddr(4)], updatedAt: Date.now() - 48 * 3600_000 }),
+      ],
+      // The first page already yields a relay; this one is read all the same.
+      2: [post(5, { multiaddrs: [publicAddr(5)] }), post(1, { multiaddrs: [publicAddr(11, peer(1))] })],
+    }
+    const signals = []
+    const fetch = async (url, init) => {
       requested.push(String(url))
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          posts: [
-            post(1, { multiaddrs: [publicAddr(1), `/ip4/192.168.1.9/tcp/9091/p2p/${peer(1)}`] }),
-            post(2, { multiaddrs: [`/ip4/127.0.0.1/tcp/9091/p2p/${peer(2)}`] }),
-            post(3, { multiaddrs: [publicAddr(3)], profile: 'uc-go-peer' }),
-            post(4, { multiaddrs: [publicAddr(4)], updatedAt: Date.now() - 48 * 3600_000 }),
-          ],
-        }),
-      }
+      signals.push(init?.signal)
+      const page = Number(new URL(url).searchParams.get('page'))
+      return { ok: true, status: 200, json: async () => ({ posts: pages[page] ?? [] }) }
     }
 
     const off = peerRelayInitFromEnv({})
     assert.equal(off.discover, null)
     assert.deepEqual(off.named, [])
     assert.equal(off.max, 8)
+    assert.equal(off.recognise, true)
+    assert.equal(peerRelayInitFromEnv({ RELAY_PEER_PROTOCOL: 'off' }).recognise, false)
 
     const init = peerRelayInitFromEnv(
       { RELAY_PEER_DISCOVERY: 'aleph', RELAY_PEER_MAX: '3', RELAY_PEERS: ` ${publicAddr(9)} , ` },
@@ -322,9 +550,54 @@ describe('peer relays', function () {
     )
     assert.equal(init.max, 3)
     assert.deepEqual(init.named, [publicAddr(9)])
-    // Another profile, a stale record and private addresses are not candidates.
-    assert.deepEqual(await init.discover(), [{ peerId: peer(1), multiaddrs: [publicAddr(1)] }])
-    assert.ok(requested.length > 0 && requested.every((url) => url.startsWith('https://api.aleph.im/')))
+    // Another profile, a stale record and private addresses are not
+    // candidates; of two records for one peer the one on the earlier page counts.
+    assert.deepEqual(await init.discover({ signal: new AbortController().signal }), [
+      { peerId: peer(1), multiaddrs: [publicAddr(1)] },
+      { peerId: peer(5), multiaddrs: [publicAddr(5)] },
+    ])
+    assert.equal(requested.length, 5)
+    assert.ok(requested.every((url) => url.startsWith('https://api.aleph.im/')))
+    assert.ok(signals.every((signal) => signal instanceof AbortSignal), 'a request without a deadline')
+
+    const stop = new AbortController()
+    stop.abort()
+    await assert.rejects(init.discover({ signal: stop.signal }))
+  })
+
+  it('sets the pubsub bounds only when asked to', async () => {
+    const { gossipsubBoundsFromEnv } = await import('../dist/index.js')
+    assert.deepEqual(gossipsubBoundsFromEnv({}), {})
+    assert.deepEqual(gossipsubBoundsFromEnv({ RELAY_PUBSUB_MAX_SUBSCRIPTIONS: 'many' }), {})
+    assert.deepEqual(
+      gossipsubBoundsFromEnv({ RELAY_PUBSUB_MAX_SUBSCRIPTIONS: '7000', RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER: '2000000' }),
+      { maxSubscriptions: 7000, maxTopicBytesPerPeer: 2000000 },
+    )
+
+    // On the gossipsub service the relay is configured with.
+    const [{ createLibp2pConfig }, { createLibp2p }, { generateKeyPair }, { identify }] = await Promise.all([
+      import('../dist/config/libp2p.js'),
+      import('libp2p'),
+      import('@libp2p/crypto/keys'),
+      import('@libp2p/identify'),
+    ])
+    const limitsWith = async (env) => {
+      const before = { ...process.env }
+      Object.assign(process.env, env)
+      try {
+        const config = createLibp2pConfig(await generateKeyPair('Ed25519'), {})
+        const node = await createLibp2p({ start: false, services: { identify: identify(), pubsub: config.services.pubsub } })
+        return node.services.pubsub.decodeRpcLimits
+      } finally {
+        for (const key of Object.keys(env)) {
+          if (before[key] === undefined) delete process.env[key]
+          else process.env[key] = before[key]
+        }
+      }
+    }
+    const defaults = await limitsWith({})
+    assert.equal(defaults.maxSubscriptions, 5000)
+    assert.deepEqual(await limitsWith({ RELAY_PUBSUB_MAX_SUBSCRIPTIONS: '7000' }), { ...defaults, maxSubscriptions: 7000 })
   })
 
   it('recognises a relay that dialled it, also when its subscriptions come before its identify', async () => {
@@ -400,7 +673,10 @@ describe('a database a peer relay is subscribed to', function () {
         state.fetched.push(topic)
         return { held: true, blocks: [], dbName: null }
       },
-      syncAllOrbitDBRecords: async (topic) => void state.synced.push(topic),
+      syncAllOrbitDBRecords: async (topic) => {
+        state.synced.push(topic)
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      },
       announceHeads: async (topic) => void state.announced.push(topic),
     }
     handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, {
@@ -436,6 +712,14 @@ describe('a database a peer relay is subscribed to', function () {
     assert.deepEqual(state.fetched, [])
   })
 
+  it('has its heads published also when an app had the same database queued already', async () => {
+    announce(APP, ON_DISK)
+    announce(RELAY, ON_DISK)
+    await settle()
+    assert.deepEqual(state.synced, [ON_DISK])
+    assert.deepEqual(state.announced, [ON_DISK])
+  })
+
   it('needs nothing when this relay holds it open', async () => {
     announce(RELAY, OPEN)
     await settle()
@@ -449,5 +733,113 @@ describe('a database a peer relay is subscribed to', function () {
     assert.deepEqual(state.fetched, [UNKNOWN])
     assert.deepEqual(state.synced, [UNKNOWN])
     assert.deepEqual(state.announced, [])
+  })
+})
+
+describe('peer relays between real libp2p nodes', function () {
+  this.timeout(60000)
+
+  let nodes = []
+
+  /** A libp2p node on 127.0.0.1. `relay`: with a relay server and the peer relay service. */
+  const createNode = async ({ relay = false, peerRelays } = {}) => {
+    const [{ createLibp2p }, { tcp }, { noise }, { yamux }, { identify }, { gossipsub }, { circuitRelayServer }, index] =
+      await Promise.all([
+        import('libp2p'),
+        import('@libp2p/tcp'),
+        import('@chainsafe/libp2p-noise'),
+        import('@chainsafe/libp2p-yamux'),
+        import('@libp2p/identify'),
+        import('@libp2p/gossipsub'),
+        import('@libp2p/circuit-relay-v2'),
+        import('../dist/index.js'),
+      ])
+    const node = await createLibp2p({
+      addresses: { listen: ['/ip4/127.0.0.1/tcp/0'] },
+      transports: [tcp()],
+      connectionEncrypters: [noise()],
+      streamMuxers: [yamux()],
+      services: {
+        identify: identify(),
+        pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }),
+        ...(relay ? { relay: circuitRelayServer() } : {}),
+        ...(peerRelays ? { peerRelays: index.peerRelayService(peerRelays) } : {}),
+      },
+    })
+    nodes.push(node)
+    return node
+  }
+  const entryOf = (node) => ({
+    peerId: node.peerId.toString(),
+    multiaddrs: node.getMultiaddrs().map(String),
+  })
+
+  afterEach(async () => {
+    await Promise.all(nodes.map((node) => node.stop().catch(() => {})))
+    nodes = []
+  })
+
+  it('keeps a listed relay, and leaves a listed peer alone that is connected as an app', async () => {
+    let list = []
+    const relay = await createNode({
+      relay: true,
+      peerRelays: {
+        discover: async () => list,
+        refreshMs: 0,
+        maintainMs: 3_600_000,
+        identifyTimeoutMs: 3000,
+        // The nodes of this test are on 127.0.0.1.
+        addressFilter: () => true,
+      },
+    })
+    const service = relay.services.peerRelays
+    const other = await createNode({ relay: true, peerRelays: {} })
+    const app = await createNode()
+
+    // The app is connected to the relay, as a browser is.
+    await app.dial(relay.getMultiaddrs())
+    await waitFor(() => relay.getConnections(app.peerId).length === 1, 'the app to be connected')
+    assert.equal(await service.isPeerRelay(app.peerId), false)
+
+    // The list names the app's peer id, an unknown peer and a relay.
+    list = [entryOf(app), entryOf(other)]
+    await service.maintain()
+    await waitFor(() => service.stats().connected === 1, 'the listed relay to be kept')
+
+    assert.equal(relay.getConnections(app.peerId).length, 1, 'the app lost its connection')
+    assert.equal(app.getConnections(relay.peerId).length, 1)
+    assert.equal(service.isKnownPeerRelay(app.peerId), false)
+    assert.equal(service.isKnownPeerRelay(other.peerId), true)
+    assert.equal(service.stats().backedOff, 1)
+    assert.ok((await relay.peerStore.get(other.peerId)).tags.has(PEER_RELAY_TAG_NAME))
+    // The relay that was dialled recognises the one that dialled it.
+    await waitFor(() => other.services.peerRelays.isKnownPeerRelay(relay.peerId), 'recognition by the dialled relay')
+  })
+
+  it('hangs up on a listed peer it dialled itself that is not a relay, and dials a lost relay again', async () => {
+    const other = await createNode({ relay: true, peerRelays: {} })
+    const app = await createNode()
+    const relay = await createNode({
+      relay: true,
+      peerRelays: {
+        discover: async () => [entryOf(app), entryOf(other)],
+        maintainMs: 3_600_000,
+        redialDelayMs: 50,
+        addressFilter: () => true,
+      },
+    })
+    const service = relay.services.peerRelays
+    await waitFor(() => service.stats().connected === 1 && service.stats().backedOff === 1, 'the list to be worked through')
+    await waitFor(() => relay.getConnections(app.peerId).length === 0, 'the connection it opened to be closed')
+    assert.equal(relay.getConnections(other.peerId).length, 1)
+
+    // The relay goes and is dialled again.
+    await other.hangUp(relay.peerId)
+    await waitFor(() => relay.getConnections(other.peerId).length === 0, 'the connection to drop', 10000).catch(() => {})
+    await waitFor(
+      () => relay.getConnections(other.peerId).length === 1 && service.stats().connected === 1,
+      'the redial',
+      15000,
+    )
   })
 })

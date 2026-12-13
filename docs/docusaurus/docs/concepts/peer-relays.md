@@ -9,8 +9,16 @@ description: How a relay finds other relays, stays connected to a few of them, a
 A relay can stay connected to a few other relays. An app that reaches one relay then gets a
 database that only another relay holds.
 
-Nothing of this is on unless you set it. A relay with none of the variables below dials no other
-relay.
+There are two halves, and they are switched differently:
+
+- **Dialling other relays is off unless you set it.** A relay with neither `RELAY_PEERS` nor
+  `RELAY_PEER_DISCOVERY` dials no other relay.
+- **Recognising other relays is on by default.** Every relay of this version announces that it is
+  a relay, and does not take a database because a peer that announces the same is subscribed to it
+  (see below). This also holds between two relays that meet without either dialling the other on
+  purpose, for example over a shared discovery topic. Two relays that were run as copies of each
+  other therefore stop copying after the upgrade; `RELAY_PEER_PROTOCOL=off` on both restores the
+  earlier behaviour.
 
 The short version:
 
@@ -27,24 +35,39 @@ comes from a peer relay.
 | Source | Variable | Which addresses are dialled |
 | --- | --- | --- |
 | Relays you name | `RELAY_PEERS` | every one, whatever its address |
-| The list of announced relays on Aleph | `RELAY_PEER_DISCOVERY=aleph` | public addresses only |
+| The list of announced relays on Aleph | `RELAY_PEER_DISCOVERY=aleph` | public IP addresses only |
 
 `RELAY_PEERS` is a comma-separated list of multiaddrs, each ending in `/p2p/<peer id>`. These
 relays are always dialled and are not counted against `RELAY_PEER_MAX`.
 
 The Aleph list is read with `@le-space/aleph-bootstrap`, the package the apps use, and scoped by
 `RELAY_PEER_ALEPH_PROFILE` (default `orbitdb-relay`) and, if set, `RELAY_PEER_ALEPH_REGISTRATION_ID`.
-It is read at start and again every `RELAY_PEER_REFRESH_MS` (default 15 minutes). When it cannot
-be read, the last list is kept.
+It is read at start and again every `RELAY_PEER_REFRESH_MS` (default 15 minutes). A read may take
+30 seconds; when it fails or takes longer, the last list is kept. The relay reads the first 5
+pages of the channel (50 posts each, all profiles counted) and keeps at most 256 relays and 8
+addresses of each. A relay further down the channel is not seen.
 
 **The list is open: anybody can add an entry.** The relay therefore treats every listed relay as
 unknown:
 
 - It dials at most `RELAY_PEER_MAX` of them (default 8), chosen at random.
-- It dials public addresses only: a public IP, or a host name that resolves to public IPs only.
-  Loopback, private and link-local addresses, `/dnsaddr` and circuit addresses are not dialled.
+- It dials public IP addresses only, in one of these forms: `/ip4|ip6/<address>/tcp/<port>`,
+  `…/tcp/<port>/ws`, `…/udp/<port>/quic-v1`, `…/udp/<port>/webrtc-direct/certhash/<hash>`, each
+  followed by `/p2p/<peer id>`. Host names (`/dns…`, `/dnsaddr`, `/tls/sni/<name>`), circuit
+  addresses, and loopback, private, link-local, shared and multicast addresses are not dialled.
+  With an IP address the address dialled is the address that was checked, and no name is looked
+  up for a list entry. A relay that is reachable by host name only can be named in `RELAY_PEERS`.
 - An address has to name the peer its entry is for, and the peer that answers has to be that peer.
 - It never dials itself.
+- An entry decides nothing about a peer that is connected already. Such a peer keeps its
+  connection whatever the list says. It takes a place if it is a relay, and is otherwise left as
+  it is.
+- A listed peer counts as a peer relay only once a dial to it has completed and it answered.
+
+`RELAY_PEER_MAX` bounds how many connections the list can cause. It does not make the choice
+representative: the candidates are the relays in the newest posts of an open channel, and a relay
+that answers keeps its place for as long as it stays connected, also after it has left the list.
+Places are not rotated.
 
 ## Which relays keep their place
 
@@ -57,12 +80,14 @@ A listed relay keeps its place when it **answers**:
 4. the peer is a relay: it announces `/orbitdb-relay/peer/1.0.0` (see below) or the circuit relay
    hop protocol, which orbitdb-relay versions older than this feature announce too.
 
-A relay that does not answer loses its place to another candidate and is not dialled again before a
-backoff has passed: 1 minute after the first failure, doubling with each further one, up to 1 hour.
-A relay you named keeps its place and is tried again with the same backoff.
+A listed relay that does not answer loses its place to another candidate and is not dialled again
+before a backoff has passed: 1 minute after the first failure, doubling with each further one, up
+to 1 hour. The connection the relay opened for the attempt is closed. A relay you named keeps its
+place and is tried again with the same backoff.
 
 A peer relay whose connection drops is dialled again after a second. If that fails, a listed relay
-is replaced as above.
+is replaced as above. A connection that lasted less than a minute does not count as a good one:
+from the second such loss on, the relay waits out the backoff before it dials again.
 
 Kept peer relays carry the peer store tag `orbitdb-relay-peer` (value 100). When the relay is over
 `RELAY_MAX_CONNECTIONS`, libp2p closes connections with the lowest tag values first, so peer relays
@@ -74,7 +99,12 @@ A relay of this version announces the protocol `/orbitdb-relay/peer/1.0.0` in id
 spoken on it; it says "I am a relay". A relay treats a peer as a peer relay when
 
 - the peer announces that protocol, whoever dialled whom, or
-- the relay dialled the peer as a peer relay itself (named, or from the list).
+- you named it in `RELAY_PEERS`, or
+- the relay dialled it from the list and it answered.
+
+A peer's subscriptions can reach the relay before identify has told it what the peer announces.
+The relay then waits for identify, for every peer, up to 10 seconds. A peer whose identify has not
+completed by then is treated as an app.
 
 A peer that says it is a relay gets less from this relay, not more: the databases it is subscribed
 to are not taken. That is why the announcement needs no proof. A peer that does not say so is
