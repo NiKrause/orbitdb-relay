@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Peer relays: relays find each other, and do not copy each other
+- Opt-in. `RELAY_PEERS` names relays to stay connected to; `RELAY_PEER_DISCOVERY=aleph` also takes up to `RELAY_PEER_MAX` (default 8) relays from the open list of announced relays on Aleph, chosen at random, public addresses only, never the relay itself. A relay that does not answer (connection, identify, gossipsub, is a relay) loses its place to another candidate and waits out a backoff; a lost one is dialled again. With nothing set, no relay is dialled.
+- A relay announces `/orbitdb-relay/peer/1.0.0` in identify. A database that a peer relay is subscribed to is not taken because of that: held open, OrbitDB exchanges by itself; held on disk, it is opened and its heads are published so the peer gets it; not held, it is left alone. Until now two connected relays fetched every database of each other (`mocha/peer-relay-replication.mjs` shows it). A peer that does not announce the protocol is served as before. `RELAY_PEER_PROTOCOL=off` switches the announcement and the recognition off.
+- An app that reaches one relay gets a database another relay holds, open or on disk after a restart, and later changes pass between the two.
+- `/pinning/stats` has `peerRelays` (counts only).
+- `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` and `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER` set gossipsub's bounds on what one peer may announce; unset, gossipsub's defaults stay. The second needs gossipsub 17 or later and has no effect with the gossipsub 16 this package installs.
+- New dependency `@le-space/aleph-bootstrap`, loaded only when the Aleph list is switched on. Docs: `docs/docusaurus/docs/concepts/peer-relays.md`.
+
 ### Fixed: `relay_storage_inventory_total` never had a value
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
 

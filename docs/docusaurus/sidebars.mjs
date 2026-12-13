@@ -17,7 +17,8 @@ const sidebars = {
         'concepts/architecture',
         'concepts/sync-and-1255-workaround',
         'concepts/media-pinning',
-        'concepts/peer-recovery'
+        'concepts/peer-recovery',
+        'concepts/peer-relays'
       ]
     },
     {

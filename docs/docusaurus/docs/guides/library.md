@@ -33,11 +33,16 @@ await relay.stop()
 
 It reads the same [environment variables](../reference/environment-variables.md) as the CLI.
 
+`startRelay({ peerRelays: { named, discover, max, … } })` sets the [peer relays](../concepts/peer-relays.md)
+in code; each field given replaces what `RELAY_PEERS` and `RELAY_PEER_*` set.
+
 ## Reusable building blocks
 
 The package also exports building blocks for embedded consumers:
 
 - `orbitdbReplicationService()` — the OrbitDB replication + Helia pinning libp2p service.
+- `peerRelayService()` — other relays to stay connected to, and how a relay is told from an app
+  (see [Peer relays](../concepts/peer-relays.md)). `startRelay()` mounts it as `peerRelays`.
 - `connectivityDebugProtocolsService()` — opt-in test/debug echo + bulk protocols
   (`/connectivity-echo/1.0.0`, `/connectivity-bulk/1.0.0`).
 - `createPinningHttpRequestHandler()` and `PinningHttpServer` — serve `/health`, `/multiaddrs`,
