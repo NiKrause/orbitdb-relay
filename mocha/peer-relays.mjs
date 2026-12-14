@@ -662,13 +662,17 @@ describe('a database a peer relay is subscribed to', function () {
   beforeEach(() => {
     pubsub = new EventTarget()
     pubsub.subscribe = () => {}
-    state = { synced: [], fetched: [], remembered: [], announced: [] }
+    state = { synced: [], fetched: [], remembered: [], announced: [], checked: [] }
     const databaseService = {
       prefetchManifestForLogging: async () => {},
       getCachedDbName: () => undefined,
       rememberDatabasePeer: (topic, peerId) => void state.remembered.push([topic, peerId]),
       isHeldOpen: (topic) => topic === OPEN,
-      holdsOnDisk: async (topic) => topic === OPEN || topic === ON_DISK,
+      holdsOnDisk: async (topic) => {
+        state.checked.push(topic)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return topic === OPEN || topic === ON_DISK
+      },
       fetchManifestChain: async (topic) => {
         state.fetched.push(topic)
         return { held: true, blocks: [], dbName: null }
@@ -718,6 +722,16 @@ describe('a database a peer relay is subscribed to', function () {
     await settle()
     assert.deepEqual(state.synced, [ON_DISK])
     assert.deepEqual(state.announced, [ON_DISK])
+  })
+
+  it('is looked up on disk once while a peer relay sends its subscriptions again', async () => {
+    for (let round = 0; round < 50; round++) announce(RELAY, UNKNOWN)
+    await settle()
+    assert.deepEqual(state.checked, [UNKNOWN])
+    // Later, it is looked up again.
+    announce(RELAY, UNKNOWN)
+    await settle()
+    assert.deepEqual(state.checked, [UNKNOWN, UNKNOWN])
   })
 
   it('needs nothing when this relay holds it open', async () => {

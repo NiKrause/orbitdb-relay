@@ -71,7 +71,7 @@ together is in [Peer relays](../concepts/peer-relays.md).
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RELAY_PEERS` | *(unset)* | Comma-separated multiaddrs of relays to stay connected to, each ending in `/p2p/<peer id>`. Always dialled, whatever the address, and not counted against `RELAY_PEER_MAX`. |
-| `RELAY_PEER_DISCOVERY` | *(unset)* | `aleph`: also take relays from the list of announced relays on Aleph (`@le-space/aleph-bootstrap`). The list is open, so only public IP addresses are dialled (no host names) and at most `RELAY_PEER_MAX` relays. |
+| `RELAY_PEER_DISCOVERY` | *(unset)* | `aleph`: also take relays from the list of announced relays on Aleph (`@le-space/aleph-bootstrap`). The list is open, so only public IP addresses are dialled (no host names) and at most `RELAY_PEER_MAX` relays. Relays that announce TLS WebSocket addresses only, as deployments behind a TLS proxy do today, are not dialled; name those in `RELAY_PEERS`. |
 | `RELAY_PEER_MAX` | `8` | How many relays from the list are kept connected, chosen at random. `0` keeps none. |
 | `RELAY_PEER_REFRESH_MS` | `900000` (15 min) | How often the list is read again. At least `60000`. |
 | `RELAY_PEER_ALEPH_PROFILE` | `orbitdb-relay` | Relay profile to take from the list; comma-separated for several. |

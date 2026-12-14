@@ -64,6 +64,19 @@ unknown:
   it is.
 - A listed peer counts as a peer relay only once a dial to it has completed and it answered.
 
+**What the list holds today.** A relay deployed behind a TLS proxy announces TLS WebSocket
+addresses only (`/dns4/<name>/tcp/443/tls/ws`, `/dns6/…`, `/ip4/<ip>/tcp/<port>/tls/sni/<name>/ws`),
+which is what browsers dial. All of these are dialled by name, so this relay dials none of them. On
+14 December 2026 the list held two current relays of the profile `orbitdb-relay`, and none had an
+address this relay dials: with `RELAY_PEER_DISCOVERY=aleph` alone a relay reads the list and
+connects to nobody (`candidates: 0` in `/pinning/stats`). The list becomes useful once relays also
+announce an address a server can dial by IP, for example `/ip4/<ip>/tcp/<port>`. Until then, name
+the relays in `RELAY_PEERS`.
+
+One read of the list can lead to at most 256 relays × 8 addresses being tried over time, never
+more than `RELAY_PEER_MAX` relays at once, and each relay that did not answer waits out its backoff
+before it is tried again.
+
 `RELAY_PEER_MAX` bounds how many connections the list can cause. It does not make the choice
 representative: the candidates are the relays in the newest posts of an open channel, and a relay
 that answers keeps its place for as long as it stays connected, also after it has left the list.

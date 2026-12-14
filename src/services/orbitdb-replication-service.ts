@@ -359,6 +359,8 @@ export function setupOrbitdbReplicationHandlers(
    * peer relay sends all its subscriptions at once when it connects.
    */
   const peerRelayTopicQueue = new PQueue({ concurrency: 8 });
+  /** Topics with such a read waiting or running: one at a time for each. */
+  const peerRelayTopicsPending = new Set<string>();
   const queuedOrbitdbSyncTopics = new Set<string>();
   /** Topic -> when its task took a slot, for the `activeTopics` readout. */
   const activeSyncStartedAt = new Map<string, number>();
@@ -593,7 +595,11 @@ export function setupOrbitdbReplicationHandlers(
     if (databaseService.isHeldOpen(topic)) return;
 
     const backoff = syncRetryBackoff.get(topic);
-    if (backoff !== undefined && Date.now() < backoff.notBefore) return;
+    if (backoff !== undefined && Date.now() < backoff.notBefore) {
+      // No sync now, so nothing to publish after it.
+      announceAfterSync.delete(topic);
+      return;
+    }
 
     queuedOrbitdbSyncTopics.add(topic);
     syncQueue
@@ -636,11 +642,19 @@ export function setupOrbitdbReplicationHandlers(
    */
   const servePeerRelayTopic = (topic: string) => {
     if (databaseService.isHeldOpen(topic)) return;
+    // A peer relay that sends its subscriptions again does not queue the
+    // same read again.
+    if (peerRelayTopicsPending.has(topic)) return;
+    peerRelayTopicsPending.add(topic);
     void peerRelayTopicQueue
       .add(async () => {
-        if (isShuttingDown || databaseService.isHeldOpen(topic)) return;
-        if (await databaseService.holdsOnDisk(topic)) {
-          scheduleOrbitdbTopicSync(topic, true);
+        try {
+          if (isShuttingDown || databaseService.isHeldOpen(topic)) return;
+          if (await databaseService.holdsOnDisk(topic)) {
+            scheduleOrbitdbTopicSync(topic, true);
+          }
+        } finally {
+          peerRelayTopicsPending.delete(topic);
         }
       })
       .catch(() => {});
@@ -755,6 +769,7 @@ export function setupOrbitdbReplicationHandlers(
       fastLaneQueue.clear();
       peerRelayTopicQueue.pause();
       peerRelayTopicQueue.clear();
+      peerRelayTopicsPending.clear();
       announceAfterSync.clear();
       fastLaneAbort.abort();
       // Cleared tasks never reach their `finally`, so drop their markers here.
