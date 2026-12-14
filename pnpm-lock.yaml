@@ -48,8 +48,8 @@ importers:
         specifier: ^2.0.2
         version: 2.0.2
       '@le-space/aleph-bootstrap':
-        specifier: ^0.12.15
-        version: 0.12.15(typescript@5.9.3)
+        specifier: ^0.13.0
+        version: 0.13.0(typescript@5.9.3)
       '@le-space/orbitdb-access-controller-decontact':
         specifier: ^0.1.1
         version: 0.1.1(@orbitdb/core@4.0.4)
@@ -598,8 +598,8 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@le-space/aleph-bootstrap@0.12.15':
-    resolution: {integrity: sha512-0wYJMB5g4VSyfk1ie7cuIn3sW0TCPinXM8tWQp9bMaWha5EMVJIultnNcFCRz5L+ixij65YeG54KLe0ux96kcg==}
+  '@le-space/aleph-bootstrap@0.13.0':
+    resolution: {integrity: sha512-wWSTX84I+LKAn4G3QNdI0HxFYfL2p8H1zTBm2KCX+UX155Hm56ZA17UEBd54yR96XolRJysV9z2q/t0S3Dsq7g==}
 
   '@le-space/iso-base@4.3.0':
     resolution: {integrity: sha512-aZerTomLgkGAAh6zAa8PWQu2rfMzrA5tiBIe4PWI8LDBJHwlgFwRsiDpdM/3eRjE7ocHi4rrPXdVfy+FH7knFA==}
@@ -3915,7 +3915,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.5.5
 
-  '@le-space/aleph-bootstrap@0.12.15(typescript@5.9.3)':
+  '@le-space/aleph-bootstrap@0.13.0(typescript@5.9.3)':
     dependencies:
       '@libp2p/bootstrap': 11.0.47
       '@libp2p/peer-id': 6.0.13

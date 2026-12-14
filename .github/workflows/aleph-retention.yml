@@ -1,12 +1,23 @@
-name: Aleph Relay Retention
+# Removes deployments, and cannot be undone. It keeps the N newest records of
+# the deployer address's list of successful deployments, whatever their
+# vm_name, and for every other recorded instance erases the VM on its CRN and
+# then forgets the instance and its rootfs and site items, other relays
+# included. The deploy workflow (aleph-deploy.yml) never does this; run this
+# only to remove deployments on purpose.
+name: Aleph Relay Retention (erases other deployments)
 
 on:
   workflow_dispatch:
     inputs:
       keep_count:
-        description: Number of latest successful relay deployments to retain
+        description: >-
+          Keep the N newest records of the deployer address (1 or more); every
+          other recorded instance is erased on its CRN and forgotten, other
+          relays included.
         required: true
-        default: '1'
+      confirm:
+        description: Type exactly "erase other deployments" to run.
+        required: true
       current_instance_item_hash:
         description: Instance item hash that must be retained
         required: true
@@ -35,6 +46,21 @@ jobs:
   retain:
     runs-on: ubuntu-latest
     steps:
+      # keep_count 0 or empty would erase every recorded instance, the newest
+      # included; a mistyped confirmation stops the run before anything else.
+      - name: Refuse to run without a count and the confirmation
+        env:
+          KEEP_COUNT: ${{ inputs.keep_count }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if ! printf '%s' "$KEEP_COUNT" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "keep_count must be a whole number of 1 or more, not '$KEEP_COUNT'" >&2
+            exit 1
+          fi
+          if [ "$CONFIRM" != "erase other deployments" ]; then
+            echo 'confirm must be exactly "erase other deployments"' >&2
+            exit 1
+          fi
       - name: Checkout relay-button tooling
         uses: actions/checkout@v6
         with:

@@ -482,6 +482,54 @@ describe('what reading heads costs', () => {
     assertNothingHeld()
   })
 
+  it('takes a second stream of the same peer when one is not enough, never the same one twice', () => {
+    const sharedOf = (peer, shared) => holding(peer, shared + framing.FREE_BYTES_PER_STREAM - 4)
+    const mib = 1024 * 1024
+    try {
+      for (let p = 0; p < 55; p++) sharedOf(`peer-one-${p}`, mib)
+      const a = [sharedOf('peer-a', 3 * mib), sharedOf('peer-a', 3 * mib), sharedOf('peer-a', 3 * mib)]
+      assert.equal(framing.bufferedHeadBytesInUse(), framing.MAX_BUFFERED_HEAD_BYTES)
+      // more than the biggest stream of peer-a, which still holds the most after one gave way
+      const request = new framing.CborItemSplitter(MAX, { peer: 'peer-new' })
+      held.push(request)
+      const [header, body] = unfinished(3.5 * mib + framing.FREE_BYTES_PER_STREAM - 4)
+      request.push(new Uint8ArrayList(header, body).subarray())
+      assert.equal(a.filter((splitter) => splitter.capacity() === 0).length, 2, 'two streams of peer-a gave way')
+      assert.ok(framing.bufferedHeadBytesInUse() <= framing.MAX_BUFFERED_HEAD_BYTES)
+    } finally {
+      releaseHeld()
+    }
+    assertNothingHeld()
+  })
+
+  it('chooses the second stream to give way by what each peer holds after the first', () => {
+    const sharedOf = (peer, shared) => holding(peer, shared + framing.FREE_BYTES_PER_STREAM - 4)
+    const mib = 1024 * 1024
+    try {
+      for (let p = 0; p < 56; p++) sharedOf(`peer-one-${p}`, mib)
+      sharedOf('peer-half', mib / 2)
+      // peer-a holds 4 MiB, peer-b 3.5 MiB
+      const aBig = sharedOf('peer-a', 3 * mib)
+      const aSmall = sharedOf('peer-a', mib)
+      const bBig = sharedOf('peer-b', 2 * mib)
+      const bSmall = sharedOf('peer-b', 1.5 * mib)
+      assert.equal(framing.bufferedHeadBytesInUse(), framing.MAX_BUFFERED_HEAD_BYTES)
+      const request = new framing.CborItemSplitter(MAX, { peer: 'peer-new' })
+      held.push(request)
+      const [header, body] = unfinished(3.25 * mib + framing.FREE_BYTES_PER_STREAM - 4)
+      request.push(new Uint8ArrayList(header, body).subarray())
+      // after peer-a's 3 MiB stream, peer-b holds the most: its biggest stream goes next
+      assert.equal(aBig.capacity(), 0)
+      assert.equal(bBig.capacity(), 0)
+      assert.ok(aSmall.capacity() > 0, "peer-a's small stream stays")
+      assert.ok(bSmall.capacity() > 0)
+      assert.ok(framing.bufferedHeadBytesInUse() <= framing.MAX_BUFFERED_HEAD_BYTES)
+    } finally {
+      releaseHeld()
+    }
+    assertNothingHeld()
+  })
+
   it('takes no stream away for a request it refuses all the same', () => {
     const sharedOf = (peer, shared) => holding(peer, shared + framing.FREE_BYTES_PER_STREAM - 4)
     const two = 2 * 1024 * 1024

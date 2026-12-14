@@ -32,7 +32,7 @@
 - An app that reaches one relay gets a database another relay holds, open or on disk after a restart, and later changes pass between the two.
 - `/pinning/stats` has `peerRelays` (counts only).
 - `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` and `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER` set gossipsub's bounds on what one peer may announce; unset, gossipsub's defaults stay. The second needs gossipsub 17 or later and has no effect with the gossipsub 16 this package installs.
-- New dependency `@le-space/aleph-bootstrap`, loaded only when the Aleph list is switched on. Docs: `docs/docusaurus/docs/concepts/peer-relays.md`.
+- New dependency `@le-space/aleph-bootstrap` (`^0.13.0`, relay-button 0.13.0), loaded only when the Aleph list is switched on. 0.13.0 checks a registration before choosing it and can be told which owners to trust; it changes nothing in how the relay reads the list. Docs: `docs/docusaurus/docs/concepts/peer-relays.md`.
 
 ### A promise rejection nobody handled no longer ends the relay
 - `startRelay()` listens for `unhandledRejection`: each one is counted in the new `relay_unhandled_rejections_total` and logged with its stack, at most one line per minute carrying the number it stands for. The listener is removed by `stop()`. New `src/services/unhandled-rejection-guard.ts`; its header says how this differs from an `uncaughtException` net, which the relay still does not have.
@@ -53,6 +53,8 @@
 - With nothing trimmed, the record grows with every deploy (about 0.4 KB each); it will need trimming per `vm_name` in relay-button some day.
 - Keep the deployer address of orbitdb-relay separate from any address whose deploys prune, for example with relay-button's own workflows set to a number above 0: their pruning would erase this relay's VMs.
 - A deploy of an existing image (`rootfs_item_hash` given, no publish) is still not recorded; that condition is in relay-button's reusable workflow.
+- `aleph-retention.yml`, which only removes deployments, now runs only with a number of 1 or more (no default) and the typed confirmation `erase other deployments`; it keeps the N newest records of the deployer address whatever their `vm_name`, and for every other recorded instance erases the VM on its CRN and then forgets it, other relays included. That cannot be undone. Before, it ran with a default of 1, and 0 would have removed every recorded instance, the newest included.
+- The Aleph image is built with relay-button 0.13.0 (pinned to the commit of its tag). Over the commit used before it adds that a registration also lists the relay's plain TCP and QUIC addresses for servers; the build, deploy and recording steps are unchanged.
 
 ### Docs and tests
 - New concept page: a threat model, for people whose app uses a relay and for people who run one (`docs/docusaurus/docs/concepts/threat-model.md`).
