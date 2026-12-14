@@ -46,6 +46,11 @@
 ### Fixed: `relay_storage_inventory_total` never had a value
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
 
+### Deployments are recorded again
+- A deploy of a published image from `aleph-deploy.yml` now records itself in the deployer address's list of successful deployments (`uc-go-peer-successful-deployments`), with `vm_name`, `deployed_at`, `rootfs_version` and `rootfs_item_hash`, so relay-button's "deploy the latest relay" finds it. Before, a deploy recorded itself only together with pruning, which keeps the newest N records of every VM of the address and removes the instances of the others, other relays included; deploys were run without pruning and recorded nothing, so the newest record was from 17 November.
+- `retain_successful_deployments` now defaults to `0`, which records and removes nothing. A number above 0 still prunes as before.
+- A deploy of an existing image (`rootfs_item_hash` given, no publish) is still not recorded; that condition is in relay-button's reusable workflow.
+
 ### Docs and tests
 - New concept page: a threat model, for people whose app uses a relay and for people who run one (`docs/docusaurus/docs/concepts/threat-model.md`).
 - A paper concept for paid pinning over Lightning (`docs/internal/concept-paid-pinning-lightning.md`): any Lightning wallet pays, credit per owner DID. Nothing of it is built.

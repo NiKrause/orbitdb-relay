@@ -45,9 +45,12 @@ on:
           - manual
           - scheduler
       retain_successful_deployments:
-        description: Keep only latest N successful published+deployed records
+        description: >-
+          0 (default) records this deployment and removes nothing. N > 0 also keeps
+          only the latest N records of every VM of the deployer address and forgets
+          the instances of the others, other relays included.
         type: string
-        default: '2'
+        default: '0'
 
 permissions:
   actions: read
@@ -95,7 +98,16 @@ jobs:
       relay_probe_proxy_wss_host_matchers_json: '[".2n6.me/"]'
       probe_timeout_ms: '20000'
       probe_settle_ms: '1500'
-      retain_successful_deployments: ${{ github.event_name == 'workflow_dispatch' && inputs.retain_successful_deployments || '0' }}
+      # The deployment record (aggregate `uc-go-peer-successful-deployments` of
+      # the deployer address, read by relay-button's "deploy the latest relay")
+      # is written only by the reusable workflow's retention step, and only when
+      # this is above 0. That step also keeps just the newest N records of every
+      # VM of the address and forgets the instances of the rest, so a deploy run
+      # with 0 recorded nothing (the newest record is from 17 November). 0 (or
+      # empty) is therefore passed
+      # on as a count no ledger reaches: the deployment is recorded and nothing
+      # is forgotten. Only a dispatch that deploys a published image records.
+      retain_successful_deployments: ${{ github.event_name == 'workflow_dispatch' && ((inputs.retain_successful_deployments == '' || inputs.retain_successful_deployments == '0') && '100000' || inputs.retain_successful_deployments) || '0' }}
     secrets:
       ALEPH_PRIVATE_KEY: ${{ secrets.ALEPH_PRIVATE_KEY }}
       VM_SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
