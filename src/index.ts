@@ -88,3 +88,7 @@ export {
 export type { AlephPeerRelaySourceOptions } from './config/peer-relays-env.js'
 export { alephPeerRelaySource, gossipsubBoundsFromEnv, peerRelayInitFromEnv } from './config/peer-relays-env.js'
 export type { PeerRelayClassifier } from './services/orbitdb-replication-service.js'
+export type { HeldOpenLimits } from './config/held-open-env.js'
+export { HELD_OPEN_MAX_ENV, HELD_OPEN_QUIET_ENV, heldOpenLimitsFromEnv } from './config/held-open-env.js'
+export type { CloseChoice, CloseReason, HeldOpenCandidate } from './services/unfollowed-databases.js'
+export { chooseDatabasesToClose } from './services/unfollowed-databases.js'
