@@ -31,23 +31,27 @@
  * it registers a handler for or dials. With an OrbitDB that splits heads
  * itself, each chunk it gets from here holds one head, which it reads as one.
  *
- *
  * What it costs is bounded:
  * - Time: each byte is looked at once. The scan keeps its place between
  *   chunks and skips the contents of strings, so the work for a stream is
  *   linear in the bytes it delivers, however they are cut.
- * - Time held: a head must be complete {@link HEAD_DEADLINE_MS} after its
- *   first byte, or its stream is ended and what it held is given back.
+ * - Time held: a head must arrive within {@link HEAD_DEADLINE_MS} of waiting
+ *   for its bytes, or its stream is ended and what it held is given back. Only
+ *   time spent waiting on the peer counts; time OrbitDB spends on the heads
+ *   before it does not. A head of the largest size needs about 140 KB/s; a
+ *   card with a photo of a few hundred KB, about 10 KB/s.
  * - Memory: a stream holds at most one head in progress (at most
  *   {@link MAX_HEAD_BYTES}), and gives back what it no longer needs once a
- *   head is complete. Each stream's first {@link FREE_BYTES_PER_STREAM} are
- *   its own; beyond them all streams of one remote peer share
- *   {@link MAX_BUFFERED_HEAD_BYTES_PER_PEER} and all streams of the process
- *   {@link MAX_BUFFERED_HEAD_BYTES}. A stream that would go past a share ends
- *   with an error. So one peer cannot keep another peer's heads out: a head
- *   up to the free size never meets the process limit, and a larger one meets
- *   it only once several peers fill their shares for at most the deadline.
- *   The facade also limits each connection to
+ *   head is complete. A stream's first {@link FREE_BYTES_PER_STREAM} come
+ *   from one pool of the process ({@link MAX_FREE_HEAD_BYTES}), the rest from
+ *   another ({@link MAX_BUFFERED_HEAD_BYTES}); all streams of one remote peer
+ *   together hold at most {@link MAX_BUFFERED_HEAD_BYTES_PER_PEER}. When a
+ *   pool is full, the peer that holds the most of it loses a stream, not the
+ *   peer asking: a peer that holds less than every other holder of a pool
+ *   always gets its head in. Peers that each hold as much as their share can
+ *   still delay one another's heads, and keep doing so for as long as they
+ *   keep sending.
+ * - The facade also limits each connection to
  *   {@link HEADS_STREAMS_PER_CONNECTION} heads streams per database and
  *   direction.
  */
@@ -60,16 +64,19 @@ import { isOrbitdbHeadsProtocol } from './identify-announcements.js'
  */
 export const MAX_HEAD_BYTES = 4 * 1024 * 1024
 
-/** What one stream may hold outside the shared limits. */
+/** What each stream takes from the pool of small buffers before the shared pool. */
 export const FREE_BYTES_PER_STREAM = 64 * 1024
 
-/** What the streams of one remote peer may hold together, their free bytes included. */
-export const MAX_BUFFERED_HEAD_BYTES_PER_PEER = 16 * 1024 * 1024
+/** The pool of small buffers: the first bytes of every stream of the process. */
+export const MAX_FREE_HEAD_BYTES = 64 * 1024 * 1024
 
-/** What all streams of the process may hold together beyond their free bytes. */
+/** The shared pool: what streams of the process hold beyond their first bytes. */
 export const MAX_BUFFERED_HEAD_BYTES = 64 * 1024 * 1024
 
-/** How long after its first byte a head must be complete. */
+/** What the streams of one remote peer may hold together, from both pools. */
+export const MAX_BUFFERED_HEAD_BYTES_PER_PEER = 16 * 1024 * 1024
+
+/** How long a head may take to arrive, counting only time spent waiting on the peer. */
 export const HEAD_DEADLINE_MS = 30_000
 
 /**
@@ -82,24 +89,84 @@ export const HEADS_STREAMS_PER_CONNECTION = 4
 /** Marks a stream whose reading is framed already, so it is framed once. */
 const FRAMED = Symbol.for('orbitdb-relay.heads-framed')
 
-/** Bytes held beyond the free ones, all streams of the process. */
-let sharedBytes = 0
-/** Bytes held by the streams of each remote peer, free ones included. */
-const peerBytes = new Map<string, number>()
+type Chunk = Uint8Array | Iterable<Uint8Array>
 
-/** Bytes the streams of the process hold beyond their free bytes (for tests and diagnostics). */
-export function bufferedHeadBytesInUse(): number {
-  return sharedBytes
+type PoolName = 'free' | 'shared'
+
+/** The part of a buffer of `capacity` bytes that comes from each pool. */
+const fromPool = (pool: PoolName, capacity: number): number =>
+  pool === 'free' ? Math.min(capacity, FREE_BYTES_PER_STREAM) : Math.max(0, capacity - FREE_BYTES_PER_STREAM)
+
+const POOL_LIMIT: Record<PoolName, number> = { free: MAX_FREE_HEAD_BYTES, shared: MAX_BUFFERED_HEAD_BYTES }
+
+/** What the pools hold, and what each peer holds of each. */
+const pools = {
+  free: { total: 0, byPeer: new Map<string, number>() },
+  shared: { total: 0, byPeer: new Map<string, number>() },
+}
+/** What each peer holds of both pools together. */
+const peerBytes = new Map<string, number>()
+/** Every splitter that holds bytes of a pool, by peer. */
+const holders = new Map<string, Set<CborItemSplitter>>()
+
+const ANONYMOUS = ''
+
+const addTo = (map: Map<string, number>, key: string, delta: number) => {
+  const next = (map.get(key) ?? 0) + delta
+  if (next > 0) map.set(key, next)
+  else map.delete(key)
 }
 
-/** Bytes the streams of one remote peer hold (for tests and diagnostics). */
+/** Bytes the shared pool holds (for tests and diagnostics). */
+export function bufferedHeadBytesInUse(): number {
+  return pools.shared.total
+}
+
+/** Bytes the pool of small buffers holds (for tests and diagnostics). */
+export function freeHeadBytesInUse(): number {
+  return pools.free.total
+}
+
+/** Bytes the streams of one remote peer hold, from both pools (for tests and diagnostics). */
 export function bufferedHeadBytesOfPeer(peer: string): number {
   return peerBytes.get(peer) ?? 0
 }
 
-type Chunk = Uint8Array | Iterable<Uint8Array>
+/** How many peers hold bytes of either pool (for tests and diagnostics). */
+export function peersHoldingHeadBytes(): number {
+  return peerBytes.size
+}
 
-const beyondFree = (capacity: number) => Math.max(0, capacity - FREE_BYTES_PER_STREAM)
+/**
+ * Make room for `needed` more bytes of `pool` by taking streams away from the
+ * peer that holds the most of it, as long as that peer holds more than
+ * `requester` would after the grant.
+ *
+ * @returns Whether there is room now.
+ */
+function makeRoom(pool: PoolName, needed: number, requester: string): boolean {
+  const state = pools[pool]
+  while (state.total + needed > POOL_LIMIT[pool]) {
+    let largest: string | undefined
+    let most = 0
+    for (const [peer, bytes] of state.byPeer) {
+      if (bytes > most) {
+        most = bytes
+        largest = peer
+      }
+    }
+    const requesterAfter = (state.byPeer.get(requester) ?? 0) + needed
+    if (largest == null || largest === requester || most <= requesterAfter) return false
+    // its stream that holds the most of this pool
+    let victim: CborItemSplitter | undefined
+    for (const splitter of holders.get(largest) ?? []) {
+      if (victim == null || splitter.held(pool) > victim.held(pool)) victim = splitter
+    }
+    if (victim == null || victim.held(pool) === 0) return false
+    victim.evict(new Error('Heads exchange: this stream gave way to another peer, its peer held the most buffered head bytes'))
+  }
+  return true
+}
 
 /**
  * Splits bytes that arrive in pieces into the CBOR items they hold.
@@ -122,31 +189,49 @@ export class CborItemSplitter {
   private pos = 0
   /** Items of the current item still to be read, nested ones included. */
   private remaining = 1
+  private evicted: Error | undefined
+  private readonly peer: string
+  /** Called when the splitter gives way to another peer's stream. */
+  onEvict: ((error: Error) => void) | undefined
+  /** How often the buffer was compacted and resized (for tests). */
+  readonly stats = { compactions: 0, resizes: 0 }
 
   /**
    * @param maxLength - The longest item to accept, in bytes.
-   * @param options.peer - The remote peer whose share this splitter draws on;
-   * without it only the process-wide limit applies.
-   * @param options.limits - false: no shared limit at all (a one-off scan).
+   * @param options.peer - The remote peer whose share this splitter draws on.
+   * @param options.limits - false: no pool at all (a one-off scan).
    */
   constructor(
     private readonly maxLength = MAX_HEAD_BYTES,
     private readonly options: { peer?: string; limits?: boolean } = {},
-  ) {}
+  ) {
+    this.peer = options.peer ?? ANONYMOUS
+  }
 
   /** Bytes received that are not part of a complete item yet. */
   pending(): number {
     return this.end - this.start
   }
 
+  /** The size of the buffer (for tests). */
+  capacity(): number {
+    return this.buffer.byteLength
+  }
+
+  /** What this splitter holds of `pool`. */
+  held(pool: PoolName): number {
+    return this.options.limits === false ? 0 : fromPool(pool, this.buffer.byteLength)
+  }
+
   /**
    * Add bytes; the items they complete, in order.
    *
    * @throws If an item has an indefinite length or a reserved value, is longer
-   * than `maxLength`, or a share of buffered bytes is spent. The splitter is
-   * of no further use then.
+   * than `maxLength`, a pool or the peer's share is spent, or the splitter gave
+   * way to another peer. The splitter is of no further use then.
    */
   push(chunk: Chunk): Uint8Array[] {
+    if (this.evicted) throw this.evicted
     if (chunk instanceof Uint8Array) {
       this.append(chunk)
     } else {
@@ -169,11 +254,19 @@ export class CborItemSplitter {
     return items
   }
 
-  /** Give the buffer and what it holds of the shared limits back. */
+  /** Give the buffer and what it holds of the pools back. */
   release(): void {
     this.start = 0
     this.end = 0
     this.resize(0)
+  }
+
+  /** Give way to another peer's stream: release, and refuse any further push. */
+  evict(error: Error): void {
+    if (this.evicted) return
+    this.evicted = error
+    this.release()
+    this.onEvict?.(error)
   }
 
   private append(bytes: Uint8Array): void {
@@ -186,6 +279,7 @@ export class CborItemSplitter {
         this.buffer.copyWithin(0, this.start, this.end)
         this.start = 0
         this.end = live
+        this.stats.compactions++
       } else {
         this.resize(Math.max(needed, this.buffer.byteLength * 2, 1024))
       }
@@ -194,7 +288,7 @@ export class CborItemSplitter {
     this.end += bytes.byteLength
   }
 
-  /** Once most of the buffer is unused, give it back, down to what is pending. */
+  /** Once three quarters of the buffer are unused, give them back, down to twice what is pending. */
   private shrink(): void {
     const live = this.end - this.start
     if (this.buffer.byteLength > FREE_BYTES_PER_STREAM && live * 4 <= this.buffer.byteLength) {
@@ -204,25 +298,36 @@ export class CborItemSplitter {
 
   /**
    * Move what is pending into a buffer of `size` bytes, after taking or giving
-   * back the difference from the shares it draws on.
+   * back the difference from the pools and the peer's share.
    */
   private resize(size: number): void {
     const before = this.buffer.byteLength
-    if (size !== before && this.options.limits !== false) {
-      const shared = beyondFree(size) - beyondFree(before)
-      const peer = this.options.peer
-      const ofPeer = peer != null ? (peerBytes.get(peer) ?? 0) : 0
-      if (shared > 0 && sharedBytes + shared > MAX_BUFFERED_HEAD_BYTES) {
-        throw new Error(`Heads exchange buffers are full (${MAX_BUFFERED_HEAD_BYTES} bytes for all peers)`)
-      }
-      if (peer != null && size > before && ofPeer + (size - before) > MAX_BUFFERED_HEAD_BYTES_PER_PEER) {
+    if (size === before) return
+    if (this.options.limits !== false) {
+      const peer = this.peer
+      const growth = size - before
+      if (growth > 0 && peer !== ANONYMOUS && (peerBytes.get(peer) ?? 0) + growth > MAX_BUFFERED_HEAD_BYTES_PER_PEER) {
         throw new Error(`Heads exchange buffers of this peer are full (${MAX_BUFFERED_HEAD_BYTES_PER_PEER} bytes)`)
       }
-      sharedBytes += shared
-      if (peer != null) {
-        const next = ofPeer + (size - before)
-        if (next > 0) peerBytes.set(peer, next)
-        else peerBytes.delete(peer)
+      for (const pool of ['free', 'shared'] as const) {
+        const delta = fromPool(pool, size) - fromPool(pool, before)
+        if (delta > 0 && !makeRoom(pool, delta, peer)) {
+          throw new Error(`Heads exchange buffers are full (${POOL_LIMIT[pool]} bytes for all peers)`)
+        }
+      }
+      for (const pool of ['free', 'shared'] as const) {
+        const delta = fromPool(pool, size) - fromPool(pool, before)
+        pools[pool].total += delta
+        addTo(pools[pool].byPeer, peer, delta)
+      }
+      if (peer !== ANONYMOUS) addTo(peerBytes, peer, growth)
+      let mine = holders.get(peer)
+      if (size > 0) {
+        if (mine == null) holders.set(peer, (mine = new Set()))
+        mine.add(this)
+      } else if (mine != null) {
+        mine.delete(this)
+        if (mine.size === 0) holders.delete(peer)
       }
     }
     const live = this.end - this.start
@@ -231,6 +336,7 @@ export class CborItemSplitter {
     this.buffer = next
     this.start = 0
     this.end = live
+    this.stats.resizes++
   }
 
   /** The length of the current item once it is complete, else `undefined`. */
@@ -302,11 +408,12 @@ export type CborItemsOptions = {
   maxLength?: number
   /** The remote peer whose share the stream draws on. */
   peer?: string
-  /** How long after its first byte an item must be complete. */
+  /** How long an item may take to arrive, counting only time spent waiting on the source. */
   deadlineMs?: number
   /**
-   * Called once when an item misses its deadline, after what the stream held
-   * is given back; it should end the source (the framed stream aborts itself).
+   * Called once when the stream has to end, after what it held is given back:
+   * an item missed its deadline, or the stream gave way to another peer's. It
+   * should end the source (the framed stream aborts itself).
    */
   onDeadline?: (error: Error) => void
 }
@@ -314,9 +421,12 @@ export type CborItemsOptions = {
 /**
  * The CBOR items of a byte source, one at a time, however its chunks cut them.
  *
- * @throws If the source ends inside an item, an item misses its deadline, or
- * an item is refused by {@link CborItemSplitter.push}. Items yielded before
- * are not taken back.
+ * The deadline counts only time spent waiting on the source for an item that
+ * has begun; time the reader spends on items already handed over does not.
+ *
+ * @throws If the source ends inside an item, an item misses its deadline, the
+ * stream gives way to another peer's, or an item is refused by
+ * {@link CborItemSplitter.push}. Items yielded before are not taken back.
  */
 export async function* cborItems(
   source: AsyncIterable<Chunk>,
@@ -324,37 +434,62 @@ export async function* cborItems(
 ): AsyncGenerator<Uint8Array> {
   const deadlineMs = options.deadlineMs ?? HEAD_DEADLINE_MS
   const splitter = new CborItemSplitter(options.maxLength ?? MAX_HEAD_BYTES, { peer: options.peer })
+  const iterator = source[Symbol.asyncIterator]()
+  let ended: Error | undefined
+  const end = (error: Error) => {
+    if (ended) return
+    ended = error
+    options.onDeadline?.(error)
+  }
+  splitter.onEvict = end
+  /** What is left of the deadline of the item in progress. */
+  let left = deadlineMs
   let timer: ReturnType<typeof setTimeout> | undefined
-  let missed: Error | undefined
   const stopClock = () => {
     if (timer !== undefined) clearTimeout(timer)
     timer = undefined
   }
+  let done = false
   try {
-    for await (const chunk of source) {
-      if (missed) throw missed
-      const items = splitter.push(chunk)
-      if (splitter.pending() === 0) {
-        stopClock()
-      } else if (timer === undefined || items.length > 0) {
-        // a new item has begun: its clock starts now
-        stopClock()
+    for (;;) {
+      let waitedFrom = 0
+      if (splitter.pending() > 0) {
+        // waiting on the peer for the rest of an item: the clock runs
+        waitedFrom = Date.now()
         timer = setTimeout(() => {
-          missed = new Error(`Heads exchange: a head was not complete ${deadlineMs} ms after its first byte`)
+          timer = undefined
           splitter.release()
-          options.onDeadline?.(missed)
-        }, deadlineMs)
+          end(new Error(`Heads exchange: a head did not arrive within ${deadlineMs} ms of waiting for it`))
+        }, Math.max(0, left))
         timer.unref?.()
       }
+      const next = await iterator.next()
+      if (timer !== undefined) {
+        stopClock()
+        left -= Date.now() - waitedFrom
+      }
+      if (ended) throw ended
+      if (next.done) {
+        done = true
+        break
+      }
+      const wasPending = splitter.pending()
+      const items = splitter.push(next.value)
+      if (splitter.pending() > 0 && (items.length > 0 || wasPending === 0)) {
+        // a new item has begun: it has the whole deadline
+        left = deadlineMs
+      }
+      // the clock does not run while the reader works on these
       for (const item of items) yield item
     }
-    if (missed) throw missed
     if (splitter.pending() > 0) {
       throw new Error(`Heads exchange ended in the middle of a head (${splitter.pending()} bytes left)`)
     }
   } finally {
     stopClock()
+    splitter.onEvict = undefined
     splitter.release()
+    if (!done) await iterator.return?.()
   }
 }
 
