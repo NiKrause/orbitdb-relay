@@ -325,6 +325,34 @@ describe('what reading heads costs', () => {
     assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`)
   })
 
+  it('is linear in the bytes received: a head of the largest size, in pieces of 16 bytes', async () => {
+    const bytes = new Uint8Array(MAX)
+    const count = MAX - 5
+    bytes.set([0x9a, (count >>> 24) & 0xff, (count >>> 16) & 0xff, (count >>> 8) & 0xff, count & 0xff])
+    const splitter = new framing.CborItemSplitter()
+    const started = performance.now()
+    let items = []
+    try {
+      for (let at = 0; at < bytes.byteLength; at += 16) items = items.concat(splitter.push(bytes.subarray(at, at + 16)))
+    } finally {
+      splitter.release()
+    }
+    const elapsed = performance.now() - started
+    assert.equal(items.length, 1)
+    assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`)
+  })
+
+  it('is linear in the bytes received: many heads in one chunk', async () => {
+    const one = dagCbor.encode(values.at(-1))
+    const all = new Uint8ArrayList()
+    for (let i = 0; i < 20000; i++) all.append(one)
+    const started = performance.now()
+    const items = await itemsOf([all.subarray()])
+    const elapsed = performance.now() - started
+    assert.equal(items.length, 20000)
+    assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`)
+  })
+
   it('gives its buffer back when a stream ends, whole or cut', async () => {
     const before = framing.bufferedHeadBytesInUse()
     const [head] = await entries(1, 300 * 1024)
