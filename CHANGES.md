@@ -47,8 +47,11 @@
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
 
 ### Deployments are recorded again
-- A deploy of a published image from `aleph-deploy.yml` now records itself in the deployer address's list of successful deployments (`uc-go-peer-successful-deployments`), with `vm_name`, `deployed_at`, `rootfs_version` and `rootfs_item_hash`, so relay-button's "deploy the latest relay" finds it. Before, a deploy recorded itself only together with pruning, which keeps the newest N records of every VM of the address and removes the instances of the others, other relays included; deploys were run without pruning and recorded nothing, so the newest record was from 17 November.
-- `retain_successful_deployments` now defaults to `0`, which records and removes nothing. A number above 0 still prunes as before.
+- A deploy of a published image from `aleph-deploy.yml` now records itself in the deployer address's list of successful deployments (`uc-go-peer-successful-deployments`), with `vm_name`, `deployed_at`, `rootfs_version` and `rootfs_item_hash`, so relay-button's "deploy the latest relay" finds it. Before, a deploy recorded itself only together with pruning, and deploys were run without it, so the newest record was from 17 November.
+- Pruning is gone from this workflow: the `retain_successful_deployments` input is removed, and a dispatch records and removes nothing. Pruning kept the N newest records of the deployer address whatever their `vm_name`, and for every other recorded instance erased the VM on its CRN and forgot the instance and its rootfs and site items, other relays included; a mistaken number could not be undone.
+- The record is a read, change and write of one aggregate: if the API answers "not found" for it at that moment, or two deploys record at the same time, earlier records can be dropped. No VM is touched by that.
+- With nothing trimmed, the record grows with every deploy (about 0.4 KB each); it will need trimming per `vm_name` in relay-button some day.
+- Keep the deployer address of orbitdb-relay separate from any address whose deploys prune, for example with relay-button's own workflows set to a number above 0: their pruning would erase this relay's VMs.
 - A deploy of an existing image (`rootfs_item_hash` given, no publish) is still not recorded; that condition is in relay-button's reusable workflow.
 
 ### Docs and tests
