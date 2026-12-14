@@ -31,6 +31,36 @@ import {
   getCircuitRelayReservationTtlMs,
 } from './circuit-relay-env.js'
 import { IPFS_PUBLIC_BOOTSTRAP_LIST } from './ipfs-bootstrap-peers.js'
+import { gossipsubBoundsFromEnv } from './peer-relays-env.js'
+
+/**
+ * gossipsub with the bounds the operator set (`RELAY_PUBSUB_MAX_*`). With
+ * none set this is `gossipsub(options)` and its own defaults.
+ *
+ * `decodeRpcLimits` is replaced whole when passed as an option, and its
+ * defaults are not exported, so the one limit is set on the service instead.
+ */
+function gossipsubWithBounds(options: Record<string, unknown>) {
+  const { maxSubscriptions, maxTopicBytesPerPeer } = gossipsubBoundsFromEnv()
+  const factory = gossipsub({
+    ...options,
+    ...(maxTopicBytesPerPeer != null ? { maxTopicBytesPerPeer } : {}),
+  } as any)
+  if (maxSubscriptions == null && maxTopicBytesPerPeer == null) return factory
+  return (components: any) => {
+    const service: any = factory(components)
+    if (maxSubscriptions != null) {
+      service.decodeRpcLimits = { ...service.decodeRpcLimits, maxSubscriptions }
+    }
+    // gossipsub 17 and later keep the bound on the service; 16 has none.
+    if (maxTopicBytesPerPeer != null && !('maxTopicBytesPerPeer' in service)) {
+      console.warn(
+        '⚠️  RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER has no effect: the installed @libp2p/gossipsub has no per-peer topic bound (17 and later have)',
+      )
+    }
+    return service
+  }
+}
 
 /** Read env at config build time so tests (and multiple `startRelay` calls) can change ports between runs. */
 function readRelayListenEnv() {
@@ -172,7 +202,7 @@ export const createLibp2pConfig = (
       // and handed every peer the list of databases held here (#50, #51).
       identify: withoutOrbitdbHeadsAnnouncements(identify()),
       identifyPush: withoutOrbitdbHeadsAnnouncements(identifyPush()),
-      pubsub: gossipsub({
+      pubsub: gossipsubWithBounds({
         allowPublishToZeroTopicPeers: true,
         // Neutralise gossipsub's punitive peer scoring for this relay. Every
         // browser reaches the relay through the same Caddy WSS proxy, so from
