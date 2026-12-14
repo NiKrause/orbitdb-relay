@@ -35,7 +35,9 @@ on:
         description: Relay peer ID
         required: true
       extra_forget_hashes_json:
-        description: Additional old instance/rootfs hashes to forget as a JSON array
+        description: >-
+          Hashes to forget as well, as a JSON array. They are forgotten whatever
+          keep_count says.
         required: false
         default: '[]'
 
@@ -52,12 +54,15 @@ jobs:
         env:
           KEEP_COUNT: ${{ inputs.keep_count }}
           CONFIRM: ${{ inputs.confirm }}
+        shell: bash
         run: |
-          if ! printf '%s' "$KEEP_COUNT" | grep -Eq '^[1-9][0-9]*$'; then
-            echo "keep_count must be a whole number of 1 or more, not '$KEEP_COUNT'" >&2
+          # The whole value must match: a value with a line break in it is
+          # refused, not read line by line.
+          if ! [[ "$KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "keep_count must be a whole number of 1 or more" >&2
             exit 1
           fi
-          if [ "$CONFIRM" != "erase other deployments" ]; then
+          if [[ "$CONFIRM" != "erase other deployments" ]]; then
             echo 'confirm must be exactly "erase other deployments"' >&2
             exit 1
           fi
@@ -65,7 +70,8 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: NiKrause/relay-button
-          ref: v0.6.22
+          # v0.6.22
+          ref: cc9c39ff01d1bcd5b9096ee14b25e6024234cc8f
       - uses: pnpm/action-setup@v6
         with:
           version: 10.33.0
@@ -74,6 +80,32 @@ jobs:
           node-version: 24.x
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The record is built from the inputs as data, never by putting them
+      # into JSON text.
+      - name: Build the record of the deployment to keep
+        shell: bash
+        env:
+          INSTANCE_ITEM_HASH: ${{ inputs.current_instance_item_hash }}
+          ROOTFS_ITEM_HASH: ${{ inputs.current_rootfs_item_hash }}
+          ROOTFS_CID: ${{ inputs.current_rootfs_cid }}
+          RELAY_PEER_ID: ${{ inputs.current_relay_peer_id }}
+          ROOTFS_VERSION: ${{ inputs.current_rootfs_version }}
+          DEPLOYED_AT: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          record="$(jq -cn \
+            --arg instance "$INSTANCE_ITEM_HASH" \
+            --arg rootfs "$ROOTFS_ITEM_HASH" \
+            --arg cid "$ROOTFS_CID" \
+            --arg peer "$RELAY_PEER_ID" \
+            --arg version "$ROOTFS_VERSION" \
+            --arg deployed "$DEPLOYED_AT" \
+            '{instance_item_hash: $instance, rootfs_item_hash: $rootfs, rootfs_cid: $cid, site_item_hash: "", site_url: "", relay_peer_id: $peer, rootfs_version: $version, vm_name: "orbitdb-relay", deployed_at: $deployed}')"
+          delimiter="RECORD_$(openssl rand -hex 16)"
+          {
+            echo "ALEPH_VM_RETENTION_CURRENT_RECORD_JSON<<$delimiter"
+            echo "$record"
+            echo "$delimiter"
+          } >> "$GITHUB_ENV"
       - name: Retain latest successful relay deployments
         env:
           ALEPH_VM_MODE: retain-successful-deployments
@@ -83,6 +115,4 @@ jobs:
           ALEPH_VM_CHANNEL: ALEPH-CLOUDSOLUTIONS
           ALEPH_VM_RETENTION_KEEP_COUNT: ${{ inputs.keep_count }}
           ALEPH_VM_RETENTION_EXTRA_FORGET_HASHES_JSON: ${{ inputs.extra_forget_hashes_json }}
-          ALEPH_VM_RETENTION_CURRENT_RECORD_JSON: >-
-            {"instance_item_hash":"${{ inputs.current_instance_item_hash }}","rootfs_item_hash":"${{ inputs.current_rootfs_item_hash }}","rootfs_cid":"${{ inputs.current_rootfs_cid }}","site_item_hash":"","site_url":"","relay_peer_id":"${{ inputs.current_relay_peer_id }}","rootfs_version":"${{ inputs.current_rootfs_version }}","vm_name":"orbitdb-relay","deployed_at":"${{ github.run_id }}-${{ github.run_attempt }}"}
         run: node ./packages/node/src/action-runner.ts
