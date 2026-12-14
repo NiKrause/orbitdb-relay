@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict'
+
+import * as dagCbor from '@ipld/dag-cbor'
+import { CID } from 'multiformats/cid'
+import { Uint8ArrayList } from 'uint8arraylist'
+import { Entry, Identities, KeyStore, MemoryStorage } from '@orbitdb/core'
+import Sync from '@orbitdb/core/src/sync.js'
+
+/**
+ * OrbitDB 4.0.2 sends the heads of a log one after another on the heads
+ * exchange, with nothing between them, and reads every stream chunk as exactly
+ * one head (orbitdb/orbitdb#1261). The relay hands OrbitDB its heads streams
+ * framed: one CBOR item per chunk, however the muxer cut them
+ * (src/services/orbitdb-heads-framing.ts).
+ *
+ * The cases are those of deContact's spec for its patch of @orbitdb/core
+ * (NiKrause/deContact#279, src/lib/network/heads-framing.spec.js), run here
+ * against OrbitDB's own, unpatched Sync with the relay's framing in front of
+ * it. Made-up books and people; the entries are OrbitDB's own.
+ */
+
+const BOOK = '/orbitdb/zdpuAwolkenfabrikExampleBookAaaaaaaaaaaaaaaaaaaaaaa'
+const MAX = 4 * 1024 * 1024
+const list = (...parts) => new Uint8ArrayList(...parts.map((part) => Uint8Array.from(part)))
+const cid = CID.parse('zdpuAsxVFKAoY6z8LnLsUtTKkGB4deEcXmhyAEbwkefaLsXR6')
+
+/** values of every shape an entry is made of, the last one an entry's own */
+const values = [
+  0,
+  23,
+  24,
+  255,
+  65536,
+  Number.MAX_SAFE_INTEGER,
+  -1,
+  -1000,
+  1.5,
+  true,
+  false,
+  null,
+  '',
+  'a text',
+  'x'.repeat(300 * 1024),
+  new Uint8Array(0),
+  new Uint8Array(70000),
+  [],
+  [1, [2, [3, []]]],
+  {},
+  { a: 1, b: { c: [cid, cid], d: 'e' } },
+  {
+    id: 'log',
+    payload: { op: 'PUT', key: null, value: 'from A' },
+    next: [cid],
+    refs: [cid, cid, cid],
+    clock: { id: 'abc', time: 3 },
+    v: 2,
+    key: 'key',
+    identity: 'identity',
+    sig: 'sig',
+  },
+]
+
+let framing
+const loadFraming = async () => {
+  framing ??= await import('../dist/services/orbitdb-heads-framing.js')
+}
+
+describe('where the first CBOR item in a list of bytes ends', () => {
+  before(loadFraming)
+
+  it('is the length of a whole item', () => {
+    for (const value of values) {
+      const bytes = dagCbor.encode(value)
+      assert.equal(framing.cborItemLength(new Uint8ArrayList(bytes), MAX), bytes.byteLength)
+    }
+  })
+
+  it('is not known while any part of the item is missing', () => {
+    for (const value of values) {
+      const bytes = dagCbor.encode(value)
+      const step = Math.max(1, Math.floor(bytes.byteLength / 50))
+      for (let length = 0; length < bytes.byteLength; length += step) {
+        assert.equal(framing.cborItemLength(new Uint8ArrayList(bytes.subarray(0, length)), MAX), undefined)
+      }
+      assert.equal(framing.cborItemLength(new Uint8ArrayList(bytes.subarray(0, bytes.byteLength - 1)), MAX), undefined)
+    }
+  })
+
+  it('is the length of the first of several items, also spread over many buffers', () => {
+    const first = dagCbor.encode(values.at(-1))
+    const second = dagCbor.encode({ a: 1 })
+    assert.equal(framing.cborItemLength(new Uint8ArrayList(first, second, first), MAX), first.byteLength)
+    const pieces = new Uint8ArrayList()
+    for (let i = 0; i < first.byteLength; i += 7) pieces.append(first.subarray(i, i + 7))
+    assert.equal(framing.cborItemLength(pieces, MAX), first.byteLength)
+  })
+
+  it('reads arguments of 1, 2, 4 and 8 bytes', () => {
+    assert.equal(framing.cborItemLength(list([0x18, 0xff]), MAX), 2)
+    assert.equal(framing.cborItemLength(list([0x19, 0xff, 0xff]), MAX), 3)
+    assert.equal(framing.cborItemLength(list([0x1a, 0xff, 0xff, 0xff, 0xff]), MAX), 5)
+    assert.equal(framing.cborItemLength(list([0x1b, 0, 0, 0, 0, 0, 0, 0, 1]), MAX), 9)
+    assert.equal(framing.cborItemLength(list([0xf9, 0x3c, 0x00]), MAX), 3)
+    assert.equal(framing.cborItemLength(list([0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]), MAX), 9)
+  })
+
+  it('refuses an item of indefinite length, and a reserved value', () => {
+    assert.throws(() => framing.cborItemLength(list([0x9f, 0x01, 0xff]), MAX), /indefinite/)
+    assert.throws(() => framing.cborItemLength(list([0x5f, 0x41, 0x00, 0xff]), MAX), /indefinite/)
+    assert.throws(() => framing.cborItemLength(list([0x82, 0x01, 0xbf]), MAX), /indefinite/)
+    assert.throws(() => framing.cborItemLength(list([0x1c]), MAX), /reserved/)
+  })
+
+  it('refuses an item longer than the limit as soon as its header says so', () => {
+    // a byte string of 1 MiB, of which only the header has arrived
+    assert.throws(() => framing.cborItemLength(list([0x5a, 0x00, 0x10, 0x00, 0x00]), 1024), /longer than 1024 bytes/)
+    // a map that announces more pairs than the limit can hold
+    assert.throws(() => framing.cborItemLength(list([0xbb, 0, 0, 0, 1, 0, 0, 0, 0]), 1024), /longer than 1024 bytes/)
+    const bytes = dagCbor.encode('x'.repeat(1000))
+    assert.equal(framing.cborItemLength(new Uint8ArrayList(bytes), bytes.byteLength), bytes.byteLength)
+    assert.throws(() => framing.cborItemLength(new Uint8ArrayList(bytes), bytes.byteLength - 1), /longer than/)
+  })
+})
+
+/** `count` entries of one book, as a log stores them: with hash and bytes; `size`: bytes of text in each */
+async function entries(count, size = 0) {
+  const keystore = await KeyStore({ storage: await MemoryStorage() })
+  const identities = await Identities({ keystore, storage: await MemoryStorage() })
+  const identity = await identities.createIdentity({ id: 'example' })
+  const made = []
+  for (let i = 0; i < count; i++) {
+    made.push(await Entry.encode(await Entry.create(identity, BOOK, { op: 'PUT', key: `card-${i}`, value: { i, text: 'x'.repeat(size) } })))
+  }
+  return made
+}
+
+/**
+ * OrbitDB's Sync for a book with no heads of its own, on a node that is not
+ * there: the handler it registers for the heads exchange is called with a
+ * stream that yields `chunks`, as a peer's dial would. With `framed`, the
+ * handler is registered the way the relay's libp2p facade registers it.
+ *
+ * @param {Uint8Array[]} chunks what the stream hands its reader, piece by piece
+ * @returns {Promise<{ synced: string[], errors: string[] }>} the hashes handed to onSynced, and what Sync reported
+ */
+async function received(chunks, { framed = true } = {}) {
+  let handler
+  const nothing = () => {}
+  const pubsub = {
+    addEventListener: nothing,
+    removeEventListener: nothing,
+    subscribe: async () => {},
+    unsubscribe: async () => {},
+    getSubscribers: () => [],
+    publish: async () => {},
+  }
+  const libp2p = {
+    services: { pubsub },
+    handle: async (protocol, registered) => {
+      handler = framed ? framing.withOrbitdbHeadsFraming(protocol, registered) : registered
+    },
+    unhandle: async () => {},
+    addEventListener: nothing,
+    removeEventListener: nothing,
+    dialProtocol: async () => {
+      throw new Error('nobody to dial')
+    },
+  }
+  const log = { id: BOOK, heads: async () => [], has: async () => false, storage: { get: async () => undefined }, encryption: {} }
+  const synced = []
+  const errors = []
+  const sync = await Sync({ ipfs: { libp2p }, log, onSynced: async (entry) => synced.push(entry.hash) })
+  sync.events.on('error', (error) => errors.push(error.message))
+  const stream = {
+    send: nothing,
+    close: async () => {},
+    async *[Symbol.asyncIterator]() {
+      yield* chunks
+    },
+  }
+  await handler(stream, { remotePeer: { toString: () => 'peer-a' } })
+  await sync.stop()
+  return { synced, errors }
+}
+
+const joined = (...parts) => new Uint8ArrayList(...parts).subarray()
+
+describe("OrbitDB's heads exchange, framed by the relay", () => {
+  before(loadFraming)
+
+  it('takes one head from one chunk, as before', async () => {
+    const [head] = await entries(1)
+    assert.deepEqual(await received([head.bytes]), { synced: [head.hash], errors: [] })
+  })
+
+  it('takes every head of a chunk that holds several: a book two people wrote into before they heard of each other', async () => {
+    const heads = await entries(4)
+    const chunk = joined(...heads.map((head) => head.bytes))
+    // OrbitDB 4.0.2 alone takes none of them
+    const unframed = await received([chunk], { framed: false })
+    assert.deepEqual(unframed.synced, [])
+    assert.match(unframed.errors.join('\n'), /too many terminals/)
+    assert.deepEqual(await received([chunk]), { synced: heads.map((head) => head.hash), errors: [] })
+  })
+
+  it('takes a head that arrives in several chunks: a card with a photo', async () => {
+    const [large] = await entries(1, 300 * 1024)
+    const chunks = []
+    for (let at = 0; at < large.bytes.byteLength; at += 64 * 1024) chunks.push(large.bytes.subarray(at, at + 64 * 1024))
+    assert.ok(chunks.length > 4)
+    // OrbitDB 4.0.2 alone fails on the first piece
+    const unframed = await received(chunks, { framed: false })
+    assert.deepEqual(unframed.synced, [])
+    assert.match(unframed.errors.join('\n'), /not enough data for type/)
+    assert.deepEqual(await received(chunks), { synced: [large.hash], errors: [] })
+  })
+
+  it('takes heads however the chunks cut them: the end of one and the start of the next in one chunk', async () => {
+    const heads = await entries(3)
+    const all = joined(...heads.map((head) => head.bytes))
+    const first = heads[0].bytes.byteLength
+    const chunks = [all.subarray(0, first - 5), all.subarray(first - 5, first + 9), all.subarray(first + 9)]
+    assert.deepEqual(await received(chunks), { synced: heads.map((head) => head.hash), errors: [] })
+  })
+
+  it('reports a stream that ends in the middle of a head, and keeps what came whole before it', async () => {
+    const [whole, cut] = await entries(2)
+    const result = await received([whole.bytes, cut.bytes.subarray(0, cut.bytes.byteLength - 1)])
+    assert.deepEqual(result.synced, [whole.hash])
+    assert.deepEqual(result.errors, [`Heads exchange ended in the middle of a head (${cut.bytes.byteLength - 1} bytes left)`])
+  })
+})
+
+describe('which streams the relay frames', () => {
+  before(loadFraming)
+
+  const streamOf = (chunks, extra = {}) => ({
+    ...extra,
+    async *[Symbol.asyncIterator]() {
+      yield* chunks
+    },
+  })
+  const read = async (stream) => {
+    const out = []
+    for await (const chunk of stream) out.push(chunk.subarray())
+    return out
+  }
+
+  it('frames a heads stream once, and keeps it the same object', async () => {
+    const heads = await entries(2)
+    const stream = streamOf([joined(...heads.map((head) => head.bytes))])
+    assert.equal(framing.frameOrbitdbHeadsStream(stream), stream)
+    assert.equal(framing.frameOrbitdbHeadsStream(stream), stream)
+    assert.deepEqual(await read(stream), heads.map((head) => head.bytes))
+  })
+
+  it('leaves handlers and dialled streams of other protocols alone', async () => {
+    const handler = async () => {}
+    assert.equal(framing.withOrbitdbHeadsFraming('/ipfs/bitswap/1.2.0', handler), handler)
+    assert.notEqual(framing.withOrbitdbHeadsFraming('/orbitdb/heads/orbitdb/zdpuA', handler), handler)
+
+    const heads = await entries(2)
+    const chunk = joined(...heads.map((head) => head.bytes))
+    const other = framing.frameDialedOrbitdbHeadsStream(streamOf([chunk], { protocol: '/ipfs/id/1.0.0' }), ['/ipfs/id/1.0.0'])
+    assert.equal((await read(other)).length, 1)
+    const dialled = framing.frameDialedOrbitdbHeadsStream(streamOf([chunk], { protocol: '/orbitdb/heads/orbitdb/zdpuA' }), ['/orbitdb/heads/orbitdb/zdpuA'])
+    assert.equal((await read(dialled)).length, 2)
+  })
+})

@@ -26,6 +26,10 @@ import { StorageUsageTracker, storageDirectoriesFor } from "./storage-usage.js";
 import type { PinningHttpHandlers } from "./metrics.js";
 import { setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
+import {
+  frameDialedOrbitdbHeadsStream,
+  withOrbitdbHeadsFraming,
+} from "./orbitdb-heads-framing.js";
 import type { AccessControllerModule } from "../access/configured-access-controllers.js";
 import { syncLog } from "../utils/logger.js";
 
@@ -226,7 +230,12 @@ function createLibp2pServiceFacade(components: any): Libp2pFacade {
     ) => {
       const connection = await dial(peer, options);
       const protocolList = Array.isArray(protocols) ? protocols : [protocols];
-      return await connection.newStream(protocolList, options);
+      // OrbitDB reads a heads stream chunk by chunk as one head per chunk
+      // (orbitdb/orbitdb#1261); see orbitdb-heads-framing.ts.
+      return frameDialedOrbitdbHeadsStream(
+        await connection.newStream(protocolList, options),
+        protocolList,
+      );
     },
     hangUp: async (peer: unknown, options?: Record<string, unknown>) => {
       await components.connectionManager.closeConnections(peer, options);
@@ -240,7 +249,12 @@ function createLibp2pServiceFacade(components: any): Libp2pFacade {
       await Promise.all(
         protocolList.map(
           async (protocol) =>
-            await components.registrar.handle(protocol, handler, options),
+            await components.registrar.handle(
+              protocol,
+              // Heads one at a time, as for dialled streams above.
+              withOrbitdbHeadsFraming(protocol, handler),
+              options,
+            ),
         ),
       );
     },
