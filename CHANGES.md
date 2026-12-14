@@ -1,6 +1,19 @@
 # Changes
 
-## Unreleased
+## v0.11.6
+
+Relays find each other and stop copying each other's databases; heads that OrbitDB 4.0.2 lost in the exchange now arrive; deContact's access controller 0.1.1.
+
+### Fixed: heads lost in OrbitDB's heads exchange
+- OrbitDB 4.0.2 sends the heads of a log one after another on `/orbitdb/heads/<address>`, with nothing between them, and reads every stream chunk as exactly one head (orbitdb/orbitdb#1261). A log with two heads, as two people who wrote before they met have, often arrives as one chunk and fails with `CBOR decode error: too many terminals`; a head larger than the muxer's message, such as a contact card with a photo, arrives in several and fails with `not enough data for type`. Either way the heads were lost, and the exchange is not repeated.
+- The relay now frames every heads stream it hands OrbitDB, received or dialled: the bytes are collected and passed on one CBOR item at a time, at most 4 MiB a head, and a stream that ends inside a head is reported as an error with the heads before it kept. Nothing changes on the wire, and an OrbitDB that splits heads itself (orbitdb/orbitdb#1265) gets one head per chunk from it.
+- The same fix as deContact's patch of `@orbitdb/core` 4.0.2 (NiKrause/deContact#279), done in the relay's own code (`src/services/orbitdb-heads-framing.ts`): a pnpm patch would reach neither installs from npm nor the Aleph image, which installs without a `patches/` directory.
+- The fix is on the relay's receiving side. An app on unpatched OrbitDB 4.0.2 that gets two heads from the relay still loses them; deContact's app carries the patch.
+- Coverage: `mocha/heads-framing.mjs` (deContact's cases, against OrbitDB's own Sync) and `mocha/heads-framing-peers.mjs` (two peers write before they meet, one brings both heads to the relay, a third gets both from it; without the fix the relay holds neither entry). New dependency `uint8arraylist`, already in the tree through libp2p.
+
+### deContact's access controller 0.1.1
+- `@le-space/orbitdb-access-controller-decontact` goes from `^0.1.0` to `^0.1.1`. An address book now takes writers of deContact's identity type only (`webauthn`, a passkey), the owner included: an entry written under any other identity type is refused by the relay as by the app. A book created with `deletes: 'invited'` also asks a contact's delete of their own card to carry the owner's invitation; no such book exists yet.
+- The relay already registers the passkey identity provider, so books written by the app replicate as before. `mocha/decontact-access-controller.mjs` now writes with a software passkey, and checks that a `publickey` owner is refused.
 
 ### Peer relays: relays find each other, and do not copy each other
 - Opt-in. `RELAY_PEERS` names relays to stay connected to; `RELAY_PEER_DISCOVERY=aleph` also takes up to `RELAY_PEER_MAX` (default 8) relays from the open list of announced relays on Aleph, chosen at random, public IP addresses only (no host names), never the relay itself. A list entry does nothing to a peer that is connected already. Relays on the list that announce TLS WebSocket addresses only, as today's deployments do, are not dialled: until they also announce an address a server dials by IP, `RELAY_PEERS` is the way that works. A relay that does not answer (connection, identify, gossipsub, is a relay) loses its place to another candidate and waits out a backoff; a lost one is dialled again. With nothing set, no relay is dialled.
@@ -12,6 +25,11 @@
 
 ### Fixed: `relay_storage_inventory_total` never had a value
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
+
+### Docs and tests
+- New concept page: a threat model, for people whose app uses a relay and for people who run one (`docs/docusaurus/docs/concepts/threat-model.md`).
+- A paper concept for paid pinning over Lightning (`docs/internal/concept-paid-pinning-lightning.md`): any Lightning wallet pays, credit per owner DID. Nothing of it is built.
+- `blockstore-core` and `datastore-core` are declared as dev dependencies; two test files import them, and `pnpm test` stopped at load on a fresh install.
 
 ## v0.11.5
 
