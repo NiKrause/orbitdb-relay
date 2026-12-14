@@ -81,10 +81,19 @@ describe('relays connected to each other', function () {
 
     alice = await createClient(join(tempRoot, 'alice'))
     await alice.libp2p.dial(multiaddr(o.addr))
+    // Alice writes once relay O has opened the database and subscribed to it.
+    // Written earlier, the entry reaches O only by the heads exchange that O's
+    // subscription starts, and on a loaded machine O's sync pass could end
+    // before it; nothing would bring the entry again, and every step after
+    // this one failed for that reason alone.
+    const oSubscribed = (db) =>
+      waitFor(() => alice.libp2p.services.pubsub.getSubscribers(db.address).some((peer) => peer.toString() === o.peerId), 120000)
     alice.db = await alice.orbitdb.open('card', { type: 'events' })
+    await oSubscribed(alice.db)
     await alice.db.add({ name: 'Alice', version: 1 })
     address = alice.db.address
     alice.notes = await alice.orbitdb.open('notes', { type: 'events' })
+    await oSubscribed(alice.notes)
     await alice.notes.add({ note: 'first' })
     notes = alice.notes.address
   })

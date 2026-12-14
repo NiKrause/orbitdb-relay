@@ -385,6 +385,7 @@ describe('what reading heads costs', () => {
     assert.equal(framing.bufferedHeadBytesInUse(), 0)
     assert.equal(framing.freeHeadBytesInUse(), 0)
     assert.equal(framing.peersHoldingHeadBytes(), 0)
+    assert.equal(framing.streamsHoldingHeadBytes(), 0)
   }
 
   it("keeps one peer within its share, and out of another peer's way", () => {
@@ -454,6 +455,91 @@ describe('what reading heads costs', () => {
       assert.throws(() => sharedOf('peer-r', two), /full/)
     } finally {
       releaseHeld()
+    }
+    assertNothingHeld()
+  })
+
+  it('takes the biggest stream of the peer that holds the most', () => {
+    const sharedOf = (peer, shared) => holding(peer, shared + framing.FREE_BYTES_PER_STREAM - 4)
+    const mib = 1024 * 1024
+    try {
+      // peer-most holds 5 MiB in three streams, peer-middle 2 MiB, the rest 1 MiB each
+      // the peer holding the most comes last, so that it is not simply the first one met
+      for (let p = 0; p < 57; p++) sharedOf(`peer-one-${p}`, mib)
+      const middle = [sharedOf('peer-middle', mib), sharedOf('peer-middle', mib)]
+      const others = [sharedOf('peer-most', mib), sharedOf('peer-most', mib)]
+      const biggest = sharedOf('peer-most', 3 * mib)
+      assert.equal(framing.bufferedHeadBytesInUse(), framing.MAX_BUFFERED_HEAD_BYTES)
+      const newcomer = new framing.CborItemSplitter(MAX, { peer: 'peer-new' })
+      held.push(newcomer)
+      newcomer.push(unfinished(mib))
+      assert.equal(biggest.capacity(), 0, 'the biggest stream of the peer holding the most gave way')
+      for (const splitter of [...others, ...middle]) assert.ok(splitter.capacity() > 0)
+      assert.equal(held.filter((splitter) => splitter.capacity() === 0).length, 1, 'one stream gave way')
+    } finally {
+      releaseHeld()
+    }
+    assertNothingHeld()
+  })
+
+  it('takes no stream away for a request it refuses all the same', () => {
+    const sharedOf = (peer, shared) => holding(peer, shared + framing.FREE_BYTES_PER_STREAM - 4)
+    const two = 2 * 1024 * 1024
+    const evicted = []
+    try {
+      // the shared pool full, peer-r holding as much as it may push for
+      for (let p = 1; p <= 15; p++) for (let i = 0; i < 2; i++) sharedOf(`peer-${p}`, two)
+      sharedOf('peer-16', two)
+      sharedOf('peer-r', two)
+      // the pool of small buffers full too, of peers that hold more of it than peer-r
+      const perStream = framing.FREE_BYTES_PER_STREAM
+      const left = (framing.MAX_FREE_HEAD_BYTES - framing.freeHeadBytesInUse()) / perStream
+      for (let i = 0; i < left; i++) holding(`peer-small-${i % 4}`, perStream - 4).onEvict = (e) => evicted.push(e)
+      assert.equal(framing.freeHeadBytesInUse(), framing.MAX_FREE_HEAD_BYTES)
+      const streams = framing.streamsHoldingHeadBytes()
+      // one chunk that needs both pools; the shared one refuses it, so nobody gives way in the other
+      const request = new framing.CborItemSplitter(MAX, { peer: 'peer-r' })
+      held.push(request)
+      const [header, body] = unfinished(two + perStream - 4)
+      assert.throws(() => request.push(new Uint8ArrayList(header, body).subarray()), /full/)
+      assert.deepEqual(evicted, [])
+      assert.equal(framing.streamsHoldingHeadBytes(), streams)
+    } finally {
+      releaseHeld()
+    }
+    assertNothingHeld()
+  })
+
+  it('aborts a framed stream that gives way to another peer', async () => {
+    const sharedOf = (peer, shared) => holding(peer, shared + framing.FREE_BYTES_PER_STREAM - 4)
+    const mib = 1024 * 1024
+    let aborted
+    let endSource
+    const ended = new Promise((resolve) => (endSource = resolve))
+    const stream = {
+      abort: (error) => {
+        aborted = error
+        endSource()
+      },
+      async *[Symbol.asyncIterator]() {
+        yield* unfinished(4 * mib - framing.FREE_BYTES_PER_STREAM)
+        await ended
+      },
+    }
+    framing.frameOrbitdbHeadsStream(stream, { peer: 'peer-framed' })
+    const reading = (async () => { for await (const _ of stream) {} })()
+    try {
+      await delay(20)
+      // the others hold less than the framed stream's peer
+      for (let p = 0; p < 20; p++) sharedOf(`peer-fill-${p}`, 3 * mib)
+      const newcomer = new framing.CborItemSplitter(MAX, { peer: 'peer-new' })
+      held.push(newcomer)
+      newcomer.push(unfinished(2 * mib))
+      await assert.rejects(reading, /gave way/)
+      assert.match(aborted.message, /gave way/)
+    } finally {
+      releaseHeld()
+      endSource()
     }
     assertNothingHeld()
   })
@@ -599,6 +685,50 @@ describe('what reading heads costs', () => {
     assert.equal(called, false)
   })
 
+  it('counts every wait for the same head together', async () => {
+    // four waits of 40 ms, each under the deadline of 100 ms, together over it
+    const [header, body] = unfinished(4000)
+    const source = (async function* () {
+      yield header
+      for (let at = 0; at < 3; at++) {
+        await delay(40)
+        yield body.subarray(at * 1000, (at + 1) * 1000)
+      }
+      await delay(40)
+      yield body.subarray(3000)
+    })()
+    await assert.rejects((async () => { for await (const _ of framing.cborItems(source, { deadlineMs: 100 })) {} })(), /did not arrive/)
+  })
+
+  it('closes the source when the reader stops early', async () => {
+    let closed = false
+    const source = (async function* () {
+      try {
+        yield complete(100)
+        yield complete(100)
+      } finally {
+        closed = true
+      }
+    })()
+    for await (const _ of framing.cborItems(source)) break
+    assert.equal(closed, true)
+  })
+
+  it('reports why the reading ended, not a failure to close the source', async () => {
+    const source = {
+      [Symbol.asyncIterator]() {
+        let sent = false
+        return {
+          next: async () => (sent ? { done: true, value: undefined } : ((sent = true), { done: false, value: Uint8Array.of(0x9f) })),
+          return: async () => {
+            throw new Error('could not close')
+          },
+        }
+      },
+    }
+    await assert.rejects((async () => { for await (const _ of framing.cborItems(source)) {} })(), /indefinite length/)
+  })
+
   it('stops the clock when the reader stops early', async () => {
     let called = false
     const source = (async function* () {
@@ -636,7 +766,7 @@ describe('what reading heads costs', () => {
     const heads = []
     for (let i = 0; i < 50; i++) {
       const size = i % 5 === 4 ? 20000 : 300
-      heads.push(dagCbor.encode({ i, text: 'x'.repeat(size - 40), list: [i, -i, i / 2] }))
+      heads.push(dagCbor.encode({ i, bytes: Uint8Array.from({ length: size - 40 }, (_, k) => (i * 31 + k) & 0xff), list: [i, -i, i / 2] }))
     }
     const all = new Uint8ArrayList(...heads).subarray()
     for (const size of [200, 7, 1000]) {

@@ -132,40 +132,61 @@ export function bufferedHeadBytesOfPeer(peer: string): number {
   return peerBytes.get(peer) ?? 0
 }
 
+/** How many streams hold bytes of either pool (for tests and diagnostics). */
+export function streamsHoldingHeadBytes(): number {
+  let count = 0
+  for (const mine of holders.values()) count += mine.size
+  return count
+}
+
 /** How many peers hold bytes of either pool (for tests and diagnostics). */
 export function peersHoldingHeadBytes(): number {
   return peerBytes.size
 }
 
 /**
- * Make room for `needed` more bytes of `pool` by taking streams away from the
- * peer that holds the most of it, as long as that peer holds more than
- * `requester` would after the grant.
+ * The streams to take away so that `needs` more bytes fit into each pool: in
+ * each pool that would overflow, the biggest stream of the peer that holds the
+ * most of it, as long as that peer holds more of it than `requester` would
+ * after the grant. Planned for both pools before any stream is taken, so that
+ * no stream gives way for a request that is refused all the same.
  *
- * @returns Whether there is room now.
+ * @returns The streams to take away, or `null` when there is no room to make.
  */
-function makeRoom(pool: PoolName, needed: number, requester: string): boolean {
-  const state = pools[pool]
-  while (state.total + needed > POOL_LIMIT[pool]) {
-    let largest: string | undefined
-    let most = 0
-    for (const [peer, bytes] of state.byPeer) {
-      if (bytes > most) {
-        most = bytes
-        largest = peer
+function planRoom(needs: Record<PoolName, number>, requester: string): CborItemSplitter[] | null {
+  const totals: Record<PoolName, number> = { free: pools.free.total, shared: pools.shared.total }
+  const byPeer: Record<PoolName, Map<string, number>> = {
+    free: new Map(pools.free.byPeer),
+    shared: new Map(pools.shared.byPeer),
+  }
+  const victims: CborItemSplitter[] = []
+  for (const pool of ['free', 'shared'] as const) {
+    while (needs[pool] > 0 && totals[pool] + needs[pool] > POOL_LIMIT[pool]) {
+      let largest: string | undefined
+      let most = 0
+      for (const [peer, bytes] of byPeer[pool]) {
+        if (bytes > most) {
+          most = bytes
+          largest = peer
+        }
+      }
+      const requesterAfter = (byPeer[pool].get(requester) ?? 0) + needs[pool]
+      if (largest == null || largest === requester || most <= requesterAfter) return null
+      // its stream that holds the most of this pool
+      let victim: CborItemSplitter | undefined
+      for (const splitter of holders.get(largest) ?? []) {
+        if (victims.includes(splitter)) continue
+        if (victim == null || splitter.held(pool) > victim.held(pool)) victim = splitter
+      }
+      if (victim == null || victim.held(pool) === 0) return null
+      victims.push(victim)
+      for (const each of ['free', 'shared'] as const) {
+        totals[each] -= victim.held(each)
+        addTo(byPeer[each], largest, -victim.held(each))
       }
     }
-    const requesterAfter = (state.byPeer.get(requester) ?? 0) + needed
-    if (largest == null || largest === requester || most <= requesterAfter) return false
-    // its stream that holds the most of this pool
-    let victim: CborItemSplitter | undefined
-    for (const splitter of holders.get(largest) ?? []) {
-      if (victim == null || splitter.held(pool) > victim.held(pool)) victim = splitter
-    }
-    if (victim == null || victim.held(pool) === 0) return false
-    victim.evict(new Error('Heads exchange: this stream gave way to another peer, its peer held the most buffered head bytes'))
   }
-  return true
+  return victims
 }
 
 /**
@@ -309,11 +330,16 @@ export class CborItemSplitter {
       if (growth > 0 && peer !== ANONYMOUS && (peerBytes.get(peer) ?? 0) + growth > MAX_BUFFERED_HEAD_BYTES_PER_PEER) {
         throw new Error(`Heads exchange buffers of this peer are full (${MAX_BUFFERED_HEAD_BYTES_PER_PEER} bytes)`)
       }
-      for (const pool of ['free', 'shared'] as const) {
-        const delta = fromPool(pool, size) - fromPool(pool, before)
-        if (delta > 0 && !makeRoom(pool, delta, peer)) {
-          throw new Error(`Heads exchange buffers are full (${POOL_LIMIT[pool]} bytes for all peers)`)
-        }
+      const needs = {
+        free: Math.max(0, fromPool('free', size) - fromPool('free', before)),
+        shared: Math.max(0, fromPool('shared', size) - fromPool('shared', before)),
+      }
+      const victims = planRoom(needs, peer)
+      if (victims == null) {
+        throw new Error(`Heads exchange buffers are full (${MAX_FREE_HEAD_BYTES} and ${MAX_BUFFERED_HEAD_BYTES} bytes for all peers)`)
+      }
+      for (const victim of victims) {
+        victim.evict(new Error('Heads exchange: this stream gave way to another peer, its peer held the most buffered head bytes'))
       }
       for (const pool of ['free', 'shared'] as const) {
         const delta = fromPool(pool, size) - fromPool(pool, before)
@@ -489,7 +515,13 @@ export async function* cborItems(
     stopClock()
     splitter.onEvict = undefined
     splitter.release()
-    if (!done) await iterator.return?.()
+    if (!done) {
+      try {
+        await iterator.return?.()
+      } catch {
+        // the error that ended the reading is the one to report
+      }
+    }
   }
 }
 
