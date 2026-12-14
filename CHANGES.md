@@ -2,14 +2,21 @@
 
 ## v0.11.6
 
-Relays find each other and stop copying each other's databases; heads that OrbitDB 4.0.2 lost in the exchange now arrive; deContact's access controller 0.1.1.
+`@orbitdb/core` 4.0.4; heads that OrbitDB lost in the heads exchange now arrive; relays find each other and stop copying each other's databases; an unhandled promise rejection no longer ends the relay; deContact's access controller 0.1.1.
+
+**Run the same `@orbitdb/core` in relay and app.** A relay on another version than the app can refuse valid entries or accept invalid ones (threat model, "Version drift"). deContact's app moves to 4.0.4 in its own change and ships with this release; update relay and app together.
+
+### OrbitDB 4.0.4
+- `@orbitdb/core` goes from `^4.0.2` to `4.0.4`, pinned exactly so that relay and app can name the same version. From 4.0.3: a `LastWriteWins` tie of equal clock id and time is broken by entry hash rather than by argument order, so every replica picks the same winner (a relay on 4.0.2 and an app on 4.0.4 can disagree on which of two such writes wins); `joinEntry` no longer fetches entries it already has; the heads exchange also runs on limited (relayed) connections. From 4.0.4: Helia 7 support, `@ipld/dag-cbor` 10 and `multiformats` 14 (the versions the relay already uses; OrbitDB no longer brings its own older copies, though `@ipld/dag-cbor` 9 and `multiformats` 13 stay in the tree through other packages), checks of the Helia node at start, Sync that starts only on a started node with pubsub and undoes a partial start, storages closed after a failed open, and in documents and keyvalue stores ids `0` and `''` and keys named like `Object.prototype` members.
+- The relay's tests pass on 4.0.4 unchanged, apart from a stand-in libp2p in one unit test that now has to say it is started. The relay's Helia carries the dag-cbor codec and is started before OrbitDB, and the libp2p facade OrbitDB sees reports `started`.
+- 4.0.4 does not have the heads framing below (orbitdb/orbitdb#1265 is open), so the relay keeps its own.
 
 ### Fixed: heads lost in OrbitDB's heads exchange
-- OrbitDB 4.0.2 sends the heads of a log one after another on `/orbitdb/heads/<address>`, with nothing between them, and reads every stream chunk as exactly one head (orbitdb/orbitdb#1261). A log with two heads, as two people who wrote before they met have, often arrives as one chunk and fails with `CBOR decode error: too many terminals`; a head larger than the muxer's message, such as a contact card with a photo, arrives in several and fails with `not enough data for type`. Either way the heads were lost, and the exchange is not repeated.
+- OrbitDB (4.0.2 to 4.0.4) sends the heads of a log one after another on `/orbitdb/heads/<address>`, with nothing between them, and reads every stream chunk as exactly one head (orbitdb/orbitdb#1261). A log with two heads, as two people who wrote before they met have, often arrives as one chunk and fails with `CBOR decode error: too many terminals`; a head larger than the muxer's message, such as a contact card with a photo, arrives in several and fails with `not enough data for type`. Either way the heads were lost, and the exchange is not repeated.
 - The relay now frames every heads stream it hands OrbitDB, received or dialled: the bytes are collected and passed on one CBOR item at a time, at most 4 MiB a head, and a stream that ends inside a head is reported as an error with the heads before it kept. Nothing changes on the wire, and an OrbitDB that splits heads itself (orbitdb/orbitdb#1265) gets one head per chunk from it.
 - The same fix as deContact's patch of `@orbitdb/core` 4.0.2 (NiKrause/deContact#279), done in the relay's own code (`src/services/orbitdb-heads-framing.ts`): a pnpm patch would reach neither installs from npm nor the Aleph image, which installs without a `patches/` directory.
-- The fix is on the relay's receiving side. An app on unpatched OrbitDB 4.0.2 that gets two heads from the relay still loses them; deContact's app carries the patch.
-- Coverage: `mocha/heads-framing.mjs` (deContact's cases, against OrbitDB's own Sync) and `mocha/heads-framing-peers.mjs` (two peers write before they meet, one brings both heads to the relay, a third gets both from it; without the fix the relay holds neither entry). New dependency `uint8arraylist`, already in the tree through libp2p.
+- The fix is on the relay's receiving side. An app on unpatched OrbitDB 4.0.4 or older that gets two heads from the relay still loses them; deContact's app carries the patch.
+- Coverage: `mocha/heads-framing.mjs` (deContact's cases, against OrbitDB 4.0.4's own Sync) and `mocha/heads-framing-peers.mjs` (two peers write before they meet, one brings both heads to the relay, a third gets both from it; without the fix the relay holds neither entry). New dependency `uint8arraylist`, already in the tree through libp2p.
 
 ### deContact's access controller 0.1.1
 - `@le-space/orbitdb-access-controller-decontact` goes from `^0.1.0` to `^0.1.1`. An address book now takes writers of deContact's identity type only (`webauthn`, a passkey), the owner included: an entry written under any other identity type is refused by the relay as by the app. A book created with `deletes: 'invited'` also asks a contact's delete of their own card to carry the owner's invitation; no such book exists yet.
@@ -25,6 +32,7 @@ Relays find each other and stop copying each other's databases; heads that Orbit
 
 ### A promise rejection nobody handled no longer ends the relay
 - `startRelay()` listens for `unhandledRejection`: each one is counted in the new `relay_unhandled_rejections_total` and logged with its stack, at most one line per minute carrying the number it stands for. The listener is removed by `stop()`. New `src/services/unhandled-rejection-guard.ts`; its header says how this differs from an `uncaughtException` net, which the relay still does not have.
+- What it does not do: the work whose promise rejected is not retried, and whatever it held is not cleaned up for it; a restart did that before. A synchronous exception still ends the process. The counter is registered again on each scrape, so a rejection counted while libp2p was starting keeps its count.
 - `RELAY_UNHANDLED_REJECTIONS=exit` (or `startRelay({ unhandledRejections: 'exit' })`) keeps Node's default, the process ending. Alert on the counter: a rejection that used to restart the relay is now only visible there and in the log.
 
 ### `startRelay()` returns the relay's handles
