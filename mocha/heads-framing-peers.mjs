@@ -129,4 +129,73 @@ describe('heads of a log written by two peers before they met', function () {
       await closeRelayServiceNode(relay)
     }
   })
+
+  it('reach the relay on a stream the relay dials', async () => {
+    const wsPort = 34001 + Math.floor(Math.random() * 1000)
+    const relay = await createRelayServiceNode({
+      storageDir: join(tempRoot, 'relay-dials'),
+      wsPort,
+      tcpPort: wsPort - 1,
+    })
+    const service = relay.libp2p.services.orbitdbReplication.databaseService
+    const open = (client) =>
+      client.orbitdb.open('the-relay-dials', {
+        type: 'events',
+        AccessController: IPFSAccessController({ write: ['*'] }),
+      })
+    const relayEntries = async (address) => {
+      const db = service.pinnedOpenDatabases.get(address)
+      return db != null ? (await db.all()).length : 0
+    }
+
+    let alice
+    let bob
+    let dave
+    try {
+      alice = await createClient(join(tempRoot, 'alice-dials'))
+      bob = await createClient(join(tempRoot, 'bob-dials'))
+      dave = await createClient(join(tempRoot, 'dave-dials'))
+      alice.db = await open(alice)
+      bob.db = await open(bob)
+      dave.db = await open(dave)
+      const address = alice.db.address
+      await alice.db.add({ from: 'Alice' })
+      await bob.db.add({ from: 'Bob' })
+      await dave.db.add({ from: 'Dave' })
+
+      // Alice and Bob meet: Alice's log has two heads.
+      await alice.libp2p.dial(bob.libp2p.getMultiaddrs()[0])
+      await waitFor(async () => (await alice.db.all()).length === 2, 60000)
+      assert.equal((await alice.db.log.heads()).length, 2)
+      await stopClient(bob)
+      bob = null
+      await waitFor(() => peersOf(alice).size === 0, 10000)
+
+      // Dave brings his entry first, so the relay holds the database open.
+      await dave.libp2p.dial(relay.relayAddr)
+      await waitFor(async () => (await relayEntries(address)) === 1, 45000)
+      await stopClient(dave)
+      dave = null
+
+      // Alice starts no heads exchange herself: her heads reach the relay only
+      // on the stream the relay dials when it sees her subscribe.
+      const dialProtocol = alice.libp2p.dialProtocol.bind(alice.libp2p)
+      alice.libp2p.dialProtocol = async (peer, protocols, options) => {
+        const list = Array.isArray(protocols) ? protocols : [protocols]
+        if (list.some((protocol) => protocol.startsWith('/orbitdb/heads/'))) {
+          throw Object.assign(new Error('not from this side'), { name: 'UnsupportedProtocolError' })
+        }
+        return dialProtocol(peer, protocols, options)
+      }
+      await alice.libp2p.dial(relay.relayAddr)
+      await waitFor(async () => (await relayEntries(address)) === 3, 45000).catch(async (error) => {
+        throw new Error(`the relay holds ${await relayEntries(address)} of 3 entries: ${error.message}`)
+      })
+    } finally {
+      for (const client of [alice, bob, dave]) {
+        if (client) await stopClient(client)
+      }
+      await closeRelayServiceNode(relay)
+    }
+  })
 })

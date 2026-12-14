@@ -29,6 +29,7 @@ import { DatabaseService } from "./database.js";
 import {
   frameDialedOrbitdbHeadsStream,
   withOrbitdbHeadsFraming,
+  withOrbitdbHeadsStreamLimits,
 } from "./orbitdb-heads-framing.js";
 import type { AccessControllerModule } from "../access/configured-access-controllers.js";
 import { syncLog } from "../utils/logger.js";
@@ -255,7 +256,7 @@ function createLibp2pServiceFacade(components: any): Libp2pFacade {
               protocol,
               // Heads one at a time, as for dialled streams above.
               withOrbitdbHeadsFraming(protocol, handler),
-              options,
+              withOrbitdbHeadsStreamLimits(protocol, options),
             ),
         ),
       );
@@ -833,9 +834,9 @@ function installOnDemandOrbitdbHeadsSupport(
       );
 
       return {
-        options: {
+        options: withOrbitdbHeadsStreamLimits(protocol, {
           runOnLimitedConnection: true,
-        },
+        }),
         // libp2p 3 passes `(stream, connection)`; libp2p 2 passed one object
         // holding both, which is the shape this took until #59. OrbitDB's own
         // handler reads `connection.remotePeer` before anything else, so a

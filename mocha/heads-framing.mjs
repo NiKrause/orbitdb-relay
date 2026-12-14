@@ -253,8 +253,21 @@ describe('which streams the relay frames', () => {
     const heads = await entries(2)
     const stream = streamOf([joined(...heads.map((head) => head.bytes))])
     assert.equal(framing.frameOrbitdbHeadsStream(stream), stream)
+    const framedOnce = stream[Symbol.asyncIterator]
     assert.equal(framing.frameOrbitdbHeadsStream(stream), stream)
+    assert.equal(stream[Symbol.asyncIterator], framedOnce, 'not wrapped a second time')
     assert.deepEqual(await read(stream), heads.map((head) => head.bytes))
+  })
+
+  it('limits heads streams per connection, and leaves other protocols alone', () => {
+    const limits = framing.withOrbitdbHeadsStreamLimits('/orbitdb/heads/orbitdb/zdpuA', { runOnLimitedConnection: true })
+    assert.deepEqual(limits, {
+      runOnLimitedConnection: true,
+      maxInboundStreams: framing.HEADS_STREAMS_PER_CONNECTION,
+      maxOutboundStreams: framing.HEADS_STREAMS_PER_CONNECTION,
+    })
+    const other = { runOnLimitedConnection: true }
+    assert.equal(framing.withOrbitdbHeadsStreamLimits('/ipfs/bitswap/1.2.0', other), other)
   })
 
   it('leaves handlers and dialled streams of other protocols alone', async () => {
@@ -268,5 +281,78 @@ describe('which streams the relay frames', () => {
     assert.equal((await read(other)).length, 1)
     const dialled = framing.frameDialedOrbitdbHeadsStream(streamOf([chunk], { protocol: '/orbitdb/heads/orbitdb/zdpuA' }), ['/orbitdb/heads/orbitdb/zdpuA'])
     assert.equal((await read(dialled)).length, 2)
+  })
+})
+
+describe('what reading heads costs', () => {
+  before(loadFraming)
+
+  /** `bytes` cut into pieces of `size` */
+  const pieces = (bytes, size) => {
+    const out = []
+    for (let at = 0; at < bytes.byteLength; at += size) out.push(bytes.subarray(at, at + size))
+    return out
+  }
+  const itemsOf = async (chunks, maxLength) => {
+    const out = []
+    for await (const item of framing.cborItems((async function* () { yield* chunks })(), maxLength)) out.push(item)
+    return out
+  }
+
+  it('is linear in the bytes received: a head of the largest size, in pieces of 1 KiB, well under a second', async () => {
+    // an array of as many zeros as fit into the limit: one header, then one byte per item
+    const bytes = new Uint8Array(MAX)
+    const count = MAX - 5
+    bytes.set([0x9a, (count >>> 24) & 0xff, (count >>> 16) & 0xff, (count >>> 8) & 0xff, count & 0xff])
+    const chunks = pieces(bytes, 1024)
+    const started = performance.now()
+    const items = await itemsOf(chunks)
+    const elapsed = performance.now() - started
+    assert.equal(items.length, 1)
+    assert.equal(items[0].byteLength, MAX)
+    assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`)
+  })
+
+  it('is linear in the bytes received: many heads, in pieces of 1 KiB', async () => {
+    const one = dagCbor.encode(values.at(-1))
+    const all = new Uint8ArrayList()
+    for (let i = 0; i < 20000; i++) all.append(one)
+    const chunks = pieces(all.subarray(), 1024)
+    const started = performance.now()
+    const items = await itemsOf(chunks)
+    const elapsed = performance.now() - started
+    assert.equal(items.length, 20000)
+    assert.ok(elapsed < 1000, `took ${Math.round(elapsed)} ms`)
+  })
+
+  it('gives its buffer back when a stream ends, whole or cut', async () => {
+    const before = framing.bufferedHeadBytesInUse()
+    const [head] = await entries(1, 300 * 1024)
+    await itemsOf(pieces(head.bytes, 64 * 1024))
+    assert.equal(framing.bufferedHeadBytesInUse(), before)
+    await assert.rejects(itemsOf([head.bytes.subarray(0, 100 * 1024)]), /ended in the middle of a head/)
+    assert.equal(framing.bufferedHeadBytesInUse(), before)
+  })
+
+  it('refuses a head once all heads streams together hold the most they may', () => {
+    // byte strings that announce the largest head and are never finished
+    const length = MAX - 5
+    const header = Uint8Array.from([0x5a, (length >>> 24) & 0xff, (length >>> 16) & 0xff, (length >>> 8) & 0xff, length & 0xff])
+    const body = new Uint8Array(length - 1)
+    const splitters = []
+    try {
+      const fit = Math.floor(framing.MAX_BUFFERED_HEAD_BYTES / MAX) - Math.ceil(framing.bufferedHeadBytesInUse() / MAX)
+      for (let i = 0; i < fit; i++) {
+        const splitter = new framing.CborItemSplitter()
+        splitters.push(splitter)
+        assert.deepEqual(splitter.push([header, body]), [])
+      }
+      const over = new framing.CborItemSplitter()
+      splitters.push(over)
+      assert.throws(() => over.push([header, body]), /buffers are full/)
+    } finally {
+      for (const splitter of splitters) splitter.release()
+    }
+    assert.equal(framing.bufferedHeadBytesInUse(), 0)
   })
 })
