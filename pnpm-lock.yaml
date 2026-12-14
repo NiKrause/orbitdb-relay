@@ -52,10 +52,10 @@ importers:
         version: 0.12.15(typescript@5.9.3)
       '@le-space/orbitdb-access-controller-decontact':
         specifier: ^0.1.1
-        version: 0.1.1(@orbitdb/core@4.0.2)
+        version: 0.1.1(@orbitdb/core@4.0.4)
       '@le-space/orbitdb-identity-provider-webauthn-did':
         specifier: ^0.14.0
-        version: 0.14.0(@orbitdb/core@4.0.2)
+        version: 0.14.0(@orbitdb/core@4.0.4)
       '@libp2p/autonat':
         specifier: ^3.0.24
         version: 3.0.24
@@ -120,8 +120,8 @@ importers:
         specifier: ^1.7.0
         version: 1.8.0
       '@orbitdb/core':
-        specifier: ^4.0.2
-        version: 4.0.2
+        specifier: 4.0.4
+        version: 4.0.4
       '@orbitdb/identity-provider-did':
         specifier: ^1.0.2
         version: 1.0.2
@@ -866,8 +866,8 @@ packages:
     resolution: {integrity: sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q==}
     engines: {node: '>=8.0.0'}
 
-  '@orbitdb/core@4.0.2':
-    resolution: {integrity: sha512-pR6/YIV+LgeI9TCW7Kf6bvQyZjsya0M/0FqiCfaYQrKG6mla0C1IFRkOTx8zFr0ZszP92uaOYg6NrhLLZau6/g==}
+  '@orbitdb/core@4.0.4':
+    resolution: {integrity: sha512-VBaCe2VHQ0qniCzEd6PiHSy74eYWenLvVtvaQMejEnctPLPWUN3Y9mozQ9N2XGXf8o6a0w6/Ud6S/7ydJS5umA==}
     engines: {node: '>=22.0.0'}
 
   '@orbitdb/identity-provider-did@1.0.2':
@@ -3954,21 +3954,21 @@ snapshots:
     dependencies:
       iso-base: '@le-space/iso-base@4.3.0'
 
-  '@le-space/orbitdb-access-controller-decontact@0.1.1(@orbitdb/core@4.0.2)':
+  '@le-space/orbitdb-access-controller-decontact@0.1.1(@orbitdb/core@4.0.4)':
     dependencies:
       '@ipld/dag-cbor': 9.2.6
       '@libp2p/crypto': 5.1.22
-      '@orbitdb/core': 4.0.2
+      '@orbitdb/core': 4.0.4
       multiformats: 14.0.7
 
-  '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.2)':
+  '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.4)':
     dependencies:
       '@ipld/dag-cbor': 10.0.1
       '@ipld/dag-ucan': 3.4.5
       '@le-space/ucanto-principal': 9.1.2
       '@libp2p/crypto': 5.1.22
       '@libp2p/logger': 6.2.11
-      '@orbitdb/core': 4.0.2
+      '@orbitdb/core': 4.0.4
       '@simplewebauthn/browser': 13.3.0
       cbor-web: 9.0.2
       iso-base: '@le-space/iso-base@4.3.0'
@@ -4695,15 +4695,14 @@ snapshots:
 
   '@opentelemetry/api@1.9.1': {}
 
-  '@orbitdb/core@4.0.2':
+  '@orbitdb/core@4.0.4':
     dependencies:
-      '@ipld/dag-cbor': 9.2.6
+      '@ipld/dag-cbor': 10.0.1
       '@libp2p/crypto': 5.1.22
       any-signal: 4.2.0
-      it-pipe: 3.0.1
       level: 10.0.0
       lru: 3.1.0
-      multiformats: 13.4.2
+      multiformats: 14.0.7
       p-queue: 10.0.0
       timeout-abort-controller: 3.0.0
       uint8arrays: 6.1.1

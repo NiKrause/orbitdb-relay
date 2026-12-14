@@ -1,7 +1,7 @@
 /**
  * Read OrbitDB's heads exchange one head at a time, however the stream cuts it.
  *
- * OrbitDB 4.0.2's Sync sends the heads of a log one after another on the
+ * OrbitDB's Sync (4.0.2 to 4.0.4) sends the heads of a log one after another on the
  * `/orbitdb/heads/<address>` stream, with nothing between them, and reads every
  * chunk the stream hands it as exactly one head (`receiveHeads` in
  * `@orbitdb/core/src/sync.js`). A stream hands its reader whatever arrived in

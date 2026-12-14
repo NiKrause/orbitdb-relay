@@ -19,7 +19,7 @@ import {
  * Alice and Bob write into the same database before they meet. When they do,
  * each takes the other's entry, and the log of each has two heads. Alice then
  * comes to the relay and sends it both heads, one after the other, which the
- * relay's stream hands over as one chunk: OrbitDB 4.0.2 alone fails on it with
+ * relay's stream hands over as one chunk: OrbitDB 4.0.4 alone fails on it with
  * `too many terminals` and the relay holds nothing. With the relay's framing
  * (src/services/orbitdb-heads-framing.ts) it holds both entries, and Carol,
  * who comes after Alice and Bob have gone, gets both from the relay.

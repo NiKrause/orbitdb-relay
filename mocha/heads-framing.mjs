@@ -7,7 +7,7 @@ import { Entry, Identities, KeyStore, MemoryStorage } from '@orbitdb/core'
 import Sync from '@orbitdb/core/src/sync.js'
 
 /**
- * OrbitDB 4.0.2 sends the heads of a log one after another on the heads
+ * OrbitDB (4.0.2 to 4.0.4) sends the heads of a log one after another on the heads
  * exchange, with nothing between them, and reads every stream chunk as exactly
  * one head (orbitdb/orbitdb#1261). The relay hands OrbitDB its heads streams
  * framed: one CBOR item per chunk, however the muxer cut them
@@ -15,7 +15,8 @@ import Sync from '@orbitdb/core/src/sync.js'
  *
  * The cases are those of deContact's spec for its patch of @orbitdb/core
  * (NiKrause/deContact#279, src/lib/network/heads-framing.spec.js), run here
- * against OrbitDB's own, unpatched Sync with the relay's framing in front of
+ * against OrbitDB's own Sync (4.0.4, which still takes each chunk as one
+ * head) with the relay's framing in front of
  * it. Made-up books and people; the entries are OrbitDB's own.
  */
 
@@ -155,6 +156,8 @@ async function received(chunks, { framed = true } = {}) {
     publish: async () => {},
   }
   const libp2p = {
+    // OrbitDB 4.0.4 starts Sync only on a started node
+    status: 'started',
     services: { pubsub },
     handle: async (protocol, registered) => {
       handler = framed ? framing.withOrbitdbHeadsFraming(protocol, registered) : registered
@@ -196,7 +199,7 @@ describe("OrbitDB's heads exchange, framed by the relay", () => {
   it('takes every head of a chunk that holds several: a book two people wrote into before they heard of each other', async () => {
     const heads = await entries(4)
     const chunk = joined(...heads.map((head) => head.bytes))
-    // OrbitDB 4.0.2 alone takes none of them
+    // OrbitDB 4.0.4 alone takes none of them
     const unframed = await received([chunk], { framed: false })
     assert.deepEqual(unframed.synced, [])
     assert.match(unframed.errors.join('\n'), /too many terminals/)
@@ -208,7 +211,7 @@ describe("OrbitDB's heads exchange, framed by the relay", () => {
     const chunks = []
     for (let at = 0; at < large.bytes.byteLength; at += 64 * 1024) chunks.push(large.bytes.subarray(at, at + 64 * 1024))
     assert.ok(chunks.length > 4)
-    // OrbitDB 4.0.2 alone fails on the first piece
+    // OrbitDB 4.0.4 alone fails on the first piece
     const unframed = await received(chunks, { framed: false })
     assert.deepEqual(unframed.synced, [])
     assert.match(unframed.errors.join('\n'), /not enough data for type/)
