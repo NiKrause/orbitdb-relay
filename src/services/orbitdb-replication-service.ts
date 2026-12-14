@@ -188,7 +188,8 @@ type Libp2pFacade = {
   stop: () => Promise<void>;
 };
 
-function createLibp2pServiceFacade(components: any): Libp2pFacade {
+/** @internal Exported for tests. */
+export function createLibp2pServiceFacade(components: any): Libp2pFacade {
   const events = components.events;
   const services = new Proxy<Record<string, unknown>>(
     {},
@@ -238,6 +239,7 @@ function createLibp2pServiceFacade(components: any): Libp2pFacade {
       return frameDialedOrbitdbHeadsStream(
         await connection.newStream(protocolList, options),
         protocolList,
+        connection.remotePeer != null ? String(connection.remotePeer) : undefined,
       );
     },
     hangUp: async (peer: unknown, options?: Record<string, unknown>) => {
@@ -797,7 +799,8 @@ export function setupOrbitdbReplicationHandlers(
   };
 }
 
-function installOnDemandOrbitdbHeadsSupport(
+/** @internal Exported for tests. */
+export function installOnDemandOrbitdbHeadsSupport(
   registrar: any,
   databaseService: DatabaseService,
 ): () => void {

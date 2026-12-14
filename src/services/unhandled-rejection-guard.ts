@@ -96,7 +96,8 @@ const guards = new WeakMap<object, Guard>()
  *
  * Several relays in one process share one listener, so a rejection is counted
  * and logged once; the first caller's `report` is the one used. The listener
- * goes when the last of them stops.
+ * goes when the last of them stops. A relay started with `exit` adds none, so
+ * while another relay of the process logs, the process keeps running.
  *
  * @returns removes this caller's share again (`startRelay` does on `stop()`);
  * calling it twice removes it once

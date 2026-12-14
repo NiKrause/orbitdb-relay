@@ -362,25 +362,192 @@ describe('what reading heads costs', () => {
     assert.equal(framing.bufferedHeadBytesInUse(), before)
   })
 
-  it('refuses a head once all heads streams together hold the most they may', () => {
-    // byte strings that announce the largest head and are never finished
-    const length = MAX - 5
+  /** a byte string that announces `length` bytes, cut one byte short of its end */
+  const unfinished = (length) => {
     const header = Uint8Array.from([0x5a, (length >>> 24) & 0xff, (length >>> 16) & 0xff, (length >>> 8) & 0xff, length & 0xff])
-    const body = new Uint8Array(length - 1)
+    return [header, new Uint8Array(length - 1)]
+  }
+  const complete = (length) => dagCbor.encode(new Uint8Array(length))
+
+  it('keeps one peer that holds heads open from keeping out the heads of others', () => {
     const splitters = []
+    const open = (peer, length) => {
+      const splitter = new framing.CborItemSplitter(MAX, { peer })
+      splitters.push(splitter)
+      splitter.push(unfinished(length))
+      return splitter
+    }
     try {
-      const fit = Math.floor(framing.MAX_BUFFERED_HEAD_BYTES / MAX) - Math.ceil(framing.bufferedHeadBytesInUse() / MAX)
-      for (let i = 0; i < fit; i++) {
-        const splitter = new framing.CborItemSplitter()
-        splitters.push(splitter)
-        assert.deepEqual(splitter.push([header, body]), [])
-      }
-      const over = new framing.CborItemSplitter()
-      splitters.push(over)
-      assert.throws(() => over.push([header, body]), /buffers are full/)
+      // one peer holds unfinished heads until its share is spent
+      for (let i = 0; i < 4; i++) open('peer-a', MAX - 5)
+      assert.ok(framing.bufferedHeadBytesOfPeer('peer-a') > framing.MAX_BUFFERED_HEAD_BYTES_PER_PEER - 1024)
+      assert.throws(() => open('peer-a', 1024 * 1024), /buffers of this peer are full/)
+      // another peer still exchanges small and large heads
+      const small = new framing.CborItemSplitter(MAX, { peer: 'peer-b' })
+      splitters.push(small)
+      assert.equal(small.push(complete(200)).length, 1)
+      const large = new framing.CborItemSplitter(MAX, { peer: 'peer-b' })
+      splitters.push(large)
+      assert.equal(large.push(complete(2 * 1024 * 1024)).length, 1)
+
+      // three more peers do the same: the process-wide limit is now spent
+      for (const peer of ['peer-c', 'peer-d', 'peer-e']) for (let i = 0; i < 4; i++) open(peer, MAX - 5)
+      assert.throws(() => open('peer-f', 2 * 1024 * 1024), /buffers are full/)
+      // a head up to the free size still gets through, from anybody
+      const next = new framing.CborItemSplitter(MAX, { peer: 'peer-f' })
+      splitters.push(next)
+      assert.equal(next.push(complete(framing.FREE_BYTES_PER_STREAM / 2)).length, 1)
     } finally {
       for (const splitter of splitters) splitter.release()
     }
     assert.equal(framing.bufferedHeadBytesInUse(), 0)
+    for (const peer of ['peer-a', 'peer-b', 'peer-c', 'peer-d', 'peer-e', 'peer-f']) {
+      assert.equal(framing.bufferedHeadBytesOfPeer(peer), 0, peer)
+    }
+  })
+
+  it('ends a stream whose head is not complete by its deadline, and gives back what it held', async () => {
+    let endSource
+    const ended = new Promise((resolve) => (endSource = resolve))
+    const source = (async function* () {
+      yield unfinished(1024 * 1024)
+      await ended
+    })()
+    let deadline
+    let heldAtDeadline
+    const reading = (async () => {
+      const onDeadline = (error) => {
+        deadline = error
+        // given back at the deadline, not only when the stream has ended
+        heldAtDeadline = framing.bufferedHeadBytesOfPeer('peer-slow')
+        endSource()
+      }
+      for await (const _ of framing.cborItems(source, { peer: 'peer-slow', deadlineMs: 50, onDeadline })) {
+        // nothing completes
+      }
+    })()
+    await assert.rejects(reading, /not complete 50 ms after its first byte/)
+    assert.match(deadline.message, /not complete/)
+    assert.equal(heldAtDeadline, 0)
+    assert.equal(framing.bufferedHeadBytesOfPeer('peer-slow'), 0)
+  })
+
+  it('aborts a framed stream whose head misses its deadline', async () => {
+    let aborted
+    let endSource
+    const ended = new Promise((resolve) => (endSource = resolve))
+    const stream = {
+      abort: (error) => { aborted = error; endSource() },
+      async *[Symbol.asyncIterator]() {
+        yield unfinished(1000)[0]
+        await ended
+      },
+    }
+    framing.frameOrbitdbHeadsStream(stream, { deadlineMs: 50 })
+    await assert.rejects((async () => { for await (const _ of stream) {} })(), /not complete/)
+    assert.match(aborted.message, /not complete/)
+  })
+
+  it('gives back what a large head held once it is complete, while the stream stays open', async () => {
+    const big = complete(3 * 1024 * 1024)
+    const small = complete(10)
+    let release
+    const later = new Promise((resolve) => (release = resolve))
+    const source = (async function* () {
+      yield* pieces(big, 64 * 1024)
+      await later
+      yield small
+    })()
+    const iterator = framing.cborItems(source, { peer: 'peer-big' })[Symbol.asyncIterator]()
+    assert.equal((await iterator.next()).value.byteLength, big.byteLength)
+    assert.equal(framing.bufferedHeadBytesOfPeer('peer-big'), 0)
+    assert.equal(framing.bufferedHeadBytesInUse(), 0)
+    release()
+    assert.equal((await iterator.next()).value.byteLength, small.byteLength)
+    assert.equal((await iterator.next()).done, true)
+  })
+
+  it('hands on exactly the heads it was sent, however they are cut', async () => {
+    const cid = CID.parse('zdpuAsxVFKAoY6z8LnLsUtTKkGB4deEcXmhyAEbwkefaLsXR6')
+    const heads = [
+      ...(await entries(6)).map((head) => head.bytes),
+      ...(await entries(3, 20 * 1024)).map((head) => head.bytes),
+      dagCbor.encode({ link: cid, bytes: Uint8Array.from({ length: 300 }, (_, i) => (i * 7 + 1) & 0xff), text: 'é'.repeat(100), list: [1, -2, 3.5, null, true] }),
+    ]
+    // enough of them, back to back, that the buffer is compacted many times
+    const sent = []
+    for (let round = 0; round < 8; round++) sent.push(...heads)
+    const all = new Uint8ArrayList(...sent).subarray()
+    const check = async (chunks, label) => {
+      const items = await itemsOf(chunks)
+      assert.equal(items.length, sent.length, label)
+      for (let i = 0; i < sent.length; i++) assert.deepEqual(items[i], sent[i], `${label}: head ${i}`)
+    }
+    for (const size of [1, 7, 1000]) await check(pieces(all, size), `pieces of ${size}`)
+    // every point at which two heads can be cut in two
+    const two = new Uint8ArrayList(heads[0], heads.at(-1)).subarray()
+    for (let at = 1; at < two.byteLength; at++) {
+      const items = await itemsOf([two.subarray(0, at), two.subarray(at)])
+      assert.deepEqual(items, [heads[0], heads.at(-1)], `cut at ${at}`)
+    }
+  })
+})
+
+describe("the relay's libp2p facade and heads streams", () => {
+  let service
+  before(async () => {
+    await loadFraming()
+    service = await import('../dist/services/orbitdb-replication-service.js')
+  })
+
+  const HEADS = '/orbitdb/heads/orbitdb/zdpuAexample'
+  const stream = () => ({ protocol: HEADS, async *[Symbol.asyncIterator]() {} })
+
+  it('registers heads handlers framed and with stream limits, and frames the heads streams it dials', async () => {
+    const registered = []
+    const opened = stream()
+    const components = {
+      events: new EventTarget(),
+      registrar: { handle: async (protocol, handler, options) => registered.push({ protocol, handler, options }) },
+      connectionManager: {
+        openConnection: async () => ({ remotePeer: { toString: () => 'peer-x' }, newStream: async () => opened }),
+      },
+    }
+    const facade = service.createLibp2pServiceFacade(components)
+    const handler = async () => {}
+    await facade.handle(HEADS, handler, { runOnLimitedConnection: true })
+    await facade.handle('/other/1.0.0', handler, { runOnLimitedConnection: true })
+    assert.deepEqual(registered[0].options, {
+      runOnLimitedConnection: true,
+      maxInboundStreams: framing.HEADS_STREAMS_PER_CONNECTION,
+      maxOutboundStreams: framing.HEADS_STREAMS_PER_CONNECTION,
+    })
+    assert.notEqual(registered[0].handler, handler, 'framed')
+    assert.deepEqual(registered[1].options, { runOnLimitedConnection: true })
+    assert.equal(registered[1].handler, handler)
+
+    const before = opened[Symbol.asyncIterator]
+    assert.equal(await facade.dialProtocol('peer-x', HEADS), opened)
+    assert.notEqual(opened[Symbol.asyncIterator], before, 'framed')
+  })
+
+  it('answers a heads protocol of a database it knows with stream limits', () => {
+    const registrar = {
+      getProtocols: () => [],
+      getHandler: () => {
+        throw Object.assign(new Error('unhandled'), { name: 'UnhandledProtocolError' })
+      },
+    }
+    const databaseService = { getKnownHeadsProtocols: () => [HEADS], isKnownHeadsProtocol: (protocol) => protocol === HEADS }
+    const restore = service.installOnDemandOrbitdbHeadsSupport(registrar, databaseService)
+    try {
+      assert.deepEqual(registrar.getHandler(HEADS).options, {
+        runOnLimitedConnection: true,
+        maxInboundStreams: framing.HEADS_STREAMS_PER_CONNECTION,
+        maxOutboundStreams: framing.HEADS_STREAMS_PER_CONNECTION,
+      })
+    } finally {
+      restore()
+    }
   })
 })

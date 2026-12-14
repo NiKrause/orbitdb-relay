@@ -55,7 +55,9 @@ export type RelayOptions = {
    * (default): it is counted and logged and the relay keeps running. `exit`:
    * Node's default, the process ends. Without it RELAY_UNHANDLED_REJECTIONS
    * decides. The listener is on `process`, so it covers the embedding
-   * application's rejections too, until `stop()`.
+   * application's rejections too, until `stop()`. `exit` adds no listener, so
+   * while another relay in the same process runs with `log`, the process
+   * keeps running.
    */
   unhandledRejections?: UnhandledRejectionMode
   debugProtocols?: ConnectivityDebugProtocolsServiceInit
