@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 if (process.argv[1] === fileURLToPath(import.meta.url)) await main()
 
 async function main() {
-  const [storageDir, port] = process.argv.slice(2)
+  const [storageDir, port, mode] = process.argv.slice(2)
 
   Object.assign(process.env, {
     RELAY_TCP_PORT: port,
@@ -25,7 +25,20 @@ async function main() {
   })
 
   const { startRelay } = await import('../../dist/index.js')
+  const listeners = () => process.listenerCount('unhandledRejection')
+  const listenersBeforeStart = listeners()
+
+  if (mode === 'fail') {
+    // a storage directory that is a file: the relay cannot start
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(storageDir, 'not a directory')
+    const error = await startRelay({ storageDir }).then(() => null, (e) => e)
+    console.log(`REPORT ${JSON.stringify({ failed: error != null, listenersBeforeStart, listenersAfterFailedStart: listeners() })}`)
+    process.exit(0)
+  }
+
   const runtime = await startRelay({ storageDir })
+  const listenersWhileRunning = listeners()
 
   await runtime.libp2p.handle('/relay-runtime-test/1.0.0', () => {})
   const report = {
@@ -40,6 +53,6 @@ async function main() {
   await delay(500)
 
   await runtime.stop()
-  console.log(`REPORT ${JSON.stringify({ ...report, aliveAfterRejection: true, orbitdbAfterStop: runtime.orbitdb, ipfsAfterStop: runtime.ipfs })}`)
+  console.log(`REPORT ${JSON.stringify({ ...report, aliveAfterRejection: true, orbitdbAfterStop: runtime.orbitdb, ipfsAfterStop: runtime.ipfs, listenersBeforeStart, listenersWhileRunning, listenersAfterStop: listeners() })}`)
   process.exit(0)
 }

@@ -329,35 +329,39 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
         return orbitdbReplication.orbitdb ?? null
       },
       stop: async () => {
-        clearInterval(identifyPayloadTimer)
-        stopReleasingReservations()
-        setIdentifyPayloadProvider(null)
         try {
-          await cleanupEventHandlers?.()
-        } catch {
-          // ignore
+          clearInterval(identifyPayloadTimer)
+          stopReleasingReservations()
+          setIdentifyPayloadProvider(null)
+          try {
+            await cleanupEventHandlers?.()
+          } catch {
+            // ignore
+          }
+          try {
+            await metricsServer.stop()
+          } catch {
+            // ignore
+          }
+          try {
+            await libp2p.stop()
+          } catch {
+            // ignore
+          }
+          try {
+            await datastore.close()
+          } catch {
+            // ignore
+          }
+          try {
+            await blockstore.close()
+          } catch {
+            // ignore
+          }
+        } finally {
+          // rejections during shutdown are still reported
+          stopGuardingRejections()
         }
-        try {
-          await metricsServer.stop()
-        } catch {
-          // ignore
-        }
-        try {
-          await libp2p.stop()
-        } catch {
-          // ignore
-        }
-        try {
-          await datastore.close()
-        } catch {
-          // ignore
-        }
-        try {
-          await blockstore.close()
-        } catch {
-          // ignore
-        }
-        stopGuardingRejections()
       },
     }
   } catch (error) {

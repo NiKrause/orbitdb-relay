@@ -25,10 +25,10 @@ export type UnhandledRejectionMode = 'log' | 'exit'
 
 export const UNHANDLED_REJECTIONS_ENV = 'RELAY_UNHANDLED_REJECTIONS'
 
-/** `log` unless the variable says `exit` (also `throw`, `off`, `false`, `0`). */
+/** `exit` when the variable says exactly that (any case, spaces around it ignored), else `log`. */
 export function unhandledRejectionModeFromEnv(env: NodeJS.ProcessEnv = process.env): UnhandledRejectionMode {
   const raw = String(env[UNHANDLED_REJECTIONS_ENV] ?? '').trim().toLowerCase()
-  return ['exit', 'throw', 'off', 'false', '0'].includes(raw) ? 'exit' : 'log'
+  return raw === 'exit' ? 'exit' : 'log'
 }
 
 export type UnhandledRejectionReporterInit = {
@@ -87,18 +87,42 @@ export function createUnhandledRejectionReporter(
   }
 }
 
+type Guard = { count: number; listener: (reason: unknown) => void }
+
+const guards = new WeakMap<object, Guard>()
+
 /**
  * Listen for `'unhandledRejection'` on this process.
  *
- * @returns removes the listener again (`startRelay` does on `stop()`)
+ * Several relays in one process share one listener, so a rejection is counted
+ * and logged once; the first caller's `report` is the one used. The listener
+ * goes when the last of them stops.
+ *
+ * @returns removes this caller's share again (`startRelay` does on `stop()`);
+ * calling it twice removes it once
  */
 export function guardUnhandledRejections(
   report: (reason: unknown) => void = createUnhandledRejectionReporter(),
   target: Pick<NodeJS.Process, 'on' | 'off'> = process,
 ): () => void {
-  const listener = (reason: unknown) => report(reason)
-  target.on('unhandledRejection', listener)
+  let guard = guards.get(target)
+  if (guard == null) {
+    const listener = (reason: unknown) => report(reason)
+    guard = { count: 0, listener }
+    guards.set(target, guard)
+    target.on('unhandledRejection', listener)
+  }
+  guard.count++
+  let removed = false
   return () => {
-    target.off('unhandledRejection', listener)
+    if (removed) return
+    removed = true
+    const current = guards.get(target)
+    if (current == null) return
+    current.count--
+    if (current.count === 0) {
+      guards.delete(target)
+      target.off('unhandledRejection', current.listener)
+    }
   }
 }
