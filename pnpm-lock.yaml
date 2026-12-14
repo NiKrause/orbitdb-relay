@@ -51,8 +51,8 @@ importers:
         specifier: ^0.12.15
         version: 0.12.15(typescript@5.9.3)
       '@le-space/orbitdb-access-controller-decontact':
-        specifier: ^0.1.0
-        version: 0.1.0(@orbitdb/core@4.0.2)
+        specifier: ^0.1.1
+        version: 0.1.1(@orbitdb/core@4.0.2)
       '@le-space/orbitdb-identity-provider-webauthn-did':
         specifier: ^0.14.0
         version: 0.14.0(@orbitdb/core@4.0.2)
@@ -610,8 +610,8 @@ packages:
   '@le-space/iso-webauthn-varsig@0.3.0':
     resolution: {integrity: sha512-qU3ptOP8ew2ZVr506N8joGsDXQNGjRq7VYBkmNdQKuFmbpDtjYyaSH2qyy0x3M8heghVzbB6SxhQM7o3U06w6Q==}
 
-  '@le-space/orbitdb-access-controller-decontact@0.1.0':
-    resolution: {integrity: sha512-ty0JuE9xuBWVhepV5upCLomLrfoh4E1pOoJqlysourCA+n18y8CWPcGs07KpQdcL3TtLTHScza3G/jG9bVKxTA==}
+  '@le-space/orbitdb-access-controller-decontact@0.1.1':
+    resolution: {integrity: sha512-7Dwf4cPRKPLKKTOafbd84MOfx95m59XgtDDHmQZTbAOO+VbFhjJc4sGx6oOTl5pIucsxgtckMJ8HeQTXNGDR+g==}
     engines: {node: '>=22'}
     peerDependencies:
       '@orbitdb/core': ^4.0.0
@@ -1313,10 +1313,6 @@ packages:
 
   cborg@1.10.2:
     resolution: {integrity: sha512-b3tFPA9pUr2zCUiCfRd2+wok2/LBSNUMKOuRRok+WlvvAgEt/PlbgPTsZUcwCOs53IJvLgTp0eotwtosE6njug==}
-    hasBin: true
-
-  cborg@5.0.1:
-    resolution: {integrity: sha512-3UinwdU6Qtr60sLhCpfjh+/jXleI2+8TMaWaZSO3Zx6YxWlPgGsyA01tRitT2KXbHTZrKcx3vaMIbkdXP8AfPw==}
     hasBin: true
 
   cborg@5.1.6:
@@ -3756,7 +3752,7 @@ snapshots:
 
   '@ipld/dag-cbor@9.2.6':
     dependencies:
-      cborg: 5.0.1
+      cborg: 5.1.6
       multiformats: 13.4.2
 
   '@ipld/dag-json@10.2.7':
@@ -3782,7 +3778,7 @@ snapshots:
   '@ipshipyard/crypto@1.1.0':
     dependencies:
       abort-error: 1.0.2
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       protons-runtime: 7.0.0
       uint8arraylist: 3.0.2
       uint8arrays: 6.1.1
@@ -3792,7 +3788,7 @@ snapshots:
       '@ipshipyard/crypto': 1.1.0
       abort-error: 1.0.2
       interface-datastore: 10.0.1
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       sanitize-filename: 1.6.4
       uint8arrays: 6.1.1
 
@@ -3955,7 +3951,7 @@ snapshots:
     dependencies:
       iso-base: '@le-space/iso-base@4.3.0'
 
-  '@le-space/orbitdb-access-controller-decontact@0.1.0(@orbitdb/core@4.0.2)':
+  '@le-space/orbitdb-access-controller-decontact@0.1.1(@orbitdb/core@4.0.2)':
     dependencies:
       '@ipld/dag-cbor': 9.2.6
       '@libp2p/crypto': 5.1.22
@@ -4120,7 +4116,7 @@ snapshots:
       '@multiformats/multiaddr-to-uri': 12.0.0
       '@multiformats/uri-to-multiaddr': 10.0.0
       it-to-browser-readablestream: 2.0.14
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       race-event: 1.6.1
       readable-stream: 4.7.0
       uint8arraylist: 3.0.2
@@ -4134,7 +4130,7 @@ snapshots:
       '@libp2p/interface-internal': 3.1.10
       '@libp2p/utils': 7.3.1
       '@multiformats/multiaddr': 13.0.3
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       race-event: 1.6.1
       uint8arraylist: 3.0.2
       uint8arrays: 6.1.1
@@ -4346,7 +4342,7 @@ snapshots:
     dependencies:
       '@libp2p/crypto': 5.1.22
       '@libp2p/interface': 3.2.5
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       uint8arrays: 6.1.1
 
   '@libp2p/peer-record@9.0.13':
@@ -4373,7 +4369,7 @@ snapshots:
       it-all: 3.0.11
       main-event: 1.0.1
       mortice: 3.3.1
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       protons-runtime: 7.0.0
       uint8arraylist: 3.0.2
       uint8arrays: 6.1.1
@@ -4719,21 +4715,21 @@ snapshots:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
       '@peculiar/asn1-x509-attr': 2.6.1
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-csr@2.6.1':
     dependencies:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-ecc@2.6.1':
     dependencies:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-ecc@2.8.0':
@@ -4749,14 +4745,14 @@ snapshots:
       '@peculiar/asn1-pkcs8': 2.6.1
       '@peculiar/asn1-rsa': 2.6.1
       '@peculiar/asn1-schema': 2.8.0
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-pkcs8@2.6.1':
     dependencies:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-pkcs9@2.6.1':
@@ -4767,14 +4763,14 @@ snapshots:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
       '@peculiar/asn1-x509-attr': 2.6.1
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-rsa@2.6.1':
     dependencies:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-schema@2.8.0':
@@ -4787,7 +4783,7 @@ snapshots:
     dependencies:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/asn1-x509': 2.8.0
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       tslib: 2.8.1
 
   '@peculiar/asn1-x509@2.8.0':
@@ -5195,7 +5191,7 @@ snapshots:
 
   birnam@1.0.0:
     dependencies:
-      multiformats: 14.0.3
+      multiformats: 14.0.7
       weald: 1.1.3
 
   bl@4.1.0:
@@ -5313,8 +5309,6 @@ snapshots:
       cbor-extract: 2.2.2
 
   cborg@1.10.2: {}
-
-  cborg@5.0.1: {}
 
   cborg@5.1.6: {}
 
@@ -7367,7 +7361,7 @@ snapshots:
     dependencies:
       '@peculiar/asn1-schema': 2.8.0
       '@peculiar/json-schema': 1.1.12
-      asn1js: 3.0.7
+      asn1js: 3.0.10
       pvtsutils: 1.3.6
       tslib: 2.8.1
 
