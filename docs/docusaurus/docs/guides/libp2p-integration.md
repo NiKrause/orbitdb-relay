@@ -157,6 +157,29 @@ Init options:
 - `datastore` — shared datastore used by the host node.
 - `blockstore` — shared blockstore used by the host node.
 - `orbitdbDirectory?` — optional directory for OrbitDB metadata.
+- `peerRelayServiceName?` — name of the node's peer relay service, default `peerRelays`.
+
+### Peer relays
+
+To connect your node to other relays, mount `peerRelayService(init)` beside the replication
+service, under the name `peerRelays`:
+
+```ts
+import { orbitdbReplicationService, peerRelayService, alephPeerRelaySource } from 'orbitdb-relay'
+
+services: {
+  orbitdbReplication: orbitdbReplicationService({ datastore, blockstore }),
+  peerRelays: peerRelayService({
+    named: ['/dns4/relay.example.org/tcp/9091/p2p/12D3KooW…'],
+    discover: alephPeerRelaySource({ profile: 'orbitdb-relay' }), // optional
+    max: 8,
+  }),
+}
+```
+
+The replication service finds it by that name and then does not take a database because a peer
+relay is subscribed to it. Without the service every peer is treated alike. The rules are in
+[Peer relays](../concepts/peer-relays.md).
 
 ## Requirements
 

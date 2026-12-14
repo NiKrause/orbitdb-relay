@@ -16,6 +16,8 @@ import { MetricsServer } from './services/metrics.js'
 import { orbitdbReplicationService, type OrbitdbReplicationServiceApi } from './services/orbitdb-replication-service.js'
 import { connectivityDebugProtocolsService, type ConnectivityDebugProtocolsServiceInit } from './services/connectivity-debug-protocols-service.js'
 import { attestBridgeService } from './services/attest-bridge-service.js'
+import { peerRelayService, type PeerRelayServiceApi, type PeerRelayServiceInit } from './services/peer-relays.js'
+import { peerRelayInitFromEnv } from './config/peer-relays-env.js'
 import { setupEventHandlers } from './events/handlers.js'
 import { loggingConfig } from './config/logging.js'
 import { headsStreamLog, log } from './utils/logger.js'
@@ -37,6 +39,11 @@ export type RelayOptions = {
    */
   accessControllers?: AccessControllerModule[]
   storageDir?: string
+  /**
+   * Peer relays (`services/peer-relays.ts`). Each field given here replaces
+   * what `RELAY_PEERS`, `RELAY_PEER_*` set.
+   */
+  peerRelays?: PeerRelayServiceInit
   debugProtocols?: ConnectivityDebugProtocolsServiceInit
   pinningHttp?: {
     enabled?: boolean
@@ -176,6 +183,15 @@ function attachOrbitdbHeadsStreamLogging(libp2p: any) {
   libp2p.__orbitdbHeadsLoggingAttached = true
 }
 
+/** `/pinning/stats` with the peer relay counts beside the rest. Counts only: no addresses, no peer ids. */
+function pinningWithPeerRelays<T extends { getStats: () => Record<string, unknown> }>(
+  handlers: T,
+  peerRelays: PeerRelayServiceApi | undefined,
+): T {
+  if (peerRelays == null) return handlers
+  return { ...handlers, getStats: () => ({ ...handlers.getStats(), peerRelays: peerRelays.stats() }) }
+}
+
 export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime> {
   const isTestMode = Boolean(opts.testMode)
   const debugProtocols = mergeDebugProtocolOptions(readDebugProtocolsFromEnv(), opts.debugProtocols)
@@ -202,6 +218,9 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
         storageDirectory: storageDir,
         accessControllers,
       }),
+      // Other relays this one stays connected to, and how it tells a relay
+      // from an app. With nothing set it dials nobody.
+      peerRelays: peerRelayService({ ...peerRelayInitFromEnv(), ...(opts.peerRelays ?? {}) }),
       ...(debugProtocols != null
         ? {
             connectivityDebugProtocols: connectivityDebugProtocolsService(debugProtocols),
@@ -235,7 +254,10 @@ export async function startRelay(opts: RelayOptions = {}): Promise<RelayRuntime>
 
   const metricsServer = new MetricsServer({
     getLibp2p: () => libp2p as any,
-    pinning: orbitdbReplication.createPinningHttpHandlers(),
+    pinning: pinningWithPeerRelays(
+      orbitdbReplication.createPinningHttpHandlers(),
+      (libp2p as any).services.peerRelays as PeerRelayServiceApi,
+    ),
     getHelia: () => orbitdbReplication.ipfs ?? null,
     pinningHttp: {
       enabled: opts.pinningHttp?.enabled ?? true,

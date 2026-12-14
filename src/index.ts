@@ -72,3 +72,19 @@ export {
   measureDisk,
   storageDirectoriesFor,
 } from './services/storage-usage.js'
+export type {
+  PeerRelayCandidate,
+  PeerRelayServiceApi,
+  PeerRelayServiceInit,
+  PeerRelaySource,
+  PeerRelayStats,
+} from './services/peer-relays.js'
+export {
+  PEER_RELAY_PROTOCOL,
+  PEER_RELAY_TAG,
+  isPublicDialAddress,
+  peerRelayService,
+} from './services/peer-relays.js'
+export type { AlephPeerRelaySourceOptions } from './config/peer-relays-env.js'
+export { alephPeerRelaySource, gossipsubBoundsFromEnv, peerRelayInitFromEnv } from './config/peer-relays-env.js'
+export type { PeerRelayClassifier } from './services/orbitdb-replication-service.js'

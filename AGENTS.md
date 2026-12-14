@@ -145,7 +145,26 @@ Important caveat for agents:
 - `DatabaseService.storageUsage` is optional in the same way as `inventory`, and `DatabaseService.countHeliaPins()` is only called by the tracker's interval, never from a handler.
 - It does not delete, unpin or enforce anything either. S3 of the plan; the three deletion operations and who may ask for them are S7 and `docs/internal/implementation-plan-storage-inventory-and-retention.md`.
 
-### 6. Prometheus metrics endpoint
+### 6. Peer relays (relays connected to each other)
+
+Operator reference: `docs/docusaurus/docs/concepts/peer-relays.md`. Dialling is opt-in (with nothing set no relay is dialled); recognising is on by default (`RELAY_PEER_PROTOCOL=off`).
+
+`src/services/peer-relays.ts` is a libp2p service (`peerRelays`, mounted by `startRelay`) with two jobs:
+
+- **Find, choose, keep.** `RELAY_PEERS` are always dialled, before and independently of the list. `RELAY_PEER_DISCOVERY=aleph` reads the open list of announced relays (`alephPeerRelaySource` in `src/config/peer-relays-env.ts`, `@le-space/aleph-bootstrap`, imported on first read; 5 pages, each read by itself, under the read's abort signal). Every listed relay is unknown: at most `RELAY_PEER_MAX`, at random, never itself, at most 256 entries and 8 addresses each. `isPublicDialAddress` is a strict allow-list: public IP + `tcp`, `tcp/ws`, `udp/quic-v1` or `udp/webrtc-direct/certhash` + `/p2p/<id>`. No host names for list entries: nothing is looked up, and the address dialled is the address checked. "Answers" = connection + identify + gossipsub + (peer protocol or circuit hop). One that does not answer loses its place and waits out a doubling backoff; only the connection that dial opened is closed. A lost one is redialled after a second; from the second loss of a connection that did not last `stableMs` the backoff applies.
+- **Recognise.** The service handles `/orbitdb-relay/peer/1.0.0` only so that identify announces it. `isPeerRelay(peer)` is true for a peer that announces it, for a named relay, and for a listed relay whose place is `connected`; it waits for identify when a peer's subscriptions arrive first (gossipsub adds a peer on its inbound stream, before identify).
+
+`setupOrbitdbReplicationHandlers` asks that service (found by name in the libp2p components, `findPeerRelayService`; absent, every peer is treated alike). For a topic a **peer relay** is subscribed to (`servePeerRelayTopic`): held open → nothing; `DatabaseService.holdsOnDisk()` (inventory record or manifest in the local blockstore, no network) → queue a sync, which opens it, then `DatabaseService.announceHeads()` (the peer subscribed before the database was open, so OrbitDB sees no new subscription to answer); not held → ignored, no fast lane, no sync. `rememberDatabasePeer` still records the peer relay.
+
+- A relay does not take a database because a peer relay has it. Do not add a path that opens, fetches or subscribes on a peer relay's subscription for a database `holdsOnDisk()` is false for.
+- A claim to be a relay gets a peer less, never more. Keep it that way: nothing may be granted on `isPeerRelay`.
+- A peer id from the list alone must never make a peer a "peer relay" — only a completed dial to it (authenticated by noise) or its own announcement does. A place in state `waiting` or `dialling` is not one (`holdsPlace`).
+- A list entry must never cost a connected peer its connection: `connect()` does not dial a listed peer that is connected already and closes only a connection its own dial opened. libp2p's `openConnection` returns an existing connection without dialling, so "the dial succeeded" does not mean "this service opened it".
+- After `connect()` the place is `connected` only if a connection is still open; `onDisconnect` acts on `connected` places only, so a peer that went during the check would otherwise never be dialled again.
+- Stop aborts the list read and running dials (`stopping`). Keep new waits under that signal.
+- Two relays cannot run in one process (OrbitDB's `./orbitdb/identities` lock); `mocha/lib/relay-child.mjs` forks one process per relay.
+
+### 7. Prometheus metrics endpoint
 
 Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 
@@ -178,6 +197,8 @@ Human-facing route reference: **`docs/docusaurus/docs/reference/http-api.md`**.
 - `RELAY_DISABLE_IPV6=true|1`
 - `RELAY_DISABLE_WEBRTC=true|1`
 - `RELAY_DISABLE_BOOTSTRAP=true|1`: skip default public bootstrap peers (tests use this; isolated deployments only)
+- `RELAY_PEERS`, `RELAY_PEER_DISCOVERY=aleph`, `RELAY_PEER_MAX`, `RELAY_PEER_REFRESH_MS`, `RELAY_PEER_ALEPH_*`, `RELAY_PEER_PROTOCOL`: peer relays (`src/config/peer-relays-env.ts`, section 6)
+- `RELAY_PUBSUB_MAX_SUBSCRIPTIONS`, `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER`: gossipsub's bounds on a peer's subscriptions; unset keeps gossipsub's defaults. The second needs gossipsub 17+, the pinned 16.1.0 ignores it
 - `PUBSUB_TOPICS` or `VITE_PUBSUB_TOPICS`: comma-separated pubsub peer discovery topics
 - `VITE_APPEND_ANNOUNCE` / `VITE_APPEND_ANNOUNCE_DEV`: comma-separated multiaddrs to append to announce set
 - `disableAutoTLS` (truthy): disables AutoTLS service creation

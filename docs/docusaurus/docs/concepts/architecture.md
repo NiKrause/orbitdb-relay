@@ -85,6 +85,8 @@ stops the replication service, OrbitDB, and Helia), then the datastore and block
   grafting them into the mesh. See [Sync & the #1255 workaround](./sync-and-1255-workaround.md).
 - **Discovery:** public IPFS/Kubo bootstrap peers (unless `RELAY_DISABLE_BOOTSTRAP`) plus
   `pubsubPeerDiscovery` on the configurable `PUBSUB_TOPICS`.
+- **Peer relays** (off unless set): other relays the relay stays connected to, named in
+  `RELAY_PEERS` or taken from the list of announced relays. See [Peer relays](./peer-relays.md).
 - **Amino DHT** (`/ipfs/kad/1.0.0`) for public routing, with private addresses filtered out.
 
 ## OrbitDB replication service

@@ -63,6 +63,36 @@ Read in `src/config/libp2p.ts`, `src/config/orbitdb-inbound-filter-env.ts`, and 
 | `RELAY_PRIV_KEY` | *(unset)* | Hex protobuf private key to inject a deterministic PeerId (applies with or without `--test`). |
 | `TEST_PRIVATE_KEY` | *(unset)* | Hex protobuf private key used only when `--test` is passed. |
 
+## Peer relays
+
+Read in `src/config/peer-relays-env.ts`. With `RELAY_PEERS` and `RELAY_PEER_DISCOVERY` unset the relay dials no other relay. What they do
+together is in [Peer relays](../concepts/peer-relays.md).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RELAY_PEERS` | *(unset)* | Comma-separated multiaddrs of relays to stay connected to, each ending in `/p2p/<peer id>`. Always dialled, whatever the address, and not counted against `RELAY_PEER_MAX`. |
+| `RELAY_PEER_DISCOVERY` | *(unset)* | `aleph`: also take relays from the list of announced relays on Aleph (`@le-space/aleph-bootstrap`). The list is open, so only public IP addresses are dialled (no host names) and at most `RELAY_PEER_MAX` relays. Relays that announce TLS WebSocket addresses only, as deployments behind a TLS proxy do today, are not dialled; name those in `RELAY_PEERS`. |
+| `RELAY_PEER_MAX` | `8` | How many relays from the list are kept connected, chosen at random. `0` keeps none. |
+| `RELAY_PEER_REFRESH_MS` | `900000` (15 min) | How often the list is read again. At least `60000`. |
+| `RELAY_PEER_ALEPH_PROFILE` | `orbitdb-relay` | Relay profile to take from the list; comma-separated for several. |
+| `RELAY_PEER_ALEPH_REGISTRATION_ID` | *(unset)* | Take only registrations under this id (comma-separated for several), e.g. `relay:orbitdb-relay:orbitdb-relay`. An id also matches itself followed by `:` and a suffix. |
+| `RELAY_PEER_ALEPH_API_HOST` | `https://api.aleph.im` | Aleph API to read the list from. |
+| `RELAY_PEER_ALEPH_CHANNEL` | `simple-todo` | Aleph channel of the list. |
+| `RELAY_PEER_ALEPH_REF` | `simple-todo-bootstrap` | Aleph ref of the list. |
+| `RELAY_PEER_ALEPH_REQUIRE_ATTESTATION` | `false` | `true`/`1`: take only records with a verified dual-key attestation. |
+| `RELAY_PEER_PROTOCOL` | `on` | `off`/`false`/`0`: do not announce `/orbitdb-relay/peer/1.0.0` and do not recognise peers by it. On by default, also with none of the variables above set: a peer that announces it is treated as a relay, and the databases it is subscribed to are not taken because of that. |
+
+## Pubsub bounds
+
+Read in `src/config/peer-relays-env.ts`. Unset, gossipsub's own defaults apply. What they mean in
+databases and what raising them costs is in
+[Peer relays](../concepts/peer-relays.md#pubsub-bounds).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` | gossipsub's (`5000`) | `decodeRpcLimits.maxSubscriptions`: subscriptions one pubsub message may carry. A message with more is not read at all. |
+| `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER` | gossipsub's (`1048576`) | `maxTopicBytesPerPeer`: memory for the topics of one connected peer, 1,083 bytes for each OrbitDB database, so 968 databases by default. Needs gossipsub 17 or later; with gossipsub 16, which this package installs, there is no such bound and the variable has no effect. |
+
 ## Storage
 
 Read in `src/relay.ts`.

@@ -345,6 +345,7 @@ curl -sS "$BASE/pinning/stats"
     "disk": { "path": "/data/relay", "totalBytes": 42139451392, "freeBytes": 19283968000, "availableBytes": 17398595584, "usedBytes": 22855483392 },
     "pins": { "heliaPinned": 4213, "heliaError": null }
   },
+  "peerRelays": { "connected": 3, "named": 1, "max": 8, "candidates": 12, "backedOff": 2, "recognised": 4, "listReadAt": "2026-04-03T11:50:00.000Z" },
   "syncQueue": {
     "waiting": 0,
     "active": 1,
@@ -356,6 +357,10 @@ curl -sS "$BASE/pinning/stats"
   "timestamp": "2026-04-03T12:00:00.000Z"
 }
 ```
+
+**`peerRelays`** counts the other relays this relay is connected to (`connected`, `named`, `max`,
+`candidates`, `backedOff`, `recognised`, `listReadAt`). Counts only: no addresses, no peer ids and
+no database addresses. The fields are described in [Peer relays](../concepts/peer-relays.md#what-it-says-about-itself).
 
 **`syncQueue`** describes the queue behind pubsub-driven discovery, and is absent while the
 replication service is not running.
