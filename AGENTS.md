@@ -178,6 +178,7 @@ A held-open database that nobody connected follows is closed, after a quiet time
 - **Access-controller databases.** OrbitDB closes the database of an `orbitdb`/`orbitdb-deferred` controller with the database that reads it (`access.close`). So it is never closed by itself while an open database reads it, a database is not closed while another open database reads the same one, and the two leave `pinnedOpenDatabases` together (`closeGroupOf`).
 - A subscription from any peer counts as a use (`touchHeldOpen`): OrbitDB dials a peer that subscribes, and that dial has no stream yet.
 - A pubsub that cannot name a topic's subscribers follows everything; the unit tests' fake pubsub relies on that.
+- Tests: `mocha/unfollowed-databases.mjs` (choice and close, fake databases) and `mocha/unfollowed-databases-relay.mjs` (relay processes, `forkRelay` with `heldOpen`). A test relay that holds more than about a hundred databases needs `identifyAsRelay: true` (identify wrapped as in `startRelay`); with every heads protocol announced a peer cannot read its identify message and then fetches no block from it. A test app writes an entry before it connects, or after the relay holds the database open: an entry written right after the app opened the database, while connected, can be published before the relay listens on the topic.
 
 ### 8. Prometheus metrics endpoint
 

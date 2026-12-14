@@ -959,11 +959,15 @@ export class DatabaseService {
     const closing = new Promise<void>((resolve) => {
       closed = resolve;
     });
-    for (const { address } of group) {
+    for (const { address, db: member } of group) {
       this.pinnedOpenDatabases.delete(address);
       this.heldOpenLastUsedAt.delete(address);
       this.databaseUseCounts.delete(address);
       this.closingDatabases.set(address, closing);
+      // Known as closed from now on, so a sync queued for a peer that
+      // subscribes during the close publishes the heads when it is done.
+      // Only what the relay held open itself is counted.
+      if (member != null) this.closedUnfollowed.add(address);
     }
 
     const open = group.filter((member) => member.db != null);
@@ -994,9 +998,7 @@ export class DatabaseService {
       for (const { address, db: member } of group) {
         this.unwatchDatabaseUpdates(address);
         this.closingDatabases.delete(address);
-        // Counted only if the relay held it open itself.
         if (member == null) continue;
-        if (!this.isShuttingDown) this.closedUnfollowed.add(address);
         if (reason === "cap") this.heldOpenCounters.closedCap++;
         else this.heldOpenCounters.closedQuiet++;
         incHeldOpenClosed(reason);
