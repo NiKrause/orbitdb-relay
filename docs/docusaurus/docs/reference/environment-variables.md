@@ -183,10 +183,11 @@ Read in `src/relay.ts`. Opt-in libp2p protocols for test tooling; **disabled by 
 
 ## Runtime
 
-Read in `src/cli.ts`.
+Read in `src/cli.ts` and `src/relay.ts`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `RELAY_UNHANDLED_REJECTIONS` | `log` | What a promise rejection nobody handled does. `log`: counted in `relay_unhandled_rejections_total`, logged (at most one line per minute), and the relay keeps running. `exit`: Node's default, the process ends. Any other value is `log`. |
 | `RELAY_STOP_TIMEOUT_MS` | `20000` | Max time the graceful shutdown may take before the process exits anyway. |
 
 ## Logging

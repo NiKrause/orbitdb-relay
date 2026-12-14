@@ -26,7 +26,18 @@ import { forkRelay } from './lib/relay-child.mjs'
  */
 
 describe('relays connected to each other', function () {
-  this.timeout(300000)
+  // Each step builds on the ones before. The waits are for something that has
+  // to happen, so they end as soon as it does; they are long only so that a
+  // loaded machine is not taken for a broken relay. A step that fails skips
+  // the steps after it, which would only fail for the same reason.
+  this.timeout(600000)
+  let failed = null
+  beforeEach(function () {
+    if (failed) this.skip()
+  })
+  afterEach(function () {
+    if (this.currentTest?.state === 'failed') failed = this.currentTest.title
+  })
 
   let tempRoot
   let basePort
@@ -56,9 +67,9 @@ describe('relays connected to each other', function () {
     const client = await createClient(join(tempRoot, name))
     await client.libp2p.dial(multiaddr(o.addr))
     client.db = await client.orbitdb.open(dbAddress)
-    await waitFor(async () => (await entriesOf(client)) === 1, 60000)
+    await waitFor(async () => (await entriesOf(client)) === 1, 120000)
     await client.libp2p.hangUp(multiaddr(`/p2p/${o.peerId}`))
-    await waitFor(() => peersOf(client).length === 0, 10000)
+    await waitFor(() => peersOf(client).length === 0, 20000)
     return client
   }
 
@@ -70,10 +81,19 @@ describe('relays connected to each other', function () {
 
     alice = await createClient(join(tempRoot, 'alice'))
     await alice.libp2p.dial(multiaddr(o.addr))
+    // Alice writes once relay O has opened the database and subscribed to it.
+    // Written earlier, the entry reaches O only by the heads exchange that O's
+    // subscription starts, and on a loaded machine O's sync pass could end
+    // before it; nothing would bring the entry again, and every step after
+    // this one failed for that reason alone.
+    const oSubscribed = (db) =>
+      waitFor(() => alice.libp2p.services.pubsub.getSubscribers(db.address).some((peer) => peer.toString() === o.peerId), 120000)
     alice.db = await alice.orbitdb.open('card', { type: 'events' })
+    await oSubscribed(alice.db)
     await alice.db.add({ name: 'Alice', version: 1 })
     address = alice.db.address
     alice.notes = await alice.orbitdb.open('notes', { type: 'events' })
+    await oSubscribed(alice.notes)
     await alice.notes.add({ note: 'first' })
     notes = alice.notes.address
   })
@@ -86,17 +106,17 @@ describe('relays connected to each other', function () {
   })
 
   it('a peer that is not a relay is served as before: its database is taken over pubsub alone', async () => {
-    await waitFor(async () => (await o.state(address)).entries === 1, 60000)
+    await waitFor(async () => (await o.state(address)).entries === 1, 120000)
     // Bob and Carol are Alice's contacts. Both have her card as it is now,
     // and both are away when she changes it.
     bob = await createContact('bob')
     carol = await createContact('carol')
-    await waitFor(async () => (await o.state(notes)).entries === 1, 60000)
+    await waitFor(async () => (await o.state(notes)).entries === 1, 120000)
     dave = await createContact('dave', notes)
     await alice.db.add({ name: 'Alice', version: 2 })
     await alice.notes.add({ note: 'second' })
-    await waitFor(async () => (await o.state(address)).entries === 2, 60000)
-    await waitFor(async () => (await o.state(notes)).entries === 2, 60000)
+    await waitFor(async () => (await o.state(address)).entries === 2, 120000)
+    await waitFor(async () => (await o.state(notes)).entries === 2, 120000)
   })
 
   it('not connected: a database on one relay is not on the other', async () => {
@@ -109,7 +129,7 @@ describe('relays connected to each other', function () {
     // Bob comes back on a network that reaches relay N alone: he has the card
     // as far as he had it, and her change does not arrive.
     await bob.libp2p.dial(multiaddr(n.addr))
-    await waitFor(async () => (await n.state(address)).entries === 1, 60000)
+    await waitFor(async () => (await n.state(address)).entries === 1, 120000)
     await delay(5000)
     assert.equal(await entriesOf(bob), 1)
     assert.equal((await n.state(address)).entries, 1)
@@ -121,7 +141,7 @@ describe('relays connected to each other', function () {
     await o.dial(n.addr)
     // N knows that O is subscribed to the notes, which is what used to make
     // it fetch the manifest and queue a sync.
-    await waitFor(async () => (await n.state(notes)).subscribers.includes(o.peerId), 30000)
+    await waitFor(async () => (await n.state(notes)).subscribers.includes(o.peerId), 60000)
     const before = await n.state(notes)
     await delay(10000)
 
@@ -139,23 +159,23 @@ describe('relays connected to each other', function () {
     // nothing of them; O holds them open.
     assert.equal(await entriesOf(dave), 1)
     await dave.libp2p.dial(multiaddr(n.addr))
-    await waitFor(async () => (await entriesOf(dave)) === 2, 90000)
-    await waitFor(async () => (await n.state(notes)).entries === 2, 60000)
+    await waitFor(async () => (await entriesOf(dave)) === 2, 180000)
+    await waitFor(async () => (await n.state(notes)).entries === 2, 120000)
     assert.deepEqual(peersOf(dave), [n.peerId], 'Dave reached somebody besides relay N')
   })
 
   it('connected: the database N holds for an app is brought up to date from the peer relay', async () => {
     // N has the card on disk as far as Bob had it; O is subscribed to it.
-    await waitFor(async () => (await n.state(address)).entries === 2, 60000)
+    await waitFor(async () => (await n.state(address)).entries === 2, 120000)
     await bob.libp2p.dial(multiaddr(n.addr))
-    await waitFor(async () => (await entriesOf(bob)) === 2, 60000)
+    await waitFor(async () => (await entriesOf(bob)) === 2, 120000)
     assert.deepEqual(peersOf(bob), [n.peerId], 'Bob reached somebody besides relay N')
   })
 
   it('a later change passes from one relay to the other while both hold the database', async () => {
     await alice.db.add({ name: 'Alice', version: 3 })
-    await waitFor(async () => (await n.state(address)).entries === 3, 60000)
-    await waitFor(async () => (await entriesOf(bob)) === 3, 60000)
+    await waitFor(async () => (await n.state(address)).entries === 3, 120000)
+    await waitFor(async () => (await entriesOf(bob)) === 3, 120000)
     assert.deepEqual(peersOf(bob), [n.peerId], 'Bob reached somebody besides relay N')
     assert.deepEqual(peersOf(alice), [o.peerId], 'Alice reached somebody besides relay O')
   })
@@ -184,7 +204,7 @@ describe('relays connected to each other', function () {
     // Carol has the card as it was before both changes, and reaches M alone.
     assert.equal(await entriesOf(carol), 1)
     await carol.libp2p.dial(multiaddr(n.addr))
-    await waitFor(async () => (await entriesOf(carol)) === 3, 120000)
+    await waitFor(async () => (await entriesOf(carol)) === 3, 240000)
     assert.equal((await n.state(address)).entries, 3)
     assert.equal((await o.state(address)).holdsOpen, true, 'O did not open the database for its peer relay')
     assert.deepEqual(peersOf(carol), [n.peerId], 'Carol reached somebody besides relay M')

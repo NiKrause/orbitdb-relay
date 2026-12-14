@@ -1,6 +1,6 @@
 {
   "name": "orbitdb-relay",
-  "version": "0.11.5",
+  "version": "0.11.6",
   "private": false,
   "type": "module",
   "description": "OrbitDB relay with media pinning and sync for Helia/libp2p stacks.",
@@ -68,8 +68,8 @@
     "@ipld/dag-cbor": "^10.0.1",
     "@ipld/dag-json": "^11.0.0",
     "@ipshipyard/libp2p-auto-tls": "^2.0.2",
-    "@le-space/aleph-bootstrap": "^0.12.15",
-    "@le-space/orbitdb-access-controller-decontact": "^0.1.0",
+    "@le-space/aleph-bootstrap": "^0.13.0",
+    "@le-space/orbitdb-access-controller-decontact": "^0.1.1",
     "@le-space/orbitdb-identity-provider-webauthn-did": "^0.14.0",
     "@libp2p/autonat": "^3.0.24",
     "@libp2p/bootstrap": "^12.0.27",
@@ -92,7 +92,7 @@
     "@libp2p/websockets": "^10.1.17",
     "@multiformats/multiaddr": "^13.0.3",
     "@multiformats/multiaddr-matcher": "^1.7.0",
-    "@orbitdb/core": "^4.0.2",
+    "@orbitdb/core": "4.0.4",
     "@orbitdb/identity-provider-did": "^1.0.2",
     "blockstore-level": "^4.0.1",
     "datastore-level": "^13.0.1",
@@ -111,8 +111,11 @@
   "devDependencies": {
     "@types/node": "^22.13.1",
     "@types/ws": "8.18.1",
+    "blockstore-core": "^7.0.1",
+    "datastore-core": "^12.0.1",
     "mocha": "^11.7.2",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "uint8arraylist": "^3.0.2"
   },
   "pnpm": {
     "overrides": {

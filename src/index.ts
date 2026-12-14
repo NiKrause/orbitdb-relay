@@ -88,3 +88,10 @@ export {
 export type { AlephPeerRelaySourceOptions } from './config/peer-relays-env.js'
 export { alephPeerRelaySource, gossipsubBoundsFromEnv, peerRelayInitFromEnv } from './config/peer-relays-env.js'
 export type { PeerRelayClassifier } from './services/orbitdb-replication-service.js'
+export type { UnhandledRejectionMode, UnhandledRejectionReporterInit } from './services/unhandled-rejection-guard.js'
+export {
+  UNHANDLED_REJECTIONS_ENV,
+  createUnhandledRejectionReporter,
+  guardUnhandledRejections,
+  unhandledRejectionModeFromEnv,
+} from './services/unhandled-rejection-guard.js'

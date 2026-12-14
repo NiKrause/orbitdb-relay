@@ -26,6 +26,11 @@ import { StorageUsageTracker, storageDirectoriesFor } from "./storage-usage.js";
 import type { PinningHttpHandlers } from "./metrics.js";
 import { setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
+import {
+  frameDialedOrbitdbHeadsStream,
+  withOrbitdbHeadsFraming,
+  withOrbitdbHeadsStreamLimits,
+} from "./orbitdb-heads-framing.js";
 import type { AccessControllerModule } from "../access/configured-access-controllers.js";
 import { syncLog } from "../utils/logger.js";
 
@@ -64,6 +69,8 @@ export interface OrbitdbReplicationServiceApi {
   createPinningHttpHandlers(): PinningHttpHandlers;
   syncAllOrbitDBRecords(dbAddress: string): Promise<void>;
   readonly ipfs?: any | null;
+  /** The OrbitDB instance, once the service started; null before and after. */
+  readonly orbitdb?: any | null;
   start(): Promise<void>;
   stop(): Promise<void>;
   afterStart?(): Promise<void>;
@@ -181,7 +188,8 @@ type Libp2pFacade = {
   stop: () => Promise<void>;
 };
 
-function createLibp2pServiceFacade(components: any): Libp2pFacade {
+/** @internal Exported for tests. */
+export function createLibp2pServiceFacade(components: any): Libp2pFacade {
   const events = components.events;
   const services = new Proxy<Record<string, unknown>>(
     {},
@@ -226,7 +234,13 @@ function createLibp2pServiceFacade(components: any): Libp2pFacade {
     ) => {
       const connection = await dial(peer, options);
       const protocolList = Array.isArray(protocols) ? protocols : [protocols];
-      return await connection.newStream(protocolList, options);
+      // OrbitDB reads a heads stream chunk by chunk as one head per chunk
+      // (orbitdb/orbitdb#1261); see orbitdb-heads-framing.ts.
+      return frameDialedOrbitdbHeadsStream(
+        await connection.newStream(protocolList, options),
+        protocolList,
+        connection.remotePeer != null ? String(connection.remotePeer) : undefined,
+      );
     },
     hangUp: async (peer: unknown, options?: Record<string, unknown>) => {
       await components.connectionManager.closeConnections(peer, options);
@@ -240,7 +254,12 @@ function createLibp2pServiceFacade(components: any): Libp2pFacade {
       await Promise.all(
         protocolList.map(
           async (protocol) =>
-            await components.registrar.handle(protocol, handler, options),
+            await components.registrar.handle(
+              protocol,
+              // Heads one at a time, as for dialled streams above.
+              withOrbitdbHeadsFraming(protocol, handler),
+              withOrbitdbHeadsStreamLimits(protocol, options),
+            ),
         ),
       );
     },
@@ -780,7 +799,8 @@ export function setupOrbitdbReplicationHandlers(
   };
 }
 
-function installOnDemandOrbitdbHeadsSupport(
+/** @internal Exported for tests. */
+export function installOnDemandOrbitdbHeadsSupport(
   registrar: any,
   databaseService: DatabaseService,
 ): () => void {
@@ -817,9 +837,9 @@ function installOnDemandOrbitdbHeadsSupport(
       );
 
       return {
-        options: {
+        options: withOrbitdbHeadsStreamLimits(protocol, {
           runOnLimitedConnection: true,
-        },
+        }),
         // libp2p 3 passes `(stream, connection)`; libp2p 2 passed one object
         // holding both, which is the shape this took until #59. OrbitDB's own
         // handler reads `connection.remotePeer` before anything else, so a
@@ -1039,6 +1059,10 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
   get ipfs(): any | null {
     return this.ipfsInstance;
+  }
+
+  get orbitdb(): any | null {
+    return this.databaseService?.orbitdb ?? null;
   }
 
   createPinningHttpHandlers(): PinningHttpHandlers {
