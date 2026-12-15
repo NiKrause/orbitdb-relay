@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1).
+Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1); many apps arriving at once no longer cost the relay books (#118).
 
 ### Peer relays from the discovery topic
 - A relay reads the signed `@libp2p/pubsub-peer-discovery` records on its discovery topics (`PUBSUB_TOPICS`, default `todo._peer-discovery._p2p._pubsub`) and dials the relays it sees there, sharing the `RELAY_PEER_MAX` places with the Aleph list. Until now it received those records too, whenever an app connected to two relays forwarded them, and libp2p put the other relay in its peer store; libp2p dials nobody it discovers, so the two were never connected unless an operator named one in `RELAY_PEERS`.
@@ -16,6 +16,16 @@ Relays find each other on the pubsub discovery topic and dial AutoTLS addresses 
 ### Tests
 - `mocha/peer-relays.mjs`: discovery records (signature, author, topic, size, addresses), the bound and expiry of sighted relays, the shared places, the AutoTLS rule (with a deployed relay's address), `RELAY_PEER_DISCOVERY` as a list.
 - `mocha/peer-relay-discovery.mjs`: three relays in their own processes and an app on the discovery topic connected to all three. The two that watch the topic connect; the one that does not dials nobody; a database only one of them holds reaches an app that reaches the other alone, while the app on the topic holds nothing of it.
+
+### Many apps arriving at once
+With ten apps that opened their books at the same moment, the relay missed one or two of the books in about half the runs of `bench/repro-concurrent-arrivals.mjs` (#118). Two causes, both fixed in the relay's own code; deContact patches the same in its install. Since then 43 of 44 runs synced every book within 3 s.
+- **`@helia/bitswap` 4.0.20** (from 4.0.6), as deContact runs it. 4.0.9 stopped answering a peer's want through the networked blockstore; the relay had worked around that since #66 and keeps the workaround.
+- **A want listens before it is sent.** Bitswap (up to 4.0.22) waited for a wanted block only after the want was sent, and a block that came back in between was dropped; the open then hung until the sync timeout, holding one of the two places of the sync queue. The relay replaces `addEntry` on its want list with the same steps in the other order (`src/services/bitswap-want-race.ts`), only while bitswap's own still sends first.
+- **Heads exchanged with the peers subscribed before a database was opened.** The relay subscribes to a database's topic as soon as an app does and opens the database later in its queue. An app that dialled the heads exchange in between was refused and did not try again, and OrbitDB 4.0.4 starts no exchange with a peer subscribed before the open. Now, once the relay has opened a database, OrbitDB is handed a `subscription-change` for each peer subscribed to it, and exchanges with those it has not exchanged with yet (`withSubscriberExchange` in `src/services/orbitdb-replication-service.ts`).
+
+### Tests
+- `mocha/bitswap-want-race.mjs`: bitswap's own want list loses a block that arrives during the send and, changed by the relay, takes it, for a block and for a presence; a want still ends with its signal; a want list that listens first is left alone; the relay runs the change.
+- `mocha/heads-exchange-on-open.mjs`: with OrbitDB as published, a node that subscribed before it opened a book never gets the entry of a writer that tried the exchange in between, and gets it once it exchanges with the subscribers; the listeners OrbitDB registered are the only ones handed the events; the relay calls it for every database it opens.
 
 ## v0.11.6
 

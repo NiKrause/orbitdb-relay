@@ -26,6 +26,7 @@ import { StorageUsageTracker, storageDirectoriesFor } from "./storage-usage.js";
 import type { PinningHttpHandlers } from "./metrics.js";
 import { setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
+import { listenBeforeWantIsSent } from "./bitswap-want-race.js";
 import {
   frameDialedOrbitdbHeadsStream,
   withOrbitdbHeadsFraming,
@@ -81,7 +82,7 @@ function createHeliaWithLibp2p(
   libp2p: Libp2pFacade,
   init: Pick<OrbitdbReplicationServiceInit, "datastore" | "blockstore">,
 ): any {
-  return withLocalBitswapLedger(
+  return withRelayBitswap(
     withLibp2p(
       withHTTP(
         createHeliaLight({
@@ -98,31 +99,49 @@ function createHeliaWithLibp2p(
 }
 
 /**
- * `withBitswap`, except that bitswap answers peers from `blockstore` alone.
+ * `withBitswap`, with two changes to how the relay's bitswap works.
  *
- * `withBitswap(helia)` builds its broker from `helia`, so the ledger that
- * answers a peer read each wanted block through `helia.blockstore`, Helia's
- * networked blockstore. A want for a block the relay lacked became the
- * relay's own want, with no deadline, and every block queued for that peer
- * in the same pass stayed unsent behind it (#66). From the local blockstore
- * such a block throws `NotFoundError`, which the ledger skips; it goes out
- * when the relay fetches it, as Helia notifies bitswap after storing a
- * fetched block.
+ * Bitswap answers peers from `blockstore` alone. `withBitswap(helia)` builds
+ * its broker from `helia`, so the ledger that answers a peer read each wanted
+ * block through `helia.blockstore`, Helia's networked blockstore. Up to
+ * @helia/bitswap 4.0.8, a want for a block the relay lacked became the
+ * relay's own want, with no deadline, and every block queued for that peer in
+ * the same pass stayed unsent behind it (#66). 4.0.9 asks `has` first; the
+ * local blockstore keeps it so whatever the version. From the local
+ * blockstore such a block throws `NotFoundError`, which the ledger skips; it
+ * goes out when the relay fetches it, as Helia notifies bitswap after storing
+ * a fetched block. Bitswap reads its `blockstore` for nothing else, so
+ * fetching is unchanged.
  *
- * Bitswap reads its `blockstore` for nothing else, so fetching is unchanged.
+ * And a want listens for its block before it is sent
+ * ({@link listenBeforeWantIsSent}). The want list is reached through the
+ * broker bitswap hands to `addBlockBroker`.
+ *
  * `BitswapBlockBroker` is not exported, so the mixin is started with a view
- * of Helia whose `blockstore` is the local one. It has to be a proxy, not a
- * prototype copy: bitswap spreads its components (`{ ...helia }`).
+ * of Helia whose `blockstore` is the local one and whose `addBlockBroker`
+ * sees the broker. It has to be a proxy, not a prototype copy: bitswap spreads
+ * its components (`{ ...helia }`).
  */
-function withLocalBitswapLedger(helia: any, blockstore: Blockstore): any {
+function withRelayBitswap(helia: any, blockstore: Blockstore): any {
+  const addBlockBroker = (target: any) => (broker: any) => {
+    if (!listenBeforeWantIsSent(broker?.bitswap?.wantList)) {
+      syncLog(
+        "Bitswap's want list was left as it is: its addEntry does not send before it listens",
+      );
+    }
+    return target.addBlockBroker(broker);
+  };
   const addMixin = (mixin: any) =>
     helia.addMixin({
       ...mixin,
       start: (node: any) =>
         mixin.start(
           new Proxy(node, {
-            get: (target, prop) =>
-              prop === "blockstore" ? blockstore : Reflect.get(target, prop),
+            get: (target, prop) => {
+              if (prop === "blockstore") return blockstore;
+              if (prop === "addBlockBroker") return addBlockBroker(target);
+              return Reflect.get(target, prop);
+            },
           }),
         ),
     });
@@ -133,6 +152,95 @@ function withLocalBitswapLedger(helia: any, blockstore: Blockstore): any {
     }),
   );
   return helia;
+}
+
+/**
+ * The libp2p OrbitDB is given, and a way to make OrbitDB exchange heads with
+ * the peers already subscribed to a database it has just opened.
+ *
+ * OrbitDB's Sync (4.0.4) starts a heads exchange only on a
+ * `subscription-change`, and a peer subscribed before the database was opened
+ * brings none. That is the usual case for the relay: an app subscribes, the
+ * relay subscribes to the topic at once (`ensureOrbitdbTopicSubscribed`) and
+ * opens the database in its sync queue afterwards. An app that saw the relay
+ * subscribe and dialled the heads exchange before the database was open was
+ * refused (`UnsupportedProtocolError`) and does not try again, and the relay,
+ * once the database is open, does not dial the app. Its entry then reached
+ * the relay only by a later pubsub message, or never. deContact's patch of
+ * OrbitDB exchanges with the subscribers on every start; the relay does it in
+ * its own code, by handing OrbitDB's listeners the `subscription-change` each
+ * subscriber would have brought.
+ *
+ * The pubsub OrbitDB sees remembers OrbitDB's `subscription-change`
+ * listeners. The relay's own listener is registered on the facade itself
+ * and is not among them. Each Sync takes only the events of its own topic,
+ * and does not dial a peer it has exchanged with already.
+ */
+export function withSubscriberExchange(libp2p: Libp2pFacade): {
+  libp2p: Libp2pFacade;
+  exchangeWithSubscribers: (topic: string) => number;
+} {
+  const listeners = new Set<any>();
+  const pubsub = () => libp2p.services.pubsub as any;
+  const pubsubView = new Proxy(
+    {},
+    {
+      get: (_target, prop) => {
+        const real = pubsub();
+        if (prop === "addEventListener") {
+          return (type: string, listener: any, options?: any) => {
+            if (type === "subscription-change" && listener != null) {
+              listeners.add(listener);
+            }
+            return real.addEventListener(type, listener, options);
+          };
+        }
+        if (prop === "removeEventListener") {
+          return (type: string, listener: any, options?: any) => {
+            if (type === "subscription-change") listeners.delete(listener);
+            return real.removeEventListener(type, listener, options);
+          };
+        }
+        const value = Reflect.get(real, prop);
+        return typeof value === "function" ? value.bind(real) : value;
+      },
+    },
+  );
+  const services = new Proxy(libp2p.services, {
+    get: (target, prop) =>
+      prop === "pubsub" ? pubsubView : Reflect.get(target, prop),
+  });
+
+  const exchangeWithSubscribers = (topic: string): number => {
+    const subscribers: unknown[] = pubsub()?.getSubscribers?.(topic) ?? [];
+    for (const peerId of subscribers) {
+      const event = new CustomEvent("subscription-change", {
+        detail: { peerId, subscriptions: [{ topic, subscribe: true }] },
+      });
+      for (const listener of [...listeners]) {
+        try {
+          const result =
+            typeof listener === "function"
+              ? listener(event)
+              : listener.handleEvent?.(event);
+          // OrbitDB reports a failed exchange as an `error` event itself.
+          Promise.resolve(result).catch(() => {});
+        } catch {
+          // One listener's failure does not keep the others from the event.
+        }
+      }
+    }
+    return subscribers.length;
+  };
+
+  const view = new Proxy(libp2p, {
+    get: (target, prop) => {
+      if (prop === "services") return services;
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { libp2p: view, exchangeWithSubscribers };
 }
 
 type StreamHandlerRecordLike = {
@@ -898,8 +1006,18 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     if (this.started) return;
 
     const libp2p = createLibp2pServiceFacade(this.components);
-    const ipfs = await createHeliaWithLibp2p(libp2p, this.init).start();
+    const orbitdbLibp2p = withSubscriberExchange(libp2p);
+    const ipfs = await createHeliaWithLibp2p(orbitdbLibp2p.libp2p, this.init).start();
     const databaseService = new DatabaseService();
+    databaseService.onDatabaseOpened = (dbAddress) => {
+      const subscribers = orbitdbLibp2p.exchangeWithSubscribers(dbAddress);
+      if (subscribers > 0) {
+        syncLog(
+          "Exchanging heads with the peers subscribed before the database was opened:",
+          inspect({ dbAddress, subscribers }, { depth: null, colors: false, compact: false }),
+        );
+      }
+    };
 
     // The restart-proof record of what this relay holds. Loaded before the
     // replication handlers are wired, so the first sync after a restart
