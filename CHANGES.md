@@ -1,8 +1,10 @@
 # Changes
 
-## Unreleased
+## v0.12.0
 
-Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1); many apps arriving at once no longer cost the relay books (#118).
+Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1); many apps arriving at once no longer cost the relay books (#118, #119); `@helia/bitswap` 4.0.20.
+
+**Behaviour change:** a relay with `RELAY_PEER_DISCOVERY` unset now dials the relays it sees on its discovery topic. `RELAY_PEER_DISCOVERY=off` keeps the earlier behaviour.
 
 ### Peer relays from the discovery topic
 - A relay reads the signed `@libp2p/pubsub-peer-discovery` records on its discovery topics (`PUBSUB_TOPICS`, default `todo._peer-discovery._p2p._pubsub`) and dials the relays it sees there, sharing the `RELAY_PEER_MAX` places with the Aleph list. Until now it received those records too, whenever an app connected to two relays forwarded them, and libp2p put the other relay in its peer store; libp2p dials nobody it discovers, so the two were never connected unless an operator named one in `RELAY_PEERS`.
