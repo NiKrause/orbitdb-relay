@@ -17,13 +17,23 @@ import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { multiaddr } from '@multiformats/multiaddr'
-import { createApp, stopApp } from './lib/app.mjs'
+import { createApp, stopApp, DISCOVERY_TOPIC } from './lib/app.mjs'
 
 const options = JSON.parse(process.env.BENCH_GENERATOR || '{}')
 const root = options.directory
 await mkdir(root, { recursive: true })
 let next = 0
 const online = []
+/** Connections of online apps that closed while the app stayed online. */
+let disconnects = 0
+/** Records on the discovery topic that reached the online apps, all apps together. */
+let discoveryMessages = 0
+/** OrbitDB `error` events (a failed head exchange, eg a reset stream); unhandled they end the process. */
+const dbErrors = {}
+const countError = (error) => {
+  const name = error?.name || 'Error'
+  dbErrors[name] = (dbErrors[name] ?? 0) + 1
+}
 
 const elapsed = (t0) => Date.now() - t0
 
@@ -36,10 +46,17 @@ async function waitFor(check, timeoutMs, intervalMs = 250) {
   return false
 }
 
+/**
+ * Whether the relay holds the book's entries, not only a record that it
+ * opened the book (the record exists from the open on). After an update event
+ * the record names the last entry and leaves the count out.
+ */
 async function relaySynced(http, address) {
   try {
     const res = await fetch(`${http}/pinning/databases?address=${encodeURIComponent(address)}`)
-    return res.ok
+    if (!res.ok) return false
+    const record = (await res.json())?.databases?.[0]
+    return (record?.entryCount ?? 0) > 0 || record?.lastRecord != null
   } catch {
     return false
   }
@@ -51,10 +68,17 @@ async function oneOnline({ relay, http, entries, entryBytes, timeoutMs }) {
   const t0 = Date.now()
   const app = await createApp({ directory, stack: options.stack, discoveryIntervalMs: options.discoveryIntervalMs ?? 5000 })
   app.directory = directory
+  app.libp2p.services.pubsub.addEventListener('message', (event) => {
+    if (event.detail?.topic === DISCOVERY_TOPIC && !app.stopping) discoveryMessages++
+  })
+  app.libp2p.addEventListener('connection:close', () => {
+    if (!app.stopping) disconnects++
+  })
   const tDial = Date.now()
   await app.libp2p.dial(multiaddr(relay))
   const dialMs = elapsed(tDial)
   app.db = await app.orbitdb.open(`book-${id}`, { type: 'events' })
+  app.db.events.on('error', countError)
   for (let i = 0; i < entries; i++) {
     await app.db.add({ person: id, version: i + 1, note: 'x'.repeat(Math.max(0, entryBytes - 60)) })
   }
@@ -71,6 +95,7 @@ async function oneRead({ relay, address, entries, timeoutMs }) {
     const t0 = Date.now()
     await app.libp2p.dial(multiaddr(relay))
     const db = await app.orbitdb.open(address)
+    db.events.on('error', countError)
     let count = 0
     const ok = await waitFor(async () => (count = (await db.all()).length) >= entries, timeoutMs, 200)
     return { address, readMs: ok ? elapsed(t0) : null, entries: count }
@@ -100,9 +125,16 @@ async function pool(count, parallel, task) {
 
 const commands = {
   online: async ({ count, relay, http, entries = 1, entryBytes = 1024, parallel = 8, timeoutMs = 120000 }) =>
-    await pool(count, parallel, () => oneOnline({ relay, http, entries, entryBytes, timeoutMs })),
+    await pool(count, parallel, () =>
+      // Dialling, opening and writing have no deadline of their own.
+      Promise.race([
+        oneOnline({ relay, http, entries, entryBytes, timeoutMs }),
+        delay(timeoutMs + 30000).then(() => ({ error: `app not online after ${timeoutMs + 30000} ms` })),
+      ]),
+    ),
   offline: async () => {
     const apps = online.splice(0)
+    for (const app of apps) app.stopping = true
     await pool(apps.length, 16, async (i) => {
       await stopApp(apps[i])
       if (!options.keepDirectories) await rm(apps[i].directory, { recursive: true, force: true })
@@ -111,7 +143,15 @@ const commands = {
   },
   read: async ({ addresses, relay, entries, parallel = 4, timeoutMs = 120000 }) =>
     await pool(addresses.length, parallel, (i) => oneRead({ relay, address: addresses[i], entries, timeoutMs })),
-  stats: async () => ({ online: online.length, memory: process.memoryUsage(), cpu: process.cpuUsage() }),
+  stats: async () => ({
+    online: online.length,
+    connectedToRelay: online.filter((app) => app.libp2p.getConnections().length > 0).length,
+    disconnects,
+    dbErrors,
+    discoveryMessages,
+    memory: process.memoryUsage(),
+    cpu: process.cpuUsage(),
+  }),
 }
 
 process.on('message', async ({ id, command, args }) => {

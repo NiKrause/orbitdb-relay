@@ -12,6 +12,7 @@ Build first: `pnpm run build`.
 | `lib/collector.mjs` | Samples the relay: `/proc/<pid>` (RSS, CPU, file descriptors), `/health` and `/pinning/stats`. |
 | `generator.mjs` | Many synthetic apps in one process, driven over IPC. |
 | `run-local.mjs` | Starts the relay pinned to `--cores` CPUs with `taskset`, starts the generators on the others, and runs a scenario. |
+| `model.mjs` | The scale model: relays, compute units and credits for a number of people, from coefficients that each say where they come from. `node bench/model.mjs --help`; `--from-results <jsonl>` fits the per-app cost to a `connections` run. |
 | `repro-concurrent-arrivals.mjs` | Apps that open their books at the same moment (see below). |
 | `results/` | JSONL output: one `run` line, `sample` lines every 2 s, one `step` line per step. Not committed. |
 

@@ -228,10 +228,29 @@ async function connections(generators) {
   for (const target of steps) {
     const t0 = Date.now()
     const results = await spread(generators, target - online, 'online', {
-      relay: relayWs(relay.peerId), http, entries, entryBytes, parallel: Number(args.parallel),
+      relay: relayWs(relay.peerId), http, entries, entryBytes, parallel: Number(args.parallel), timeoutMs: 30000,
     })
     online = target
-    const step = { step: target, rampMs: Date.now() - t0, ...writeFigures(results), ...(await holdAndMeasure(Number(args.hold))) }
+    const before = await Promise.all(generators.map((g) => g.call('stats')))
+    const holdStarted = Date.now()
+    const measured = await holdAndMeasure(Number(args.hold))
+    const apps = await Promise.all(generators.map((g) => g.call('stats')))
+    const sum = (list, key) => list.reduce((total, a) => total + (a[key] ?? 0), 0)
+    const appsOnline = sum(apps, 'online')
+    // discovery records one app received per second during the hold
+    const discoveryPerAppPerSecond =
+      appsOnline > 0 ? (sum(apps, 'discoveryMessages') - sum(before, 'discoveryMessages')) / appsOnline / ((Date.now() - holdStarted) / 1000) : null
+    const step = {
+      step: target,
+      rampMs: Date.now() - t0,
+      ...writeFigures(results),
+      ...measured,
+      appsConnected: apps.reduce((sum, a) => sum + a.connectedToRelay, 0),
+      appDisconnects: apps.reduce((sum, a) => sum + a.disconnects, 0),
+      appDbErrors: apps.reduce((sum, a) => sum + Object.values(a.dbErrors).reduce((x, y) => x + y, 0), 0),
+      generatorRssMiB: round(apps.reduce((total, a) => total + a.memory.rss, 0) / 2 ** 20),
+      discoveryPerAppPerSecond: round(discoveryPerAppPerSecond, 2),
+    }
     await record('step', step)
     console.log(JSON.stringify(step))
   }
@@ -248,7 +267,7 @@ async function books(generators) {
     while (held < target) {
       const count = Math.min(batch, target - held)
       const written = await spread(generators, count, 'online', {
-        relay: relayWs(relay.peerId), http, entries, entryBytes, parallel: Number(args.parallel),
+        relay: relayWs(relay.peerId), http, entries, entryBytes, parallel: Number(args.parallel), timeoutMs: 30000,
       })
       await Promise.all(generators.map((g) => g.call('offline')))
       results.push(...written)
