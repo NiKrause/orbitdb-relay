@@ -11,12 +11,10 @@
  * how many book topics it subscribed to, and its sync queue
  * (`/pinning/stats` → `syncQueue`).
  *
- * Seen on 2026-12-15 (orbitdb-relay 0.11.6 + #117 stage 1, Node 22):
- * sequential: every book within 1–2 s with the `harness` stack. Parallel:
- * 0 or 1 of 10 within 30 s with either stack, the queue's two slots held by
- * syncs that wait on blocks no peer has (bitswap: "want ... was aborted").
- * At the end the writers go offline and fresh apps read every book through
- * the relay alone: what the relay holds, not what its sync history says.
+ * A book counts as synced once the relay holds its entry, not when it has
+ * merely opened the book. At the end the writers go offline and fresh apps
+ * read every book through the relay alone: what the relay holds, not what its
+ * sync history says. Results and what they showed: bench/README.md.
  */
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'

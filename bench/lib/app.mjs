@@ -46,8 +46,7 @@ export const STACKS = ['decontact', 'harness']
  *   `stack`: `decontact` is deContact's Helia, bitswap and nothing else
  *   (`src/lib/network/p2p-operations.js`). `harness` adds `withHTTP` (trustless
  *   gateways, delegated routing), as the clients of this repository's tests do
- *   (`mocha/lib/relay-replication-harness.mjs`). The two behave differently
- *   when several apps arrive at once; see bench/README.md.
+ *   (`mocha/lib/relay-replication-harness.mjs`).
  */
 export async function createApp({ directory, stack = 'decontact', discoveryTopics = [DISCOVERY_TOPIC], discoveryIntervalMs = 5000 }) {
   if (!STACKS.includes(stack)) throw new Error(`unknown app stack ${stack}`)
