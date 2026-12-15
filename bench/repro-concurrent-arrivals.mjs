@@ -11,20 +11,22 @@
  * how many book topics it subscribed to, and its sync queue
  * (`/pinning/stats` → `syncQueue`).
  *
- * Seen on 2026-12-15 (orbitdb-relay 0.11.6 + #117 stage 1, Node 22):
- * sequential: every book within 1–2 s with the `harness` stack. Parallel:
- * 0 or 1 of 10 within 30 s with either stack, the queue's two slots held by
- * syncs that wait on blocks no peer has (bitswap: "want ... was aborted").
+ * Seen on 2026-12-15, before bench/lib/app.mjs answered bitswap from its local
+ * blockstore (#118, @helia/bitswap < 4.0.9 in the apps):
+ * 0 or 1 of 10 books synced within 30 s, the queue's two slots held by syncs
+ * that waited on blocks the apps never sent. Since: 10 of 10 within 3–5 s.
  * At the end the writers go offline and fresh apps read every book through
  * the relay alone: what the relay holds, not what its sync history says.
  */
 import { spawn } from 'node:child_process'
+import { openSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { multiaddr } from '@multiformats/multiaddr'
+import { CID } from 'multiformats/cid'
 import { createApp } from './lib/app.mjs'
 
 const [count = 10, mode = 'parallel', stack = 'decontact'] = process.argv.slice(2)
@@ -35,7 +37,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const relay = spawn(process.execPath, [join(here, '..', 'dist', 'cli.js')], {
   cwd: root,
-  stdio: 'ignore',
+  // REPRO_RELAY_LOG=<file> keeps the relay's output (with DEBUG / ENABLE_SYNC_LOGS).
+  stdio: process.env.REPRO_RELAY_LOG ? ['ignore', openSync(process.env.REPRO_RELAY_LOG, 'w'), openSync(process.env.REPRO_RELAY_LOG, 'a')] : 'ignore',
   env: {
     ...process.env,
     DATASTORE_PATH: join(root, 'relay'),
@@ -67,6 +70,17 @@ try {
   if (peerId == null) throw new Error('relay did not come up')
   const start = async (i) => {
     const app = await createApp({ directory: join(root, `app-${i}`), stack })
+    if (process.env.REPRO_TRACE_GETS) {
+      // Who asks for a block this app does not have?
+      const get = app.ipfs.blockstore.get.bind(app.ipfs.blockstore)
+      app.ipfs.blockstore.get = async function (cid, options) {
+        if (!(await app.ipfs.blockstore.has(cid))) {
+          const stack = new Error().stack.split('\n').slice(2, 14).map((l) => l.trim()).join(' <- ')
+          console.log(`app ${i} missing ${cid}: ${stack}`)
+        }
+        return await get(cid, options)
+      }
+    }
     await app.libp2p.dial(multiaddr(`/ip4/127.0.0.1/tcp/${port + 2}/ws/p2p/${peerId}`))
     app.db = await app.orbitdb.open(`book-${i}`, { type: 'events' })
     // OrbitDB emits a failed head exchange as `error`; unhandled it ends the process.
@@ -77,6 +91,12 @@ try {
   if (mode === 'sequential') for (let i = 0; i < Number(count); i++) apps.push(await start(i))
   else apps.push(...(await Promise.all(Array.from({ length: Number(count) }, (_, i) => start(i)))))
   console.log(`${count} apps, ${mode}, stack ${stack}`)
+  if (process.env.REPRO_VERBOSE) {
+    for (const [i, app] of apps.entries()) {
+      const manifest = CID.parse(app.db.address.replace('/orbitdb/', '')).toString()
+      console.log(`app ${i} peer ${app.libp2p.peerId} manifest ${manifest} identity ${app.orbitdb.identity.hash}`)
+    }
+  }
   for (let t = 0; t <= 30; t++) {
     let synced = 0
     for (const app of apps) {

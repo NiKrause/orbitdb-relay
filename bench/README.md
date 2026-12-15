@@ -43,14 +43,15 @@ node bench/repro-concurrent-arrivals.mjs 10 parallel decontact
 node bench/repro-concurrent-arrivals.mjs 10 sequential decontact
 ```
 
-Seen on 2026-12-15 with Node 22. Each figure is the state after 30 s:
+The first runs stalled ([#118](https://github.com/NiKrause/orbitdb-relay/issues/118)): after 30 s, 0 of 10 books were synced or readable. The cause was the synthetic apps, not the relay.
 
-| Relay | 4 apps at once (harness) | 10 apps at once (decontact) | 10 apps one after another (decontact) |
-|---|---|---|---|
-| 0.11.6 with stage 1 (this branch) | 0/4 synced | 0/10 | 5/10 |
-| 0.11.6 (`main`, 9a55ce8) | 0/4 | 0/10 | 9/10 |
-| 0.11.2 | 0/4 | 0/10 | 6/10 |
+- **The bug.** @helia/bitswap before 4.0.9 answers a peer's want by reading Helia's networked blockstore. A want for a block the app lacks becomes the app's own want, with no deadline, and every block queued for that peer waits behind it.
+- **Why several apps trigger it.** The relay sends each want to every connected app. So every app got stuck on the other apps' manifests and never sent the relay its own.
+- **Why the apps had it.** This repository installs 4.0.6, so the bench apps had the bug.
+- **Who does not have it.** The relay works around it since 0.10.11 (#66, `withLocalBitswapLedger`). deContact's browsers run 4.0.20.
+- **The fix in the bench.** `lib/app.mjs` now answers from the local blockstore, as 4.0.9 does.
 
-Whether the relay holds the books, whatever its sync history says, was measured on this branch: with the writers offline, fresh apps that reach only the relay could read 0 of 10 books after the parallel run and 8 of 10 after the sequential one.
+With that, on 2026-12-15:
 
-A single app is synced within 1 s. With several apps, the queue's two slots stay held by syncs, and the relay's bitswap wants for blocks that no connected peer has end in `Want was aborted`. The same happens with apps in separate processes: with five at once, two were not synced after 30 s and the other three took 16 s. The cause is not known yet. A relay that restarts while many browsers are connected meets exactly this situation.
+- **10 apps at once:** all books synced within 3–5 s. The queue's two slots take about two books a second.
+- **Readable afterwards:** 9 or 10 of 10, with the writers offline.

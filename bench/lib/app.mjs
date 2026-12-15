@@ -25,6 +25,7 @@ import { sha512 } from 'multiformats/hashes/sha2'
 import * as dagCbor from '@ipld/dag-cbor'
 import * as dagJson from '@ipld/dag-json'
 import * as json from 'multiformats/codecs/json'
+import { MemoryBlockstore } from 'blockstore-core'
 
 export const DISCOVERY_TOPIC = 'todo._peer-discovery._p2p._pubsub'
 
@@ -57,16 +58,40 @@ export async function createApp({ directory, stack = 'decontact', discoveryTopic
       pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }),
     },
   })
-  const ipfs = await withBitswap(
+  const blockstore = new MemoryBlockstore()
+  const ipfs = await withLocalBitswapLedger(
     withLibp2p(
       (stack === 'harness' ? withHTTP : (helia) => helia)(
-        createHeliaLight({ codecs: [dagCbor, dagJson, json], hashers: [sha512] }),
+        createHeliaLight({ blockstore, codecs: [dagCbor, dagJson, json], hashers: [sha512] }),
       ),
       libp2p,
     ),
+    blockstore,
   ).start()
   const orbitdb = await createOrbitDB({ ipfs, directory })
   return { libp2p, ipfs, orbitdb }
+}
+
+/**
+ * `withBitswap`, answering peers from the local blockstore only.
+ *
+ * @helia/bitswap before 4.0.9 answers a want by reading Helia's networked
+ * blockstore: a want for a block the app lacks becomes the app's own want,
+ * with no deadline, and every block queued for that peer waits behind it.
+ * 4.0.9 checks `has` first. This repository installs 4.0.6 (the relay works
+ * around it the same way, src/services/orbitdb-replication-service.ts, #66);
+ * deContact's browsers run 4.0.20. Without this, apps that arrive together
+ * block each other: the relay asks every app for every book's blocks (#118).
+ */
+function withLocalBitswapLedger(helia, blockstore) {
+  const addMixin = (mixin) =>
+    helia.addMixin({
+      ...mixin,
+      start: (node) =>
+        mixin.start(new Proxy(node, { get: (target, prop) => (prop === 'blockstore' ? blockstore : Reflect.get(target, prop)) })),
+    })
+  withBitswap(new Proxy(helia, { get: (target, prop) => (prop === 'addMixin' ? addMixin : Reflect.get(target, prop)) }))
+  return helia
 }
 
 export async function stopApp(app) {
