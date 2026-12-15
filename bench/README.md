@@ -49,19 +49,14 @@ A book counts as synced once the relay holds its entry (`/pinning/databases?addr
 
 The first runs of this script showed 0 of 10 books synced when 10 apps arrived at once, with 0.11.2, 0.11.6 and stage 1 alike. That was the bench, not the relay:
 
-- **The synthetic apps answered bitswap slowly.** This repository locks `@helia/bitswap` 4.0.6. Its ledger read each block a peer wanted through Helia's networked blockstore, so a want for a block the app lacked became the app's own want, and the blocks it did have waited behind it until that want gave up. The relay asks every connected app for every manifest it looks for, so it got none. Bitswap 4.0.9 fixed it (it asks `has` first). deContact runs 4.0.20, and the relay has worked around it since #66 (`withLocalBitswapLedger` in `src/services/orbitdb-replication-service.ts`). `lib/app.mjs` now does the same.
+- **The synthetic apps answered bitswap slowly.** This repository locked `@helia/bitswap` 4.0.6. Its ledger read each block a peer wanted through Helia's networked blockstore, so a want for a block the app lacked became the app's own want, and the blocks it did have waited behind it until that want gave up. The relay asks every connected app for every manifest it looks for, so it got none. Bitswap 4.0.9 fixed it (it asks `has` first). The relay had worked around it since #66 (`withLocalBitswapLedger` in `src/services/orbitdb-replication-service.ts`); the apps had not. The relay and the apps now run 4.0.20, as deContact does.
 - **The script counted a book as synced too early.** It counted the relay's record, which exists as soon as the relay has opened the book. With the writers offline a moment later, a book whose entry was still on its way was lost.
 
-Two races were left, both of which deContact already patches, and the relay now applies the same patches (`patches/`, `pnpm.patchedDependencies`):
+10 apps at once, with bitswap 4.0.20, 6 runs: in 3 all 10 books were synced within 3 s; in 3 one or two books were still missing after 30 s, and unreadable with the writers offline. 10 apps one after another: all synced within 2 s.
 
-- `@helia/bitswap`: a want listens for its block only after it was sent. A block that comes back meanwhile, from a peer that connected while the sends were in flight, is dropped, and the want waits until its timeout.
-- `@orbitdb/core` 4.0.4 ([orbitdb/orbitdb#1260](https://github.com/orbitdb/orbitdb/pull/1260), [#1261](https://github.com/orbitdb/orbitdb/issues/1261)): on opening a database the heads are exchanged with the peers already subscribed, and the heads handler is registered before subscribing. Without it a writer that saw the relay subscribe before the relay's book was open never sent its head again.
+Two races are left. deContact patches both in its own install (`patches/` there):
 
-10 apps at once, 12 runs each:
+- `@helia/bitswap` (still in 4.0.22): a want listens for its block only after it was sent. A block that comes back meanwhile is dropped, and the want waits until its timeout.
+- `@orbitdb/core` 4.0.4 ([orbitdb/orbitdb#1260](https://github.com/orbitdb/orbitdb/pull/1260), [#1261](https://github.com/orbitdb/orbitdb/issues/1261)): on opening a database the heads are exchanged with the peers already subscribed, and the heads handler is registered before subscribing. Without it a writer that saw the relay subscribe before the relay's book was open never sends its head again.
 
-| Relay | All 10 synced within 3 s | One book missing after 30 s, and unreadable with the writers offline |
-|---|---|---|
-| bitswap patch only | 6 runs | 6 runs |
-| bitswap and OrbitDB patches | 12 runs | none |
-
-10 apps one after another: all synced within 2 s. 4 apps at once with the `harness` stack: all synced within 1 s.
+With deContact's two patches applied to the relay and the apps alike, 12 of 12 runs synced all 10 books within 3 s. They are not applied in this repository: a pnpm patch does not reach an install from npm, and the relay's tests run against OrbitDB as published (the relay frames heads streams itself, `src/services/orbitdb-heads-framing.ts`). The fix for the relay belongs in its own code or upstream.
