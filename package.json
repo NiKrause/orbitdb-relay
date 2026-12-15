@@ -129,6 +129,10 @@
     },
     "onlyBuiltDependencies": [
       "node-datachannel"
-    ]
+    ],
+    "patchedDependencies": {
+      "@helia/bitswap@4.0.6": "patches/@helia__bitswap@4.0.6.patch",
+      "@orbitdb/core@4.0.4": "patches/@orbitdb__core@4.0.4.patch"
+    }
   }
 }

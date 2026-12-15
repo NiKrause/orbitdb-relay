@@ -13,6 +13,14 @@ overrides:
   '@peculiar/asn1-x509': 2.8.0
   '@libp2p/crypto': 5.1.22
 
+patchedDependencies:
+  '@helia/bitswap@4.0.6':
+    hash: bd8610b68669bbaf75cc78bc413337e7c8faa4622e33a43560d90a88f1423056
+    path: patches/@helia__bitswap@4.0.6.patch
+  '@orbitdb/core@4.0.4':
+    hash: 0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422
+    path: patches/@orbitdb__core@4.0.4.patch
+
 importers:
 
   .:
@@ -28,7 +36,7 @@ importers:
         version: 8.0.1
       '@helia/bitswap':
         specifier: ^4.0.6
-        version: 4.0.6(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))
+        version: 4.0.6(patch_hash=bd8610b68669bbaf75cc78bc413337e7c8faa4622e33a43560d90a88f1423056)(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))
       '@helia/http':
         specifier: ^4.0.5
         version: 4.0.5
@@ -52,10 +60,10 @@ importers:
         version: 0.13.0(typescript@5.9.3)
       '@le-space/orbitdb-access-controller-decontact':
         specifier: ^0.1.1
-        version: 0.1.1(@orbitdb/core@4.0.4)
+        version: 0.1.1(@orbitdb/core@4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422))
       '@le-space/orbitdb-identity-provider-webauthn-did':
         specifier: ^0.14.0
-        version: 0.14.0(@orbitdb/core@4.0.4)
+        version: 0.14.0(@orbitdb/core@4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422))
       '@libp2p/autonat':
         specifier: ^3.0.24
         version: 3.0.24
@@ -121,7 +129,7 @@ importers:
         version: 1.8.0
       '@orbitdb/core':
         specifier: 4.0.4
-        version: 4.0.4
+        version: 4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422)
       '@orbitdb/identity-provider-did':
         specifier: ^1.0.2
         version: 1.0.2
@@ -3562,7 +3570,7 @@ snapshots:
       '@leichtgewicht/ip-codec': 2.0.5
       utf8-codec: 1.0.0
 
-  '@helia/bitswap@4.0.6(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))':
+  '@helia/bitswap@4.0.6(patch_hash=bd8610b68669bbaf75cc78bc413337e7c8faa4622e33a43560d90a88f1423056)(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))':
     dependencies:
       '@helia/interface': 7.1.0
       '@helia/libp2p': 1.0.6(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))
@@ -3954,21 +3962,21 @@ snapshots:
     dependencies:
       iso-base: '@le-space/iso-base@4.3.0'
 
-  '@le-space/orbitdb-access-controller-decontact@0.1.1(@orbitdb/core@4.0.4)':
+  '@le-space/orbitdb-access-controller-decontact@0.1.1(@orbitdb/core@4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422))':
     dependencies:
       '@ipld/dag-cbor': 9.2.6
       '@libp2p/crypto': 5.1.22
-      '@orbitdb/core': 4.0.4
+      '@orbitdb/core': 4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422)
       multiformats: 14.0.7
 
-  '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.4)':
+  '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422))':
     dependencies:
       '@ipld/dag-cbor': 10.0.1
       '@ipld/dag-ucan': 3.4.5
       '@le-space/ucanto-principal': 9.1.2
       '@libp2p/crypto': 5.1.22
       '@libp2p/logger': 6.2.11
-      '@orbitdb/core': 4.0.4
+      '@orbitdb/core': 4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422)
       '@simplewebauthn/browser': 13.3.0
       cbor-web: 9.0.2
       iso-base: '@le-space/iso-base@4.3.0'
@@ -4695,7 +4703,7 @@ snapshots:
 
   '@opentelemetry/api@1.9.1': {}
 
-  '@orbitdb/core@4.0.4':
+  '@orbitdb/core@4.0.4(patch_hash=0c1b615044069561a1efd515b6073b006e7bb5d2cd052aa0396d0cc997b8e422)':
     dependencies:
       '@ipld/dag-cbor': 10.0.1
       '@libp2p/crypto': 5.1.22
@@ -5774,7 +5782,7 @@ snapshots:
 
   helia@7.1.0(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4)):
     dependencies:
-      '@helia/bitswap': 4.0.6(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))
+      '@helia/bitswap': 4.0.6(patch_hash=bd8610b68669bbaf75cc78bc413337e7c8faa4622e33a43560d90a88f1423056)(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))
       '@helia/http': 4.0.5
       '@helia/interface': 7.1.0
       '@helia/libp2p': 1.0.6(react-native@0.84.1(@babel/core@7.29.7)(react@19.2.4))

@@ -1,0 +1,42 @@
+diff --git a/dist/src/want-list.js b/dist/src/want-list.js
+index 071832b59b63b15e66c9e775646e450f88e83682..c2775a096a9524c5af119ef106627d8a290ff09a 100644
+--- a/dist/src/want-list.js
++++ b/dist/src/want-list.js
+@@ -79,24 +79,20 @@ export class WantList extends TypedEventEmitter {
+         if (entry.wantType === WantType.WantHave && options.wantType === WantType.WantBlock) {
+             entry.wantType = WantType.WantBlock;
+         }
+-        // broadcast changes
+-        await this.sendMessagesDebounced();
++        // deContact: listen before the want is sent. Sending waits for the sends in flight, and a
++        // peer that connects meanwhile is given the whole wantlist (peerConnected): its block came
++        // before anybody listened, was dropped, and the want waited until its timeout
++        const answered = raceEvent(this, options.wantType === WantType.WantBlock ? 'block' : 'presence', options?.signal, {
++            filter: (event) => {
++                return uint8ArrayEquals(cid.multihash.digest, event.detail.cid.multihash.digest);
++            },
++            errorMessage: 'Want was aborted'
++        });
++        answered.catch(() => { });
+         try {
+-            if (options.wantType === WantType.WantBlock) {
+-                const event = await raceEvent(this, 'block', options?.signal, {
+-                    filter: (event) => {
+-                        return uint8ArrayEquals(cid.multihash.digest, event.detail.cid.multihash.digest);
+-                    },
+-                    errorMessage: 'Want was aborted'
+-                });
+-                return event.detail;
+-            }
+-            const event = await raceEvent(this, 'presence', options?.signal, {
+-                filter: (event) => {
+-                    return uint8ArrayEquals(cid.multihash.digest, event.detail.cid.multihash.digest);
+-                },
+-                errorMessage: 'Want was aborted'
+-            });
++            // broadcast changes
++            await this.sendMessagesDebounced();
++            const event = await answered;
+             return event.detail;
+         }
+         finally {

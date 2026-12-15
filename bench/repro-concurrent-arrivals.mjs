@@ -80,7 +80,13 @@ try {
   for (let t = 0; t <= 30; t++) {
     let synced = 0
     for (const app of apps) {
-      if ((await fetch(`${http}/pinning/databases?address=${encodeURIComponent(app.db.address)}`)).ok) synced++
+      // Synced once the relay holds the entry, not when it merely opened the book.
+      const held = await fetch(`${http}/pinning/databases?address=${encodeURIComponent(app.db.address)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null)
+      // After an update event the record names the last entry and leaves the count out.
+      const record = held?.databases?.[0]
+      if ((record?.entryCount ?? 0) > 0 || record?.lastRecord != null) synced++
     }
     const stats = await fetch(`${http}/pinning/stats`).then((r) => r.json())
     const subscribed = apps.filter((app) => app.libp2p.services.pubsub.getSubscribers(app.db.address).length > 0).length

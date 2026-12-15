@@ -7,6 +7,15 @@
  * relay over (secure) WebSockets, and the bench measures the relay, not the
  * paths between apps. In the sandbox the gateways of the `harness` stack are
  * not reachable, so they fail at once.
+ *
+ * Bitswap answers from the local blockstore, as it does in deContact. This
+ * repository locks `@helia/bitswap` 4.0.6, whose ledger reads each wanted block
+ * through Helia's networked blockstore: a want for a block the app lacks became
+ * the app's own want, and the blocks it did have waited behind it until that
+ * want timed out. With several apps at once the relay then got no manifests at
+ * all. Bitswap 4.0.9 fixed it (it asks `has` first); deContact runs 4.0.20, and
+ * the relay works around it the same way (`withLocalBitswapLedger` in
+ * src/services/orbitdb-replication-service.ts).
  */
 import { createLibp2p } from 'libp2p'
 import { createHeliaLight } from 'helia'
@@ -21,6 +30,7 @@ import { ping } from '@libp2p/ping'
 import { pubsubPeerDiscovery } from '@libp2p/pubsub-peer-discovery'
 import { webSockets } from '@libp2p/websockets'
 import { withHTTP } from '@helia/http'
+import { MemoryBlockstore } from 'blockstore-core'
 import { sha512 } from 'multiformats/hashes/sha2'
 import * as dagCbor from '@ipld/dag-cbor'
 import * as dagJson from '@ipld/dag-json'
@@ -57,16 +67,30 @@ export async function createApp({ directory, stack = 'decontact', discoveryTopic
       pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }),
     },
   })
-  const ipfs = await withBitswap(
+  const blockstore = new MemoryBlockstore()
+  const ipfs = await withLocalBitswapLedger(
     withLibp2p(
       (stack === 'harness' ? withHTTP : (helia) => helia)(
-        createHeliaLight({ codecs: [dagCbor, dagJson, json], hashers: [sha512] }),
+        createHeliaLight({ blockstore, codecs: [dagCbor, dagJson, json], hashers: [sha512] }),
       ),
       libp2p,
     ),
+    blockstore,
   ).start()
   const orbitdb = await createOrbitDB({ ipfs, directory })
   return { libp2p, ipfs, orbitdb }
+}
+
+/**
+ * `withBitswap`, except that its ledger reads `blockstore`, not Helia's
+ * networked one. The mixin is started with a view of Helia whose `blockstore`
+ * is the local one; a proxy, because bitswap spreads its components.
+ */
+function withLocalBitswapLedger(helia, blockstore) {
+  const local = (node) => new Proxy(node, { get: (target, prop) => (prop === 'blockstore' ? blockstore : Reflect.get(target, prop)) })
+  const addMixin = (mixin) => helia.addMixin({ ...mixin, start: (node) => mixin.start(local(node)) })
+  withBitswap(new Proxy(helia, { get: (target, prop) => (prop === 'addMixin' ? addMixin : Reflect.get(target, prop)) }))
+  return helia
 }
 
 export async function stopApp(app) {
