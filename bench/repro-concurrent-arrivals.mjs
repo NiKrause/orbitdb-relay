@@ -17,12 +17,14 @@
  * sync history says. Results and what they showed: bench/README.md.
  */
 import { spawn } from 'node:child_process'
+import { openSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { multiaddr } from '@multiformats/multiaddr'
+import { CID } from 'multiformats/cid'
 import { createApp } from './lib/app.mjs'
 
 const [count = 10, mode = 'parallel', stack = 'decontact'] = process.argv.slice(2)
@@ -33,7 +35,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const relay = spawn(process.execPath, [join(here, '..', 'dist', 'cli.js')], {
   cwd: root,
-  stdio: 'ignore',
+  // REPRO_RELAY_LOG=<file> keeps the relay's output (with DEBUG / ENABLE_SYNC_LOGS).
+  stdio: process.env.REPRO_RELAY_LOG ? ['ignore', openSync(process.env.REPRO_RELAY_LOG, 'w'), openSync(process.env.REPRO_RELAY_LOG, 'a')] : 'ignore',
   env: {
     ...process.env,
     DATASTORE_PATH: join(root, 'relay'),
@@ -65,6 +68,17 @@ try {
   if (peerId == null) throw new Error('relay did not come up')
   const start = async (i) => {
     const app = await createApp({ directory: join(root, `app-${i}`), stack })
+    if (process.env.REPRO_TRACE_GETS) {
+      // Who asks for a block this app does not have?
+      const get = app.ipfs.blockstore.get.bind(app.ipfs.blockstore)
+      app.ipfs.blockstore.get = async function (cid, options) {
+        if (!(await app.ipfs.blockstore.has(cid))) {
+          const stack = new Error().stack.split('\n').slice(2, 14).map((l) => l.trim()).join(' <- ')
+          console.log(`app ${i} missing ${cid}: ${stack}`)
+        }
+        return await get(cid, options)
+      }
+    }
     await app.libp2p.dial(multiaddr(`/ip4/127.0.0.1/tcp/${port + 2}/ws/p2p/${peerId}`))
     app.db = await app.orbitdb.open(`book-${i}`, { type: 'events' })
     // OrbitDB emits a failed head exchange as `error`; unhandled it ends the process.
@@ -75,6 +89,12 @@ try {
   if (mode === 'sequential') for (let i = 0; i < Number(count); i++) apps.push(await start(i))
   else apps.push(...(await Promise.all(Array.from({ length: Number(count) }, (_, i) => start(i)))))
   console.log(`${count} apps, ${mode}, stack ${stack}`)
+  if (process.env.REPRO_VERBOSE) {
+    for (const [i, app] of apps.entries()) {
+      const manifest = CID.parse(app.db.address.replace('/orbitdb/', '')).toString()
+      console.log(`app ${i} peer ${app.libp2p.peerId} manifest ${manifest} identity ${app.orbitdb.identity.hash}`)
+    }
+  }
   for (let t = 0; t <= 30; t++) {
     let synced = 0
     for (const app of apps) {

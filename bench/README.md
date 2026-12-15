@@ -47,7 +47,7 @@ A book counts as synced once the relay holds its entry (`/pinning/databases?addr
 
 ### What was found (2026-12-15, Node 22)
 
-The first runs of this script showed 0 of 10 books synced when 10 apps arrived at once, with 0.11.2, 0.11.6 and stage 1 alike. That was the bench, not the relay:
+The first runs of this script ([#118](https://github.com/NiKrause/orbitdb-relay/issues/118)) showed 0 of 10 books synced when 10 apps arrived at once, with 0.11.2, 0.11.6 and stage 1 alike. That was the bench, not the relay:
 
 - **The synthetic apps answered bitswap slowly.** This repository locked `@helia/bitswap` 4.0.6. Its ledger read each block a peer wanted through Helia's networked blockstore, so a want for a block the app lacked became the app's own want, and the blocks it did have waited behind it until that want gave up. The relay asks every connected app for every manifest it looks for, so it got none. Bitswap 4.0.9 fixed it (it asks `has` first). The relay had worked around it since #66 (`withLocalBitswapLedger` in `src/services/orbitdb-replication-service.ts`); the apps had not. The relay and the apps now run 4.0.20, as deContact does.
 - **The script counted a book as synced too early.** It counted the relay's record, which exists as soon as the relay has opened the book. With the writers offline a moment later, a book whose entry was still on its way was lost.
