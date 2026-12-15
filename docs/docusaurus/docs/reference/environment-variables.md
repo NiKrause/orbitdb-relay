@@ -65,14 +65,15 @@ Read in `src/config/libp2p.ts`, `src/config/orbitdb-inbound-filter-env.ts`, and 
 
 ## Peer relays
 
-Read in `src/config/peer-relays-env.ts`. With `RELAY_PEERS` and `RELAY_PEER_DISCOVERY` unset the relay dials no other relay. What they do
-together is in [Peer relays](../concepts/peer-relays.md).
+Read in `src/config/peer-relays-env.ts`. With nothing set the relay watches the pubsub discovery topics (`PUBSUB_TOPICS`) and dials the
+relays it sees there, up to `RELAY_PEER_MAX`. What the variables do together is in [Peer relays](../concepts/peer-relays.md).
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RELAY_PEERS` | *(unset)* | Comma-separated multiaddrs of relays to stay connected to, each ending in `/p2p/<peer id>`. Always dialled, whatever the address, and not counted against `RELAY_PEER_MAX`. |
-| `RELAY_PEER_DISCOVERY` | *(unset)* | `aleph`: also take relays from the list of announced relays on Aleph (`@le-space/aleph-bootstrap`). The list is open, so only public IP addresses are dialled (no host names) and at most `RELAY_PEER_MAX` relays. Relays that announce TLS WebSocket addresses only, as deployments behind a TLS proxy do today, are not dialled; name those in `RELAY_PEERS`. |
-| `RELAY_PEER_MAX` | `8` | How many relays from the list are kept connected, chosen at random. `0` keeps none. |
+| `RELAY_PEER_DISCOVERY` | `pubsub` | Comma-separated sources of candidate relays. `pubsub`: relays seen on the discovery topics (`PUBSUB_TOPICS`), which must announce `/orbitdb-relay/peer/1.0.0` to keep a place. `aleph`: relays from the list of announced relays on Aleph (`@le-space/aleph-bootstrap`). Both are open, so only public IP addresses are dialled, and AutoTLS addresses whose `libp2p.direct` name is that IP and peer id; other host names are not. `off`: neither. |
+| `RELAY_PEER_MAX` | `8` | How many relays from the list and the topics together are kept connected, chosen at random. `0` keeps none. |
+| `RELAY_PEER_SIGHTING_TTL_MS` | `600000` (10 min) | How long a relay seen on a discovery topic stays a candidate after its last record. At least `60000`. |
 | `RELAY_PEER_REFRESH_MS` | `900000` (15 min) | How often the list is read again. At least `60000`. |
 | `RELAY_PEER_ALEPH_PROFILE` | `orbitdb-relay` | Relay profile to take from the list; comma-separated for several. |
 | `RELAY_PEER_ALEPH_REGISTRATION_ID` | *(unset)* | Take only registrations under this id (comma-separated for several), e.g. `relay:orbitdb-relay:orbitdb-relay`. An id also matches itself followed by `:` and a suffix. |

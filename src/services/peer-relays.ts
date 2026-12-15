@@ -5,11 +5,12 @@
  *
  * 1. **Find, choose, keep.** Relays the operator named are always dialled.
  *    Relays read from a list (`init.discover`, the Aleph registry in
- *    production) are candidates: the list is open, so every entry is treated
- *    as unknown. Up to `max` of them are dialled, chosen at random, on public
- *    IP addresses only, never this relay itself. One that answers keeps its
- *    place; one that does not loses it to another candidate and is not tried
- *    again until a backoff has passed.
+ *    production) and relays seen on the pubsub discovery topics
+ *    (`init.sightingTopics`) are candidates: both are open, so every entry is
+ *    treated as unknown. Up to `max` of them are dialled, chosen at random, on
+ *    public IP addresses only, never this relay itself. One that answers keeps
+ *    its place; one that does not loses it to another candidate and is not
+ *    tried again until a backoff has passed.
  *
  * 2. **Recognise.** A relay that runs this service announces
  *    `/orbitdb-relay/peer/1.0.0` in identify. `isPeerRelay()` is true for a
@@ -25,18 +26,24 @@
  * exchange between relays is driven by pubsub subscriptions, so a peer without
  * it cannot serve a database), and it is a relay: it announces the peer
  * protocol above or the circuit relay hop protocol, which relays older than
- * this service announce too.
+ * this service announce too. A relay seen on the discovery topic has to
+ * announce the peer protocol: any reachable libp2p node may publish there, and
+ * many announce the hop protocol.
  *
  * A list entry is somebody's claim about a peer id. It decides nothing about
  * a peer that is connected already: such a peer keeps its connection whatever
  * the list says, and is a peer relay only by its own announcement.
  *
- * With no named relays and no list, nothing is dialled; only the recognition
- * half runs.
+ * With no named relays, no list and no discovery topic, nothing is dialled;
+ * only the recognition half runs.
  */
+import { publicKeyToProtobuf } from '@libp2p/crypto/keys'
 import { logger } from '@libp2p/logger'
 import { isPrivateIp } from '@libp2p/utils'
 import { multiaddr, type Multiaddr } from '@multiformats/multiaddr'
+import { base36 } from 'multiformats/bases/base36'
+import { base58btc } from 'multiformats/bases/base58'
+import { CID } from 'multiformats/cid'
 
 /** Shown with `DEBUG=le-space:relay:*`, as `pnpm start` sets it. */
 const log = logger('le-space:relay:peer-relays')
@@ -53,6 +60,12 @@ export const DEFAULT_PEER_RELAY_REFRESH_MS = 15 * 60_000
 /** Entries of one list read that are kept, and addresses of one entry. */
 export const PEER_RELAY_MAX_CANDIDATES = 256
 export const PEER_RELAY_MAX_ADDRESSES = 8
+/** Relays seen on the discovery topics that are kept, and how long one is kept after its last record. */
+export const PEER_RELAY_MAX_SIGHTED = 256
+export const DEFAULT_PEER_RELAY_SIGHTING_TTL_MS = 10 * 60_000
+/** A discovery record larger than this is not read. Records are a key and a few addresses. */
+const MAX_SIGHTING_BYTES = 8 * 1024
+const MAX_SIGHTING_ADDRESSES = 32
 
 /** One relay as a list names it. */
 export type PeerRelayCandidate = { peerId: string; multiaddrs: string[] }
@@ -64,6 +77,13 @@ export type PeerRelayServiceInit = {
   named?: string[]
   /** The list of announced relays. Without one, only named relays are dialled. */
   discover?: PeerRelaySource | null
+  /**
+   * Pubsub topics on which peers publish their addresses (`@libp2p/pubsub-peer-discovery`).
+   * A relay seen there is a candidate like a listed one. Empty or unset: not watched.
+   */
+  sightingTopics?: string[]
+  /** How long a relay seen on a discovery topic stays a candidate after its last record. */
+  sightingTtlMs?: number
   /** How many relays from the list are kept connected. Named relays do not count. */
   max?: number
   /** How often the list is read again. */
@@ -100,6 +120,8 @@ export type PeerRelayStats = {
   max: number
   /** Relays on the list as last read, this relay excluded. */
   candidates: number
+  /** Relays seen on the discovery topics within `sightingTtlMs`, with an address that may be dialled. */
+  sighted: number
   /** Candidates waiting out a backoff after a failure. */
   backedOff: number
   /** Connected peers that announce the peer protocol, whoever dialled. */
@@ -122,10 +144,14 @@ export interface PeerRelayServiceApi {
   maintain(): Promise<void>
 }
 
+/** Where a place's peer came from. */
+type Source = 'named' | 'list' | 'sighted'
+
 type Place = {
   peerId: string
   addrs: string[]
   named: boolean
+  source: Source
   state: 'waiting' | 'dialling' | 'connected'
   /** Not dialled before this time. */
   notBefore: number
@@ -151,6 +177,47 @@ const DIRECT_SHAPES = new Set([
   'udp/webrtc-direct/certhash',
   'udp/webrtc-direct/certhash/certhash',
 ])
+/** A TLS WebSocket with the server name of an AutoTLS certificate, checked by `isAutoTlsName`. */
+const AUTO_TLS_SHAPE = 'tcp/tls/sni/ws'
+const AUTO_TLS_NAME = /^([0-9a-f.:-]+)\.([0-9a-z]+)\.libp2p\.direct$/
+/** The CID multicodec of a libp2p public key, as AutoTLS writes the peer id into its names. */
+const LIBP2P_KEY_CODEC = 0x72
+
+/** An IP address in the spelling the binary form of a multiaddr gives it. */
+function canonicalIp(family: string, ip: string): string | null {
+  try {
+    return (multiaddr(multiaddr(`/${family}/${ip}`).bytes).getComponents()[0] as any)?.value ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether `name` is the AutoTLS name of exactly this IP and peer id:
+ * `<ip>.<peer id>.libp2p.direct`, the IP written with dashes and the peer id
+ * as a base36 CID (libp2p's AutoTLS, answered by p2p-forge).
+ *
+ * The WebSocket transport dials `/ip4/<ip>/…/tls/sni/<name>/ws` as
+ * `wss://<name>:<port>` and looks the name up. `libp2p.direct` answers with
+ * the IP written in the name and nothing else, so for such a name the address
+ * that is dialled is still the IP that was checked.
+ */
+function isAutoTlsName(name: string, family: string, ip: string, peerId: string): boolean {
+  const match = AUTO_TLS_NAME.exec(name.toLowerCase())
+  if (match == null) return false
+  const [, ipLabel, peerLabel] = match
+  const written = family === 'ip4' ? ipLabel.replaceAll('-', '.') : ipLabel.replaceAll('-', ':')
+  if (family === 'ip4' && !/^\d+(\.\d+){3}$/.test(written)) return false
+  if (family === 'ip6' && written.includes('.')) return false
+  const named = canonicalIp(family, written)
+  if (named == null || named !== canonicalIp(family, ip)) return false
+  try {
+    const cid = CID.parse(peerLabel, base36)
+    return cid.code === LIBP2P_KEY_CODEC && base58btc.encode(cid.multihash.bytes).slice(1) === peerId
+  } catch {
+    return false
+  }
+}
 
 function isPublicIp(family: string, ip: string): boolean {
   if (isPrivateIp(ip) !== false) return false
@@ -161,13 +228,17 @@ function isPublicIp(family: string, ip: string): boolean {
 }
 
 /**
- * Whether an address from the open list may be dialled: a public IP followed
- * by one of the transports the relay dials directly, and a peer id. Nothing
- * else: no host names (the address dialled is then the address checked, and
- * no lookup is made for a list entry), no `/dnsaddr`, no circuit, no `/sni/`,
- * nothing stacked behind the transport.
+ * Whether an address from an open source (the list, the discovery topics)
+ * may be dialled: a public IP followed by one of the transports the relay
+ * dials directly, and a peer id. Nothing else: no host names (the address
+ * dialled is then the address checked, and no lookup is made for an entry), no
+ * `/dnsaddr`, no circuit, nothing stacked behind the transport.
  *
- * A relay that is reachable by host name only can be named in `RELAY_PEERS`.
+ * One exception: a TLS WebSocket whose server name is the AutoTLS name of
+ * that very IP and peer id (`/ip4/<ip>/tcp/<port>/tls/sni/<ip>.<peer id>.libp2p.direct/ws`),
+ * which is what relays behind AutoTLS announce. See `isAutoTlsName`.
+ *
+ * A relay that is reachable by another host name only can be named in `RELAY_PEERS`.
  */
 export function isPublicDialAddress(addr: string): boolean {
   let components: Array<{ name: string; value?: string | null }>
@@ -181,21 +252,88 @@ export function isPublicDialAddress(addr: string): boolean {
   const last = rest.pop()
   if (host?.value == null || last?.name !== 'p2p' || !last.value) return false
   if (host.name !== 'ip4' && host.name !== 'ip6') return false
-  if (!DIRECT_SHAPES.has(rest.map((c) => c.name).join('/'))) return false
+  const shape = rest.map((c) => c.name).join('/')
+  if (shape === AUTO_TLS_SHAPE) {
+    const sni = rest.find((c) => c.name === 'sni')?.value
+    if (sni == null || !isAutoTlsName(sni, host.name, host.value, last.value)) return false
+  } else if (!DIRECT_SHAPES.has(shape)) return false
   return isPublicIp(host.name, host.value)
 }
+
+/** One record of `@libp2p/pubsub-peer-discovery`: `{ publicKey: bytes = 1; repeated addrs: bytes = 2 }`. */
+type DiscoveryRecord = { publicKey: Uint8Array; addrs: Uint8Array[] }
+
+function readVarint(bytes: Uint8Array, at: number): [number, number] {
+  let value = 0
+  let shift = 0
+  for (let i = at; i < bytes.length && shift < 35; i++) {
+    value += (bytes[i] & 0x7f) * 2 ** shift
+    if ((bytes[i] & 0x80) === 0) return [value, i + 1]
+    shift += 7
+  }
+  throw new Error('bad varint')
+}
+
+/**
+ * Reads a discovery record. A record that is too large, malformed or carries
+ * too many addresses is refused whole (null): it comes from anybody on the topic.
+ */
+export function decodeDiscoveryRecord(bytes: Uint8Array): DiscoveryRecord | null {
+  if (!(bytes instanceof Uint8Array) || bytes.length > MAX_SIGHTING_BYTES) return null
+  const record: DiscoveryRecord = { publicKey: new Uint8Array(0), addrs: [] }
+  try {
+    let at = 0
+    while (at < bytes.length) {
+      let tag: number
+      ;[tag, at] = readVarint(bytes, at)
+      const field = Math.floor(tag / 8)
+      const wire = tag & 7
+      if (wire === 2) {
+        let length: number
+        ;[length, at] = readVarint(bytes, at)
+        if (at + length > bytes.length) return null
+        const value = bytes.subarray(at, at + length)
+        at += length
+        if (field === 1) record.publicKey = value
+        else if (field === 2) {
+          if (record.addrs.length >= MAX_SIGHTING_ADDRESSES) return null
+          record.addrs.push(value)
+        }
+      } else if (wire === 0) {
+        ;[, at] = readVarint(bytes, at)
+      } else if (wire === 1 || wire === 5) {
+        at += wire === 1 ? 8 : 4
+        if (at > bytes.length) return null
+      } else {
+        return null
+      }
+    }
+  } catch {
+    return null
+  }
+  return record.publicKey.length > 0 ? record : null
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean =>
+  a.length === b.length && a.every((byte, i) => byte === b[i])
 
 export class PeerRelayService implements PeerRelayServiceApi {
   readonly [Symbol.toStringTag] = '@le-space/orbitdb-relay-peer-relays'
 
   private readonly components: any
-  private readonly init: Required<Omit<PeerRelayServiceInit, 'named' | 'discover' | 'random' | 'addressFilter'>>
+  private readonly init: Required<
+    Omit<PeerRelayServiceInit, 'named' | 'discover' | 'random' | 'addressFilter' | 'sightingTopics'>
+  >
   private readonly discover: PeerRelaySource | null
   private readonly random: () => number
   private readonly addressFilter: (addr: string) => boolean
+  private readonly sightingTopics: Set<string>
 
   private readonly places = new Map<string, Place>()
   private candidates = new Map<string, PeerRelayCandidate>()
+  /** Relays seen on the discovery topics, the one seen longest ago first. */
+  private readonly sighted = new Map<string, { candidate: PeerRelayCandidate; seenAt: number }>()
+  private pubsub: any = null
   /** Candidates not to dial yet: when they may be tried again, and the wait that led there. */
   private readonly backoff = new Map<string, { notBefore: number; delayMs: number }>()
   /** What identify said about each connected peer. */
@@ -227,8 +365,10 @@ export class PeerRelayService implements PeerRelayServiceApi {
       backoffMs: init.backoffMs ?? 60_000,
       maxBackoffMs: init.maxBackoffMs ?? 60 * 60_000,
       recognise: init.recognise ?? true,
+      sightingTtlMs: init.sightingTtlMs ?? DEFAULT_PEER_RELAY_SIGHTING_TTL_MS,
     }
     this.discover = init.discover ?? null
+    this.sightingTopics = new Set((init.sightingTopics ?? []).filter((topic) => typeof topic === 'string' && topic !== ''))
     this.random = init.random ?? Math.random
     this.addressFilter = init.addressFilter ?? isPublicDialAddress
 
@@ -247,6 +387,7 @@ export class PeerRelayService implements PeerRelayServiceApi {
           peerId,
           addrs: [addr],
           named: true,
+          source: 'named',
           state: 'waiting',
           notBefore: 0,
           delayMs: 0,
@@ -275,6 +416,64 @@ export class PeerRelayService implements PeerRelayServiceApi {
     this.wake(peerId)
     const place = this.places.get(peerId)
     if (place != null && place.state === 'connected') this.lost(place)
+  }
+
+  /**
+   * A record on a discovery topic. It counts only if gossipsub verified its
+   * signature and its author is the peer it names: a record about somebody
+   * else is somebody's claim. Its addresses pass the same filter as a list
+   * entry's; a peer with none left (an app, which has circuit and WebRTC
+   * addresses only) is not kept.
+   */
+  private readonly onMessage = (event: any) => {
+    const message = event?.detail
+    if (message == null || !this.sightingTopics.has(message.topic)) return
+    if (message.type !== 'signed' || message.from == null || message.key == null) return
+    const peerId = text(message.from)
+    if (peerId === text(this.components.peerId)) return
+    const record = decodeDiscoveryRecord(message.data)
+    if (record == null) return
+    try {
+      if (!sameBytes(record.publicKey, publicKeyToProtobuf(message.key))) return
+    } catch {
+      return
+    }
+    const multiaddrs: string[] = []
+    for (const bytes of record.addrs) {
+      if (multiaddrs.length >= PEER_RELAY_MAX_ADDRESSES) break
+      let addr: string
+      try {
+        addr = multiaddr(bytes).toString()
+      } catch {
+        continue
+      }
+      const named = peerIdOfAddress(addr)
+      if (named == null) addr = `${addr}/p2p/${peerId}`
+      else if (named !== peerId) continue
+      if (this.addressFilter(addr) && !multiaddrs.includes(addr)) multiaddrs.push(addr)
+    }
+    if (multiaddrs.length === 0) return
+    const isNew = !this.sighted.has(peerId)
+    // Re-inserted, so that the map stays ordered by when each was last seen.
+    this.sighted.delete(peerId)
+    this.sighted.set(peerId, { candidate: { peerId, multiaddrs }, seenAt: Date.now() })
+    while (this.sighted.size > PEER_RELAY_MAX_SIGHTED) {
+      this.sighted.delete(this.sighted.keys().next().value as string)
+    }
+    if (isNew && !this.places.has(peerId)) {
+      log('saw relay candidate %s on %s', peerId, message.topic)
+      this.maintainSoon(0)
+    }
+  }
+
+  /** Relays seen within `sightingTtlMs`; older ones are forgotten. */
+  private freshSightings(now: number): PeerRelayCandidate[] {
+    const fresh: PeerRelayCandidate[] = []
+    for (const [peerId, entry] of this.sighted) {
+      if (now - entry.seenAt > this.init.sightingTtlMs) this.sighted.delete(peerId)
+      else fresh.push(entry.candidate)
+    }
+    return fresh
   }
 
   /**
@@ -318,8 +517,23 @@ export class PeerRelayService implements PeerRelayServiceApi {
 
   async afterStart(): Promise<void> {
     this.started = true
-    if (this.places.size === 0 && this.discover == null) return
-    log('%d named, list %s, up to %d from the list', this.places.size, this.discover ? 'on' : 'off', this.init.max)
+    if (this.sightingTopics.size > 0) {
+      this.pubsub = this.components.pubsub ?? null
+      if (this.pubsub?.addEventListener == null) {
+        log('no pubsub: the discovery topics are not watched')
+        this.pubsub = null
+      } else {
+        this.pubsub.addEventListener('message', this.onMessage)
+      }
+    }
+    if (this.places.size === 0 && this.discover == null && this.pubsub == null) return
+    log(
+      '%d named, list %s, discovery topics %s, up to %d from the list and the topics',
+      this.places.size,
+      this.discover ? 'on' : 'off',
+      this.pubsub ? Array.from(this.sightingTopics).join(', ') : 'off',
+      this.init.max,
+    )
     this.timer = setInterval(() => void this.maintain(), this.init.maintainMs)
     this.timer.unref?.()
     void this.maintain()
@@ -332,6 +546,8 @@ export class PeerRelayService implements PeerRelayServiceApi {
     this.timer = null
     this.soon = null
     this.stopping.abort()
+    this.pubsub?.removeEventListener?.('message', this.onMessage)
+    this.pubsub = null
     for (const peerId of Array.from(this.identifyWaiters.keys())) this.wake(peerId)
     await this.running?.catch(() => {})
   }
@@ -388,6 +604,7 @@ export class PeerRelayService implements PeerRelayServiceApi {
       named,
       max: this.init.max,
       candidates: Array.from(this.candidates.keys()).filter((id) => id !== self).length,
+      sighted: this.freshSightings(now).length,
       backedOff,
       recognised,
       listReadAt: this.listEverRead ? new Date(this.listReadAt).toISOString() : null,
@@ -449,17 +666,24 @@ export class PeerRelayService implements PeerRelayServiceApi {
     const self = text(this.components.peerId)
     let taken = 0
     for (const place of this.places.values()) if (!place.named) taken++
-    const free = Array.from(this.candidates.values()).filter((candidate) => {
+    // The list first: a relay on the list and on a topic counts as listed.
+    const pool = new Map<string, { candidate: PeerRelayCandidate; source: Source }>()
+    for (const candidate of this.candidates.values()) pool.set(candidate.peerId, { candidate, source: 'list' })
+    for (const candidate of this.freshSightings(now)) {
+      if (!pool.has(candidate.peerId)) pool.set(candidate.peerId, { candidate, source: 'sighted' })
+    }
+    const free = Array.from(pool.values()).filter(({ candidate }) => {
       if (candidate.peerId === self || this.places.has(candidate.peerId)) return false
       const wait = this.backoff.get(candidate.peerId)
       return wait == null || now >= wait.notBefore
     })
     while (taken < this.init.max && free.length > 0) {
-      const [candidate] = free.splice(Math.floor(this.random() * free.length), 1)
+      const [{ candidate, source }] = free.splice(Math.floor(this.random() * free.length), 1)
       const place: Place = {
         peerId: candidate.peerId,
         addrs: candidate.multiaddrs,
         named: false,
+        source,
         state: 'waiting',
         notBefore: 0,
         delayMs: this.backoff.get(candidate.peerId)?.delayMs ?? 0,
@@ -533,7 +757,8 @@ export class PeerRelayService implements PeerRelayServiceApi {
       place.state = 'connected'
       place.connectedAt = Date.now()
       this.backoff.delete(place.peerId)
-      log('connected to %s (%s), %d connected', place.peerId, place.named ? 'named' : 'from the list', this.stats().connected)
+      const from = { named: 'named', list: 'from the list', sighted: 'seen on a discovery topic' }[place.source]
+      log('connected to %s (%s), %d connected', place.peerId, from, this.stats().connected)
       return
     }
 
@@ -560,8 +785,7 @@ export class PeerRelayService implements PeerRelayServiceApi {
       // Connected already, by its own doing or for another reason. It takes
       // the place if it is a relay; if not, nothing is done to it.
       await this.waitForIdentify(place.peerId, this.init.identifyTimeoutMs)
-      const known = this.identified.get(place.peerId)
-      if (!(known != null && known.gossipsub && (known.relay || known.hop))) return 'connected already, not as a relay'
+      if (!this.answers(place, this.identified.get(place.peerId))) return 'connected already, not as a relay'
       await this.tag(this.openConnections(place.peerId)[0]?.remotePeer)
       return ''
     }
@@ -585,8 +809,7 @@ export class PeerRelayService implements PeerRelayServiceApi {
 
     await this.waitForIdentify(place.peerId, this.init.identifyTimeoutMs)
     const known = this.identified.get(place.peerId)
-    const answers = known != null && known.gossipsub && (known.relay || known.hop)
-    if (!answers) {
+    if (!this.answers(place, known)) {
       const why = known == null ? 'identify did not complete' : !known.gossipsub ? 'no gossipsub' : 'not a relay'
       if (place.named) {
         // Kept all the same: the operator named it.
@@ -602,6 +825,17 @@ export class PeerRelayService implements PeerRelayServiceApi {
     }
     await this.tag(connection.remotePeer)
     return ''
+  }
+
+  /**
+   * Whether an identified peer is a relay this place may keep. A relay seen on
+   * a discovery topic has to announce the peer protocol; for a named or listed
+   * one the circuit hop protocol does, as relays before the peer protocol
+   * announce only that.
+   */
+  private answers(place: Place, known: IdentifiedPeer | undefined): boolean {
+    if (known == null || !known.gossipsub) return false
+    return known.relay || (known.hop && place.source !== 'sighted')
   }
 
   /** The peer store entry is dropped on disconnect, so the tag is set again on every connect. */

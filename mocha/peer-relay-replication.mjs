@@ -206,6 +206,9 @@ describe('relays connected to each other', function () {
     await carol.libp2p.dial(multiaddr(n.addr))
     await waitFor(async () => (await entriesOf(carol)) === 3, 240000)
     assert.equal((await n.state(address)).entries, 3)
+    // M exchanges heads with O as soon as it has opened the card, so Carol
+    // can have the changes a few seconds before O holds the card open.
+    await waitFor(async () => (await o.state(address)).holdsOpen, 30000).catch(() => false)
     assert.equal((await o.state(address)).holdsOpen, true, 'O did not open the database for its peer relay')
     assert.deepEqual(peersOf(carol), [n.peerId], 'Carol reached somebody besides relay M')
   })

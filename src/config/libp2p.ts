@@ -31,7 +31,7 @@ import {
   getCircuitRelayReservationTtlMs,
 } from './circuit-relay-env.js'
 import { IPFS_PUBLIC_BOOTSTRAP_LIST } from './ipfs-bootstrap-peers.js'
-import { gossipsubBoundsFromEnv } from './peer-relays-env.js'
+import { gossipsubBoundsFromEnv, pubsubDiscoveryTopicsFromEnv } from './peer-relays-env.js'
 
 /**
  * gossipsub with the bounds the operator set (`RELAY_PUBSUB_MAX_*`). With
@@ -90,14 +90,7 @@ function readRelayListenEnv() {
   const disableDHT =
     process.env.RELAY_DISABLE_DHT === 'true' || process.env.RELAY_DISABLE_DHT === '1'
 
-  const pubsubTopics = (
-    process.env.PUBSUB_TOPICS ||
-    process.env.VITE_PUBSUB_TOPICS ||
-    'todo._peer-discovery._p2p._pubsub'
-  )
-    .split(',')
-    .map((t) => t.trim())
-    .filter(Boolean)
+  const pubsubTopics = pubsubDiscoveryTopicsFromEnv()
 
   return {
     appendAnnounceArray,
