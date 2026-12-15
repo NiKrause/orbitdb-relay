@@ -82,11 +82,18 @@ export type {
 export {
   PEER_RELAY_PROTOCOL,
   PEER_RELAY_TAG,
+  decodeDiscoveryRecord,
   isPublicDialAddress,
   peerRelayService,
 } from './services/peer-relays.js'
 export type { AlephPeerRelaySourceOptions } from './config/peer-relays-env.js'
-export { alephPeerRelaySource, gossipsubBoundsFromEnv, peerRelayInitFromEnv } from './config/peer-relays-env.js'
+export {
+  alephPeerRelaySource,
+  gossipsubBoundsFromEnv,
+  peerRelayDiscoveryFromEnv,
+  peerRelayInitFromEnv,
+  pubsubDiscoveryTopicsFromEnv,
+} from './config/peer-relays-env.js'
 export type { PeerRelayClassifier } from './services/orbitdb-replication-service.js'
 export type { UnhandledRejectionMode, UnhandledRejectionReporterInit } from './services/unhandled-rejection-guard.js'
 export {

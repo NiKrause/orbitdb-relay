@@ -1,13 +1,16 @@
 /**
  * Peer relays and pubsub bounds, as the environment sets them.
  *
- * Everything here is off or at its library default when nothing is set.
+ * Everything here is off or at its library default when nothing is set,
+ * except that a relay watches the pubsub discovery topics for other relays
+ * (`RELAY_PEER_DISCOVERY` unset means `pubsub`).
  * What each variable does is in
  * `docs/docusaurus/docs/reference/environment-variables.md` and
  * `docs/docusaurus/docs/concepts/peer-relays.md`.
  */
 import {
   DEFAULT_PEER_RELAY_MAX,
+  DEFAULT_PEER_RELAY_SIGHTING_TTL_MS,
   DEFAULT_PEER_RELAY_REFRESH_MS,
   type PeerRelayCandidate,
   type PeerRelayServiceInit,
@@ -15,6 +18,11 @@ import {
 } from '../services/peer-relays.js'
 
 export const DEFAULT_PEER_RELAY_ALEPH_PROFILE = 'orbitdb-relay'
+/** The discovery topic of Le Space's relays and apps. */
+export const DEFAULT_PUBSUB_DISCOVERY_TOPIC = 'todo._peer-discovery._p2p._pubsub'
+/** What `RELAY_PEER_DISCOVERY` means when it is unset. */
+export const DEFAULT_PEER_RELAY_DISCOVERY = ['pubsub']
+const DISCOVERY_SOURCES = ['pubsub', 'aleph']
 
 type Env = Record<string, string | undefined>
 
@@ -25,6 +33,34 @@ function list(raw: string | undefined): string[] {
     .split(',')
     .map((entry) => entry.trim())
     .filter(Boolean)
+}
+
+/**
+ * The pubsub discovery topics: `PUBSUB_TOPICS`, else `VITE_PUBSUB_TOPICS`,
+ * else `todo._peer-discovery._p2p._pubsub`. The relay publishes its own
+ * addresses there (`config/libp2p.ts`) and watches them for other relays.
+ */
+export function pubsubDiscoveryTopicsFromEnv(env: Env = process.env): string[] {
+  const topics = list(env.PUBSUB_TOPICS || env.VITE_PUBSUB_TOPICS)
+  return topics.length > 0 ? topics : [DEFAULT_PUBSUB_DISCOVERY_TOPIC]
+}
+
+/**
+ * `RELAY_PEER_DISCOVERY`: comma-separated sources of candidate relays,
+ * `pubsub` and `aleph`. Unset means `pubsub`; `off` (or `0`, `false`, `no`)
+ * means none. An unknown entry is reported and left out.
+ */
+export function peerRelayDiscoveryFromEnv(env: Env = process.env): Set<string> {
+  const raw = env.RELAY_PEER_DISCOVERY?.trim().toLowerCase()
+  if (raw == null || raw === '') return new Set(DEFAULT_PEER_RELAY_DISCOVERY)
+  const entries = list(raw)
+  if (entries.some((entry) => OFF.includes(entry))) return new Set()
+  const known = new Set<string>()
+  for (const entry of entries) {
+    if (DISCOVERY_SOURCES.includes(entry)) known.add(entry)
+    else console.warn(`⚠️  RELAY_PEER_DISCOVERY: "${entry}" is not known (only "pubsub", "aleph" or "off"); left out`)
+  }
+  return known
 }
 
 /** A whole number of at least `min`, or `fallback` when unset or unreadable. */
@@ -98,7 +134,10 @@ export function alephPeerRelaySource(options: AlephPeerRelaySourceOptions = {}):
 
 /**
  * - `RELAY_PEERS`: multiaddrs of relays to stay connected to, comma-separated.
- * - `RELAY_PEER_DISCOVERY=aleph`: also take relays from the Aleph list, scoped
+ * - `RELAY_PEER_DISCOVERY` (`peerRelayDiscoveryFromEnv`, default `pubsub`):
+ *   `pubsub` takes relays seen on the discovery topics
+ *   (`pubsubDiscoveryTopicsFromEnv`), `RELAY_PEER_SIGHTING_TTL_MS` (default 10
+ *   min) after their last record; `aleph` takes relays from the Aleph list, scoped
  *   by `RELAY_PEER_ALEPH_PROFILE` (default `orbitdb-relay`),
  *   `RELAY_PEER_ALEPH_REGISTRATION_ID`, `RELAY_PEER_ALEPH_API_HOST`,
  *   `RELAY_PEER_ALEPH_CHANNEL`, `RELAY_PEER_ALEPH_REF` and
@@ -112,16 +151,15 @@ export function peerRelayInitFromEnv(
   env: Env = process.env,
   overrides: { fetch?: typeof fetch } = {},
 ): PeerRelayServiceInit {
-  const discovery = env.RELAY_PEER_DISCOVERY?.trim().toLowerCase()
-  if (discovery && discovery !== 'aleph' && !OFF.includes(discovery)) {
-    console.warn(`⚠️  RELAY_PEER_DISCOVERY=${discovery} is not known (only "aleph"); no list is read`)
-  }
+  const discovery = peerRelayDiscoveryFromEnv(env)
   const registrationId = list(env.RELAY_PEER_ALEPH_REGISTRATION_ID)
   const profile = list(env.RELAY_PEER_ALEPH_PROFILE)
   return {
     named: list(env.RELAY_PEERS),
+    sightingTopics: discovery.has('pubsub') ? pubsubDiscoveryTopicsFromEnv(env) : [],
+    sightingTtlMs: wholeNumber(env.RELAY_PEER_SIGHTING_TTL_MS, DEFAULT_PEER_RELAY_SIGHTING_TTL_MS, 60_000),
     discover:
-      discovery === 'aleph'
+      discovery.has('aleph')
         ? alephPeerRelaySource({
             profile: profile.length > 0 ? profile : DEFAULT_PEER_RELAY_ALEPH_PROFILE,
             ...(registrationId.length > 0 ? { registrationId } : {}),

@@ -23,6 +23,9 @@ if (isChild) {
     import('@multiformats/multiaddr'),
   ])
   const options = JSON.parse(process.env.RELAY_CHILD_OPTIONS)
+  // A function does not survive JSON: `addressFilter: 'any'` lets the peer
+  // relay service dial the 127.0.0.1 addresses of a test.
+  if (options.peerRelays?.addressFilter === 'any') options.peerRelays.addressFilter = () => true
   const relay = await createRelayServiceNode(options)
   const service = () => relay.libp2p.services.orbitdbReplication.databaseService
 
@@ -42,6 +45,9 @@ if (isChild) {
         connections: relay.libp2p.getConnections().map((connection) => connection.remotePeer.toString()),
       }
     },
+    connections: async () => relay.libp2p.getConnections().map((connection) => connection.remotePeer.toString()),
+    /** What the peer relay service says about itself. */
+    peerRelays: async () => relay.libp2p.services.peerRelays?.stats() ?? null,
     stop: async () => {
       await closeRelayServiceNode(relay)
     },
@@ -96,6 +102,8 @@ export async function forkRelay(options) {
     addr: `/ip4/127.0.0.1/tcp/${options.wsPort}/ws`,
     dial: async (addr) => await call('dial', { addr }),
     state: async (address) => await call('state', { address }),
+    peerRelays: async () => await call('peerRelays'),
+    connections: async () => await call('connections'),
     stop: async () => {
       if (child.exitCode != null) return
       const exited = new Promise((resolve) => child.once('exit', resolve))

@@ -1,5 +1,22 @@
 # Changes
 
+## Unreleased
+
+Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1).
+
+### Peer relays from the discovery topic
+- A relay reads the signed `@libp2p/pubsub-peer-discovery` records on its discovery topics (`PUBSUB_TOPICS`, default `todo._peer-discovery._p2p._pubsub`) and dials the relays it sees there, sharing the `RELAY_PEER_MAX` places with the Aleph list. Until now it received those records too, whenever an app connected to two relays forwarded them, and libp2p put the other relay in its peer store; libp2p dials nobody it discovers, so the two were never connected unless an operator named one in `RELAY_PEERS`.
+- `RELAY_PEER_DISCOVERY` is now a list: `pubsub` (the default when unset), `aleph`, `pubsub,aleph`, `off`. **Behaviour change:** a relay with nothing set now dials relays it sees on the topic; `RELAY_PEER_DISCOVERY=off` restores the earlier behaviour.
+- A record counts only if gossipsub verified its signature and it carries its author's key; the relay's own is ignored. At most 256 sighted relays are kept, each forgotten `RELAY_PEER_SIGHTING_TTL_MS` (default 10 minutes) after its last record. A sighted relay keeps its place only if it announces `/orbitdb-relay/peer/1.0.0`; the circuit hop protocol is enough for named and listed relays only.
+- `/pinning/stats` `peerRelays` has `sighted`.
+
+### AutoTLS addresses are dialled
+- The rule for addresses from an open source (the Aleph list, the discovery topic) also takes `/ip4|ip6/<ip>/tcp/<port>/tls/sni/<name>/ws/p2p/<peer id>` when `<name>` is `<ip>.<peer id>.libp2p.direct` for exactly that public IP and peer id, which is what relays behind AutoTLS announce. The WebSocket transport dials it as `wss://<name>:<port>`; `libp2p.direct` answers with the IP in the name, so the address dialled is the one checked. Other host names stay refused. With this, `RELAY_PEER_DISCOVERY=aleph` connects to today's deployed relays, which announce such an address and none other a server could dial.
+
+### Tests
+- `mocha/peer-relays.mjs`: discovery records (signature, author, topic, size, addresses), the bound and expiry of sighted relays, the shared places, the AutoTLS rule (with a deployed relay's address), `RELAY_PEER_DISCOVERY` as a list.
+- `mocha/peer-relay-discovery.mjs`: three relays in their own processes and an app on the discovery topic connected to all three. The two that watch the topic connect; the one that does not dials nobody; a database only one of them holds reaches an app that reaches the other alone, while the app on the topic holds nothing of it.
+
 ## v0.11.6
 
 `@orbitdb/core` 4.0.4; heads that OrbitDB lost in the heads exchange now arrive; relays find each other and stop copying each other's databases; an unhandled promise rejection no longer ends the relay; deContact's access controller 0.1.1.

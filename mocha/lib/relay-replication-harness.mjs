@@ -168,9 +168,11 @@ export const createHeliaNode = async () => {
  * A bare relay: libp2p with the OrbitDB replication service mounted and
  * nothing else, so a test can reach `services.orbitdbReplication` directly.
  */
-export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, accessControllers, peerRelays }) => {
+export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, accessControllers, peerRelays, discoveryTopics }) => {
   // `peerRelays` (an init object, `{}` for the defaults) mounts the peer relay
   // service beside the replication service, as `startRelay` does.
+  // `discoveryTopics` makes the relay publish its addresses there every
+  // second, as `startRelay` does every five (`@libp2p/pubsub-peer-discovery`).
   const [{ initializeStorage }, { orbitdbReplicationService, peerRelayService }] = await Promise.all([
     import('../../dist/services/storage.js'),
     import('../../dist/index.js'),
@@ -186,6 +188,9 @@ export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, acce
     transports: [circuitRelayTransport(), tcp(), webSockets()],
     connectionEncrypters: [noise()],
     streamMuxers: [yamux()],
+    ...(discoveryTopics?.length > 0
+      ? { peerDiscovery: [pubsubPeerDiscovery({ interval: 1000, topics: discoveryTopics, listenOnly: false })] }
+      : {}),
     services: {
       identify: identify(),
       ping: ping(),
