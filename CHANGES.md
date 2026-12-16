@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### The relay names its version when identified
+- libp2p identify's `agentVersion` is now `orbitdb-relay/<version> node/<version>` (`relayUserAgent` in `src/config/libp2p.ts`), where it was libp2p's own `js-libp2p/<version> node/<version>`. An app that connects to a relay has it in its peer store after identify (metadata `AgentVersion`) and can show which version the relay runs.
+
+### Tests
+- `mocha/relay-user-agent.mjs`: the relay's libp2p config carries the agent version; an app that dials a node with it reads it from the `peer:identify` event and from its peer store.
+
 ## v0.12.0
 
 Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1); many apps arriving at once no longer cost the relay books (#118, #119); `@helia/bitswap` 4.0.20.

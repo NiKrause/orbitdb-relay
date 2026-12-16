@@ -21,6 +21,7 @@ import { http } from '@libp2p/http'
 import { keychain } from '@libp2p/keychain'
 import { prometheusMetrics } from '@libp2p/prometheus-metrics'
 import type { PrivateKey } from '@libp2p/interface'
+import { RELAY_VERSION } from '../version.js'
 import type { Datastore } from 'interface-datastore'
 
 import {
@@ -112,6 +113,14 @@ function readRelayListenEnv() {
 
 type ExtraServiceFactories = Record<string, (components: any) => unknown>
 
+/**
+ * What the relay says it is when a peer identifies it (libp2p identify's `agentVersion`):
+ * `orbitdb-relay/<version> node/<version>`. libp2p's own would be `js-libp2p/<version> node/…`,
+ * which tells an app nothing about the relay it reached. An app reads it from its peer store
+ * (metadata `AgentVersion`) after identify, to show which version a relay runs.
+ */
+export const relayUserAgent = (): string => `orbitdb-relay/${RELAY_VERSION} node/${process.versions.node}`
+
 export const createLibp2pConfig = (
   privateKey: PrivateKey,
   datastore: Datastore,
@@ -122,6 +131,7 @@ export const createLibp2pConfig = (
   return {
     privateKey,
     datastore,
+    nodeInfo: { userAgent: relayUserAgent() },
     metrics: prometheusMetrics(),
     addresses: {
       listen: [
