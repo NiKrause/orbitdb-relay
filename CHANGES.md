@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.3
+
+Fixes to closing a database nobody connected follows (0.12.2), and much faster reopening (#125). Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set. Who enabled it on 0.12.2 should update.
 
 ### Closing a database nobody connected follows: what 0.12.2 got wrong, and faster reopening
 Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set; a relay without them behaves as 0.12.1.
