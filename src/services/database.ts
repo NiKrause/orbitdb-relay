@@ -372,7 +372,10 @@ export class DatabaseService {
    * The blockstore on disk, when the embedder hands it over. `holdsOnDisk`
    * asks it rather than `ipfs.blockstore`, which may go to the network.
    */
-  localBlockstore: { has: (cid: any) => boolean | Promise<boolean> } | null;
+  localBlockstore: {
+    has: (cid: any) => boolean | Promise<boolean>;
+    get?: (cid: any) => unknown;
+  } | null;
   knownDatabasesByAddress: Set<string>;
   /** Manifest `name` by OrbitDB address (for logs / pubsub). */
   orbitDbNameByAddress: Map<string, string>;
@@ -1571,6 +1574,18 @@ export class DatabaseService {
   ): Promise<PinningHasEntryResult> {
     const db = this.pinnedOpenDatabases.get(dbAddress);
     if (!db) {
+      // Closed because nobody followed it, or not opened since a restart.
+      if (await this.holdsOnDisk(dbAddress)) {
+        const onDisk = await this.hasEntryInLocalBlockstore(dbAddress, entryHash);
+        if (onDisk != null) {
+          return {
+            ok: true,
+            hasEntry: onDisk,
+            entryCount: null,
+            source: "blockstore (database closed)",
+          };
+        }
+      }
       return {
         ok: true,
         hasEntry: null,
@@ -1587,6 +1602,41 @@ export class DatabaseService {
       return await this.scanForEntry(db, matches);
     } finally {
       this.unmarkBusy(dbAddress);
+    }
+  }
+
+  /**
+   * Whether an entry of a database that is not open is on the relay's disk,
+   * read from the local blockstore without opening the database or asking
+   * the network. The entry counts only if it belongs to this database: its
+   * log id is the database's address.
+   *
+   * This says "the relay holds this entry", not "this entry is in the open
+   * database's current state", which is what the scan of an open database
+   * answers.
+   *
+   * @returns true or false, or null when the blockstore cannot say (none
+   * attached, or the hash is not a CID).
+   */
+  private async hasEntryInLocalBlockstore(
+    dbAddress: string,
+    entryHash: string,
+  ): Promise<boolean | null> {
+    const blockstore = this.localBlockstore;
+    if (blockstore == null || typeof blockstore.get !== "function") return null;
+    let cid: CID;
+    try {
+      cid = CID.parse(entryHash, base58btc);
+    } catch {
+      return null;
+    }
+    try {
+      if ((await blockstore.has(cid)) !== true) return false;
+      const bytes = await collectUint8Array(await blockstore.get(cid));
+      const { value } = await Block.decode({ bytes, codec: dagCbor, hasher: sha256 });
+      return (value as { id?: unknown } | null)?.id === dbAddress;
+    } catch {
+      return null;
     }
   }
 

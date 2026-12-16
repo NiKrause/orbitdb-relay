@@ -112,6 +112,9 @@ if (isChild) {
     },
     /** Whether the relay has this entry on its disk, asked without opening anything. */
     hasBlock: async ({ hash }) => await relay.storage.blockstore.has(CID.parse(hash, base58btc)),
+    /** `POST /pinning/has-entry`, asked of the handler the HTTP route calls. */
+    hasEntry: async ({ address, hash }) =>
+      await relay.libp2p.services.orbitdbReplication.createPinningHttpHandlers().hasEntry(address, hash),
     stop: async () => {
       await closeRelayServiceNode(relay)
     },
@@ -173,6 +176,7 @@ export async function forkRelay(options) {
     close: async (address, options) => await call('close', { address, ...options }),
     usage: async () => await call('usage'),
     hasBlock: async (hash) => await call('hasBlock', { hash }),
+    hasEntry: async (address, hash) => await call('hasEntry', { address, hash }),
     stop: async () => {
       if (child.exitCode != null) return
       const exited = new Promise((resolve) => child.once('exit', resolve))

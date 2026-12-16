@@ -119,8 +119,12 @@ such as an address book's) have no such partner.
 
 ## What changes for a client
 
-- `POST /pinning/has-entry` answers `hasEntry: null` with `source: "database-not-open"` for a
-  closed database, as it does after a restart.
+- `POST /pinning/has-entry` reads a closed database's entry from the relay's disk without opening
+  the database: `source: "blockstore (database closed)"`, `hasEntry` true when the entry is on
+  disk and belongs to that database, false when it is not. That says "the relay holds this
+  entry"; for an open database the answer still comes from the database's current state. A
+  database the relay does not hold on disk answers `hasEntry: null`, `database-not-open`, as
+  before.
 - The relay is not subscribed to the topic of a closed database. A message published to that topic
   by a peer that is not connected to the relay's mesh for it does not reach the relay; the entry
   arrives with the heads exchange once the database is open again.

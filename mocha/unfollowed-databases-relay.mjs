@@ -180,6 +180,16 @@ describe('a relay that closes the databases nobody connected follows', function 
       assert.equal(state.holdsOnDisk, true, 'the closed book is no longer on the relay')
       assert.equal(await relay.hasBlock(alice.change), true, "Alice's change is not on the relay's disk")
 
+      // POST /pinning/has-entry reads a closed database's entries from disk.
+      assert.deepEqual(await relay.hasEntry(book, alice.change), {
+        ok: true,
+        hasEntry: true,
+        entryCount: null,
+        source: 'blockstore (database closed)',
+      })
+      // An entry the relay holds, but of another database, is not one of this one.
+      assert.equal((await relay.hasEntry(otherBooks[0], alice.change)).hasEntry, false)
+
       const closed = await relay.usage()
       assert.equal(closed.stats.closedQuiet, OTHER_BOOKS + 1)
       assert.equal(closed.stats.closedNow, OTHER_BOOKS + 1)

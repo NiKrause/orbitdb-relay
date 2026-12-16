@@ -9,7 +9,7 @@
 - Nothing on its way is dropped at a close: not while a heads exchange, a join, a sync or a `/pinning/has-entry` scan is running or the database was used in the last 300 ms; followers are asked for again right before the close; OrbitDB's Sync is stopped first and the exchanges it had taken are finished; an open of the same database waits for the close to end. A database is not closed while its access-controller database is shared with another open database; the access-controller database goes with the one database that reads it.
 - A closed database that is followed again is opened by the sync its follower's subscription queues, with its heads published afterwards; each look also queues that sync for a closed database that has a follower and is not open.
 - `/pinning/stats` has `heldOpen` (`open`, `closedNow`, `closedQuiet`, `closedCap`, `reopened`); `/metrics` has `relay_held_open_databases`, `relay_held_open_closed_total{reason}` and `relay_held_open_reopened_total`.
-- For a client: `POST /pinning/has-entry` answers `database-not-open` for a closed database, as after a restart.
+- `POST /pinning/has-entry` for a database that is not open but held on disk (closed this way, or not opened since a restart) reads the entry from the local blockstore without opening the database: `source: "blockstore (database closed)"`, `hasEntry` true only if the entry is there and its log id is the database's address. Before, it answered `null`, `database-not-open`; that answer remains for a database the relay does not hold.
 - Tests: `mocha/unfollowed-databases.mjs`, `mocha/unfollowed-databases-relay.mjs`. Docs: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`.
 
 ### Peer relays: relays find each other, and do not copy each other
