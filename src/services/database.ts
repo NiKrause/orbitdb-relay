@@ -1166,6 +1166,75 @@ export class DatabaseService {
   }
 
   /**
+   * Open again, from disk, a database closed for want of a follower, and hold
+   * it open: OrbitDB subscribes to its topic and exchanges heads with the
+   * peers subscribed to it, and new entries are handled by the update
+   * watcher. Its access-controller database, if it is an OrbitDB database,
+   * is opened and held open first. Nothing is fetched or waited for beyond
+   * the opens: the relay had the entries when it closed the database.
+   *
+   * The opens go through {@link DatabaseService.openDatabase}, so they wait
+   * for a close of either that is running.
+   *
+   * @returns True when the database is held open now (also when something
+   * else held it open meanwhile); false when it was not closed this way, or
+   * could not be opened, and a sync should try.
+   */
+  async reopenClosedDatabase(dbAddress: string): Promise<boolean> {
+    if (this.isShuttingDown) return false;
+    if (this.pinnedOpenDatabases.has(dbAddress)) return true;
+    if (!this.closedUnfollowed.has(dbAddress)) return false;
+    const accessController = await this.accessControllerDatabaseFor(dbAddress);
+    if (accessController === undefined) return false;
+    const busy = [dbAddress, ...(accessController ? [accessController] : [])];
+    for (const address of busy) this.markBusy(address);
+    let aclDb: any = null;
+    let db: any = null;
+    try {
+      if (accessController) {
+        aclDb = await this.retainOpenDatabase(accessController);
+      }
+      db = await this.retainOpenDatabase(dbAddress);
+      if (this.isShuttingDown) return false;
+      if (!this.pinnedOpenDatabases.has(dbAddress)) {
+        this.holdOpen(dbAddress, db);
+        this.watchDatabaseUpdates(dbAddress, db);
+        db = null;
+      }
+      if (aclDb && accessController && !this.pinnedOpenDatabases.has(accessController)) {
+        this.holdOpen(accessController, aclDb);
+        this.watchDatabaseUpdates(accessController, aclDb);
+        aclDb = null;
+      }
+      return true;
+    } catch (error: any) {
+      syncLog(
+        "Could not open a closed database again from disk:",
+        dbAddress,
+        error?.message || String(error),
+      );
+      return false;
+    } finally {
+      // References not handed to the held-open database go back; one to the
+      // instance something else holds open only lowers the count.
+      for (const [address, instance] of [
+        [dbAddress, db],
+        [accessController, aclDb],
+      ] as Array<[string | null, any]>) {
+        if (instance == null || address == null) continue;
+        if (this.pinnedOpenDatabases.get(address) === instance) {
+          const count = (this.databaseUseCounts.get(address) ?? 1) - 1;
+          if (count > 0) this.databaseUseCounts.set(address, count);
+          else this.databaseUseCounts.delete(address);
+        } else {
+          await this.releaseOpenDatabase(address, instance);
+        }
+      }
+      for (const address of busy) this.unmarkBusy(address);
+    }
+  }
+
+  /**
    * Note a message that arrived on the topic of a held-open database. OrbitDB's
    * Sync queues each message behind the work it has already taken (a heads
    * exchange can take seconds), and stopping Sync drops the ones it has not

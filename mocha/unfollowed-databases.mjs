@@ -473,6 +473,64 @@ describe('closing a database nobody connected follows', function () {
     assert.deepEqual(synced, [db.address])
   })
 
+  describe('opening a closed database again', () => {
+    it('opens it from disk and holds it open, without a sync, and publishes its heads', async () => {
+      const db = hold(fakeDatabase('/orbitdb/reopened-directly'))
+      start()
+      await handlers.sweepHeldOpen()
+      const again = fakeDatabase(db.address)
+      service.loadManifest = async () => ({ name: 'book', accessController: '/ipfs/zdpuFakeAccessController' })
+      service.orbitdb = { open: async () => again }
+      pubsub.join(db.address, 'app')
+      await waitUntil(() => announced.includes(db.address))
+      assert.equal(service.pinnedOpenDatabases.get(db.address), again)
+      assert.deepEqual(synced, [], 'took a sync slot')
+      assert.equal(service.heldOpenCounters.reopened, 1)
+      assert.equal(service.eventHandlers.get(db.address)?.db, again, 'its updates are not watched')
+    })
+
+    it('opens and holds its access-controller database with it', async () => {
+      const ACL = '/orbitdb/its-controller'
+      hold(fakeDatabase(ACL))
+      const db = hold(fakeDatabase('/orbitdb/reader', { accessController: ACL }))
+      start()
+      await handlers.sweepHeldOpen()
+      assert.equal(service.isHeldOpen(ACL), false)
+      const opened = []
+      service.loadManifest = async (address) =>
+        address === ACL
+          ? { name: 'acl', accessController: '/ipfs/zdpuFakeAccessController' }
+          : { name: 'reader', accessController: ACL }
+      service.orbitdb = {
+        open: async (address) => {
+          opened.push(address)
+          return fakeDatabase(address, address === ACL ? {} : { accessController: ACL })
+        },
+      }
+      pubsub.join(db.address, 'app')
+      await waitUntil(() => announced.includes(db.address))
+      assert.deepEqual(opened, [ACL, db.address])
+      assert.equal(service.isHeldOpen(ACL), true)
+      assert.equal(service.isHeldOpen(db.address), true)
+    })
+
+    it('leaves it to a sync when it cannot be opened that way', async () => {
+      const db = hold(fakeDatabase('/orbitdb/not-from-disk'))
+      start()
+      await handlers.sweepHeldOpen()
+      service.loadManifest = async () => ({ name: 'book', accessController: '/ipfs/zdpuFakeAccessController' })
+      service.orbitdb = {
+        open: async () => {
+          throw new Error('cannot open')
+        },
+      }
+      pubsub.join(db.address, 'app')
+      await waitUntil(() => synced.includes(db.address))
+      await waitUntil(() => announced.includes(db.address))
+      assert.equal(service.isHeldOpen(db.address), false)
+    })
+  })
+
   it('queues that sync from the next look when the subscription itself did not', async () => {
     const db = hold(fakeDatabase('/orbitdb/missed'))
     start()

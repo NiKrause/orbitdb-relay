@@ -21,8 +21,7 @@ import { forkRelay } from './lib/relay-child.mjs'
  *
  * How many databases: OTHER_BOOKS besides Bob's. A mocha run can carry a few
  * hundred (each one is opened by a real client and synced by the relay); the
- * 1,000 and more of a real relay are for the load test
- * (`scripts/relay-load.mjs` in the app's repository).
+ * 1,000 of a real relay are for the load test (`bench/held-open-load.mjs`).
  */
 const OTHER_BOOKS = Number(process.env.UNFOLLOWED_TEST_DATABASES || 150)
 /**
@@ -456,9 +455,15 @@ describe('a relay that closes the databases nobody connected follows', function 
       await leave(app, relay)
       await waitFor(async () => (await relay.usage()).heldOpen === 0, 60000)
       const closed = await relay.usage()
-      // Both books and their access-controller database.
-      assert.equal(closed.stats.closedQuiet, 3)
-      assert.equal(closed.subscriptions, 0)
+      // Both books, and their access-controller database when the relay held
+      // it open itself (otherwise OrbitDB had it open and closed it with them).
+      assert.ok(closed.stats.closedQuiet >= 2, `closed ${closed.stats.closedQuiet}`)
+      for (const db of [first, second]) {
+        const state = await relay.state(db.address)
+        assert.equal(state.holdsOpen, false)
+        assert.equal(state.holdsOnDisk, true)
+      }
+      assert.equal(closed.subscriptions, 0, 'still subscribed to a topic of the group')
     })
 
     it('opens them again for their app, and gets what it wrote meanwhile', async () => {

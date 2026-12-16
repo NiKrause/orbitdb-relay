@@ -747,14 +747,68 @@ export function setupOrbitdbReplicationHandlers(
    * open: for a database opened for a peer relay, see
    * {@link DatabaseService.announceHeads}.
    */
+  /**
+   * Reopens of databases closed for want of a follower, outside the sync
+   * queue: the relay holds their entries on disk, so it opens them, holds
+   * them open and publishes their heads, without the sync's wait for an
+   * update that a database with nothing new never sends (about 5 s of one of
+   * two slots each, so 1,000 returning databases took most of an hour).
+   */
+  const reopenQueue = new PQueue({ concurrency: 8 });
+  const reopenPending = new Set<string>();
+  const scheduleReopen = (topic: string): boolean => {
+    if (reopenPending.has(topic)) return true;
+    reopenPending.add(topic);
+    void reopenQueue
+      .add(async () => {
+        try {
+          if (isShuttingDown) return;
+          const held = await databaseService.reopenClosedDatabase(topic);
+          if (held) {
+            await databaseService.announceHeads(topic);
+            if (
+              heldOpen != null &&
+              heldOpen.max > 0 &&
+              databaseService.pinnedOpenDatabases.size > heldOpen.max
+            ) {
+              sweepHeldOpenSoon();
+            }
+          } else if (!isShuttingDown && !databaseService.isHeldOpen(topic)) {
+            // Not opened this way: the sync queue tries, as for any topic.
+            queueTopicSync(topic, true);
+          }
+        } catch (error: any) {
+          syncLog(
+            "Reopening a closed database failed; queueing a sync:",
+            topic,
+            error?.message || String(error),
+          );
+          if (!isShuttingDown) queueTopicSync(topic, true);
+        } finally {
+          reopenPending.delete(topic);
+        }
+      })
+      .catch(() => {});
+    return true;
+  };
+
   const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
     if (!topic?.startsWith("/orbitdb/")) return;
     // A database closed for want of a follower is opened from disk, as after
-    // a restart: its follower subscribed before it was open here, so its
-    // heads are published once it is.
-    if (heldOpen != null && databaseService.wasClosedUnfollowed(topic)) {
-      announceHeads = true;
+    // a restart, and its heads are published once it is: its follower
+    // subscribed before it was open here.
+    if (
+      heldOpen != null &&
+      databaseService.wasClosedUnfollowed(topic) &&
+      !databaseService.isHeldOpen(topic)
+    ) {
+      scheduleReopen(topic);
+      return;
     }
+    queueTopicSync(topic, announceHeads);
+  };
+
+  const queueTopicSync = (topic: string, announceHeads = false) => {
     // Noted before the check below: a sync an app's subscription queued for
     // the same topic then publishes the heads for the peer relay as well.
     if (announceHeads) announceAfterSync.add(topic);
@@ -1128,9 +1182,11 @@ export function setupOrbitdbReplicationHandlers(
       // Cleared tasks never reach their `finally`, so drop their markers here.
       queuedOrbitdbSyncTopics.clear();
       activeSyncStartedAt.clear();
+      reopenQueue.clear();
       await Promise.all([
         syncQueue.onIdle(),
         fastLaneQueue.onIdle(),
+        reopenQueue.onIdle(),
         // A close that has begun is finished before OrbitDB is stopped.
         sweepInFlight,
       ]);
