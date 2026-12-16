@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.1
+
+The relay names itself and its version when a peer identifies it (#121), so an app can show which version a relay runs.
 
 ### The relay names its version when identified
 - libp2p identify's `agentVersion` is now `orbitdb-relay/<version> node/<version>` (`relayUserAgent` in `src/config/libp2p.ts`), where it was libp2p's own `js-libp2p/<version> node/<version>`. An app that connects to a relay has it in its peer store after identify (metadata `AgentVersion`) and can show which version the relay runs.
