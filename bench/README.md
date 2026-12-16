@@ -13,6 +13,7 @@ Build first: `pnpm run build`.
 | `generator.mjs` | Many synthetic apps in one process, driven over IPC. |
 | `run-local.mjs` | Starts the relay pinned to `--cores` CPUs with `taskset`, starts the generators on the others, and runs a scenario. |
 | `repro-concurrent-arrivals.mjs` | Apps that open their books at the same moment (see below). |
+| `held-open-load.mjs` | 1,000 books with `RELAY_HELD_OPEN_QUIET_MS` set: closed when nobody follows them, opened again, nothing lost (see below). |
 | `results/` | JSONL output: one `run` line, `sample` lines every 2 s, one `step` line per step. Not committed. |
 
 ## Running it
@@ -60,3 +61,14 @@ Two races were left. deContact patches both in its own install (`patches/` there
 - `@orbitdb/core` 4.0.4: OrbitDB starts a heads exchange only on a `subscription-change`. The relay subscribes to a book's topic before it opens the book, so a writer that dialled the exchange in between was refused and never sent its head again. Once the relay has opened a book, OrbitDB now exchanges with the peers already subscribed (`withSubscriberExchange` in `src/services/orbitdb-replication-service.ts`), as deContact's patch does on every open ([orbitdb/orbitdb#1255](https://github.com/orbitdb/orbitdb/issues/1255)).
 
 10 apps at once, with both fixes, 44 runs: in 43 all 10 books were synced within 3 s and readable with the writers offline. In one, two books were still missing after 30 s; the relay's sync queue was held for that long by two syncs, and the cause is not known yet.
+
+## Closing books nobody follows, with 1,000 books
+
+`held-open-load.mjs` starts the relay with `RELAY_HELD_OPEN_QUIET_MS` (default 5000) and 40 apps with 25 books each, in this process. It holds every book open while the apps are connected, has Alice write into Bob's book while Bob is offline, takes every app offline until all books are closed, brings Bob back (he wrote while offline and writes nothing more), brings all apps back at once, and then runs rounds in which each app leaves, writes into its books, and comes back around the quiet time, so that books are being closed as apps arrive. At the end every entry written is asked of the relay with `POST /pinning/has-entry`.
+
+```sh
+node bench/held-open-load.mjs --books 1000 --per-app 25 --quiet-ms 5000 --rounds 3 --out results/held-open.json
+```
+
+Results and what they show: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`, "Load test".
+
