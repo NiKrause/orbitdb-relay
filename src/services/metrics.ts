@@ -250,6 +250,68 @@ export function setStorageMetricsProvider(provider: (() => StorageMetricsSnapsho
   if (provider != null) registerStorageGauges()
 }
 
+const HELD_OPEN_CLOSED = 'relay_held_open_closed_total'
+const HELD_OPEN_REOPENED = 'relay_held_open_reopened_total'
+const HELD_OPEN_DATABASES = 'relay_held_open_databases'
+
+/**
+ * A held-open database was closed because nobody connected follows it
+ * (`reason`: `quiet`, its quiet time passed; `cap`, the cap was reached).
+ * Registered on first use, as {@link webSocketProtocolErrorCounter} is.
+ */
+export function incHeldOpenClosed(reason: string): void {
+  const existing = client.register.getSingleMetric(HELD_OPEN_CLOSED) as client.Counter<string> | undefined
+  const counter =
+    existing ??
+    new client.Counter({
+      name: HELD_OPEN_CLOSED,
+      help: 'Held-open databases closed because nobody connected follows them; they stay on disk',
+      labelNames: ['reason'],
+    })
+  counter.labels(reason).inc()
+}
+
+/** A database closed for want of a follower was opened again. */
+export function incHeldOpenReopened(): void {
+  const existing = client.register.getSingleMetric(HELD_OPEN_REOPENED) as client.Counter<string> | undefined
+  const counter =
+    existing ??
+    new client.Counter({
+      name: HELD_OPEN_REOPENED,
+      help: 'Databases opened again after they were closed for want of a follower',
+    })
+  counter.inc()
+}
+
+let heldOpenProvider: (() => number) | null = null
+
+/**
+ * Point `relay_held_open_databases` at the number of databases held open now.
+ * Read on the scrape, unlike `relay_pins_total{class="heldOpen"}`, which comes
+ * from the cached storage snapshot and can be minutes old.
+ */
+export function setHeldOpenProvider(provider: (() => number) | null): void {
+  heldOpenProvider = provider
+  if (provider != null) registerHeldOpenGauge()
+}
+
+function registerHeldOpenGauge(): void {
+  if (client.register.getSingleMetric(HELD_OPEN_DATABASES) != null) return
+  new client.Gauge({
+    name: HELD_OPEN_DATABASES,
+    help: 'Databases the relay holds open now',
+    collect() {
+      this.reset()
+      try {
+        const value = heldOpenProvider?.()
+        if (typeof value === 'number' && Number.isFinite(value)) this.set(value)
+      } catch {
+        // left unset
+      }
+    },
+  })
+}
+
 function storageSnapshot(): StorageMetricsSnapshot | null {
   try {
     return storageMetricsProvider?.() ?? null
@@ -652,6 +714,7 @@ export class MetricsServer {
     // before it, so the storage gauges are (re-)registered here, on the scrape
     // itself, rather than once at wiring time.
     if (storageMetricsProvider != null) registerStorageGauges()
+    if (heldOpenProvider != null) registerHeldOpenGauge()
     restoreModuleMetrics()
     registerHostGauges()
     return await client.register.metrics()

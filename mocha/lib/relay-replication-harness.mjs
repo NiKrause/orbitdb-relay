@@ -20,7 +20,7 @@ import { createOrbitDB } from '@orbitdb/core'
 import { gossipsub } from '@libp2p/gossipsub'
 import { noise } from '@chainsafe/libp2p-noise'
 import { yamux } from '@chainsafe/libp2p-yamux'
-import { identify } from '@libp2p/identify'
+import { identify, identifyPush } from '@libp2p/identify'
 import { ping } from '@libp2p/ping'
 import { circuitRelayTransport, circuitRelayServer } from '@libp2p/circuit-relay-v2'
 import { kadDHT, removePrivateAddressesMapper } from '@libp2p/kad-dht'
@@ -168,12 +168,28 @@ export const createHeliaNode = async () => {
  * A bare relay: libp2p with the OrbitDB replication service mounted and
  * nothing else, so a test can reach `services.orbitdbReplication` directly.
  */
-export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, accessControllers, peerRelays, discoveryTopics }) => {
+export const createRelayServiceNode = async ({
+  storageDir,
+  wsPort,
+  tcpPort,
+  accessControllers,
+  peerRelays,
+  heldOpen,
+  identifyAsRelay,
+  discoveryTopics,
+}) => {
+  // `identifyAsRelay` wraps identify as `startRelay` does, so the heads
+  // protocols of the open databases are not announced. A test that puts more
+  // than about a hundred databases on the relay needs it: with all of them
+  // announced the identify message is too large for a peer to read, and the
+  // peer then cannot fetch blocks from the relay.
+  // `heldOpen` (`{ quietMs, max, sweepMs }`) switches on the closing of
+  // databases nobody connected follows; left out, nothing is closed.
   // `peerRelays` (an init object, `{}` for the defaults) mounts the peer relay
   // service beside the replication service, as `startRelay` does.
   // `discoveryTopics` makes the relay publish its addresses there every
   // second, as `startRelay` does every five (`@libp2p/pubsub-peer-discovery`).
-  const [{ initializeStorage }, { orbitdbReplicationService, peerRelayService }] = await Promise.all([
+  const [{ initializeStorage }, { orbitdbReplicationService, peerRelayService, withoutOrbitdbHeadsAnnouncements }] = await Promise.all([
     import('../../dist/services/storage.js'),
     import('../../dist/index.js'),
   ])
@@ -192,7 +208,12 @@ export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, acce
       ? { peerDiscovery: [pubsubPeerDiscovery({ interval: 1000, topics: discoveryTopics, listenOnly: false })] }
       : {}),
     services: {
-      identify: identify(),
+      ...(identifyAsRelay
+        ? {
+            identify: withoutOrbitdbHeadsAnnouncements(identify()),
+            identifyPush: withoutOrbitdbHeadsAnnouncements(identifyPush()),
+          }
+        : { identify: identify() }),
       ping: ping(),
       pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }),
       relay: circuitRelayServer(),
@@ -202,6 +223,7 @@ export const createRelayServiceNode = async ({ storageDir, wsPort, tcpPort, acce
         orbitdbDirectory: join(storageDir, 'orbitdb'),
         storageDirectory: storageDir,
         accessControllers,
+        ...(heldOpen != null ? { heldOpen } : {}),
       }),
       ...(peerRelays != null && typeof peerRelayService === 'function'
         ? { peerRelays: peerRelayService(peerRelays) }
