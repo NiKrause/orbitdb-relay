@@ -33,10 +33,14 @@ import {
 } from './circuit-relay-env.js'
 import { IPFS_PUBLIC_BOOTSTRAP_LIST } from './ipfs-bootstrap-peers.js'
 import { gossipsubBoundsFromEnv, pubsubDiscoveryTopicsFromEnv } from './peer-relays-env.js'
+import { trackUnreadableSubscriptions } from '../services/unreadable-subscriptions.js'
+import { heldOpenLimitsEnabled, heldOpenLimitsFromEnv } from './held-open-env.js'
 
 /**
  * gossipsub with the bounds the operator set (`RELAY_PUBSUB_MAX_*`). With
- * none set this is `gossipsub(options)` and its own defaults.
+ * none set, gossipsub's own defaults. When held-open databases may be closed
+ * (`RELAY_HELD_OPEN_*`), the relay also notes the peers whose subscriptions
+ * gossipsub refused to read (`src/services/unreadable-subscriptions.ts`).
  *
  * `decodeRpcLimits` is replaced whole when passed as an option, and its
  * defaults are not exported, so the one limit is set on the service instead.
@@ -47,9 +51,14 @@ function gossipsubWithBounds(options: Record<string, unknown>) {
     ...options,
     ...(maxTopicBytesPerPeer != null ? { maxTopicBytesPerPeer } : {}),
   } as any)
-  if (maxSubscriptions == null && maxTopicBytesPerPeer == null) return factory
   return (components: any) => {
     const service: any = factory(components)
+    // Before any peer connects: an RPC with subscriptions gossipsub cannot
+    // read must not make that peer's databases look unfollowed. Only when
+    // databases may be closed; otherwise nothing reads it.
+    if (heldOpenLimitsEnabled(heldOpenLimitsFromEnv(process.env, () => {}))) {
+      trackUnreadableSubscriptions(service)
+    }
     if (maxSubscriptions != null) {
       service.decodeRpcLimits = { ...service.decodeRpcLimits, maxSubscriptions }
     }

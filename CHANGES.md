@@ -1,5 +1,18 @@
 # Changes
 
+## Unreleased
+
+### Closing a database nobody connected follows: what 0.12.2 got wrong, and faster reopening
+Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set; a relay without them behaves as 0.12.1.
+- A connected peer whose subscriptions the relay could not read (one message with more than gossipsub reads, `RELAY_PUBSUB_MAX_SUBSCRIPTIONS`) keeps every database open until it disconnects: what it follows is not known, and that is not taken for "not followed". In 0.12.2 such a peer's databases could be closed while it still followed them, and an entry it then wrote did not reach the relay. The tracker runs only when closing is on.
+- A database whose access controller is an OrbitDB database is closed together with that database and every other open database that reads it, or not at all; the group counts as that many databases for the cap. In 0.12.2 such databases were never closed once two of them were open.
+- An open of a database, or of one that reads the same access-controller database, reads the manifest first and waits for a running close of either to end; if the manifest cannot be read, it holds back every close until it is done.
+- At a close, the messages on the topic that OrbitDB's Sync had queued but not started (which stopping it drops) are applied from the relay's own copy of the last minute's messages (at most 32 messages and 256 KiB per database).
+- A closed database that is followed again is opened from disk and held open straight away (up to eight at a time, beside the sync queue; a sync from the queue if that fails), and its heads are published. Through the queue alone this took about 2.5 s a database, so 1,000 returning books took about 40 minutes; now 19 s in the load test. While it does not open, it is tried again after 1 s, 2 s, ... up to 5 min.
+- A value of either setting that is not digits only (`10m`, `1e3`, `0.5`) is reported on stderr and leaves the setting off; the `heldOpen` option of an embedder throws a `TypeError` for a field that is not a whole number.
+- `/pinning/stats` `heldOpen` has `peersWithUnreadableSubscriptions`.
+- Load test: `bench/held-open-load.mjs`. The concept page has the measured figures: open files go down from 8,082 to 43 for 1,000 closed databases; resident memory does not reliably go down.
+
 ## v0.12.2
 
 The relay can close a database that no connected app follows, after a quiet time (`RELAY_HELD_OPEN_QUIET_MS`) and above a cap (`RELAY_HELD_OPEN_MAX`). Off unless set: with neither variable a relay behaves as 0.12.1. A closed database stays on disk and is opened again when an app follows it.

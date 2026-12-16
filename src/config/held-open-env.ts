@@ -35,18 +35,54 @@ export const HELD_OPEN_MAX_ENV = 'RELAY_HELD_OPEN_MAX'
 const MIN_SWEEP_MS = 250
 const MAX_SWEEP_MS = 30_000
 
-/** A whole number above zero, or `0` (off) for anything else. */
-function positiveInt(raw: string | undefined): number {
+/**
+ * A setting's value: digits only (`600000`), `0` for off. Anything else
+ * (`10m`, `1e3`, `0.5`, `1,000`, `-5`) is not taken: it is reported on
+ * stderr and the setting stays off, so that a value that was meant to switch
+ * the feature on does not leave it off without a word.
+ */
+function wholeNumberSetting(
+  name: string,
+  raw: string | undefined,
+  warn: (message: string) => void,
+): number {
   if (raw === undefined || raw.trim() === '') return 0
-  const n = Number(raw)
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 0
+  const text = raw.trim()
+  if (/^[0-9]+$/.test(text)) {
+    const n = Number(text)
+    if (Number.isSafeInteger(n)) return n
+  }
+  warn(`⚠️  ${name}=${JSON.stringify(raw)} is not a whole number of digits; it is ignored and stays off`)
+  return 0
 }
 
-export function heldOpenLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): HeldOpenLimits {
+export function heldOpenLimitsFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = (message) => console.warn(message),
+): HeldOpenLimits {
   return {
-    quietMs: positiveInt(env[HELD_OPEN_QUIET_ENV]),
-    max: positiveInt(env[HELD_OPEN_MAX_ENV]),
+    quietMs: wholeNumberSetting(HELD_OPEN_QUIET_ENV, env[HELD_OPEN_QUIET_ENV], warn),
+    max: wholeNumberSetting(HELD_OPEN_MAX_ENV, env[HELD_OPEN_MAX_ENV], warn),
   }
+}
+
+/**
+ * Check the `heldOpen` option an embedder passes: each given field a whole
+ * number, `0` or more (`sweepMs` above `0`). Throws a `TypeError` naming the
+ * field otherwise, rather than reading a typo as "off".
+ */
+export function checkHeldOpenOption(option: Partial<HeldOpenLimits>): Partial<HeldOpenLimits> {
+  for (const key of ['quietMs', 'max', 'sweepMs'] as const) {
+    const value = option[key]
+    if (value === undefined) continue
+    const least = key === 'sweepMs' ? 1 : 0
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < least) {
+      throw new TypeError(
+        `heldOpen.${key} must be a whole number of ${least} or more, not ${JSON.stringify(value)}`,
+      )
+    }
+  }
+  return option
 }
 
 /** Whether anything is switched on. */
