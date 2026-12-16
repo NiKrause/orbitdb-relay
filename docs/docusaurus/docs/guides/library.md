@@ -21,15 +21,22 @@ npm install orbitdb-relay
 
 `startRelay()` is the compatibility wrapper used by the CLI and the existing tests. It builds the
 whole runtime (libp2p, Helia, OrbitDB, event handlers, and the HTTP server) and returns a handle
-with a `stop()` method:
+with a `stop()` method and the relay's `libp2p`, `ipfs` (Helia) and `orbitdb`:
 
 ```ts
 import { startRelay } from 'orbitdb-relay'
 
 const relay = await startRelay({ testMode: false })
+// the relay is started: add a protocol of your own, for example
+await relay.libp2p.handle('/my-app/1.0.0', (stream, connection) => { /* … */ })
 // … later …
-await relay.stop()
+await relay.stop() // relay.ipfs and relay.orbitdb are null from here on
 ```
+
+`startRelay()` also listens for `unhandledRejection` on the process until `stop()`: a promise
+rejection nobody handled is counted and logged, and the relay keeps running. That covers your own
+code in the same process too. Pass `unhandledRejections: 'exit'` (or set
+`RELAY_UNHANDLED_REJECTIONS=exit`) to keep Node's default.
 
 It reads the same [environment variables](../reference/environment-variables.md) as the CLI.
 

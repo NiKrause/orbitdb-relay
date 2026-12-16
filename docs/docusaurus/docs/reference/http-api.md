@@ -354,7 +354,7 @@ curl -sS "$BASE/pinning/stats"
     "pins": { "heliaPinned": 4213, "heliaError": null }
   },
   "heldOpen": { "open": 2, "closedNow": 0, "closedQuiet": 0, "closedCap": 0, "reopened": 0 },
-  "peerRelays": { "connected": 3, "named": 1, "max": 8, "candidates": 12, "backedOff": 2, "recognised": 4, "listReadAt": "2026-04-03T11:50:00.000Z" },
+  "peerRelays": { "connected": 3, "named": 1, "max": 8, "candidates": 12, "sighted": 5, "backedOff": 2, "recognised": 4, "listReadAt": "2026-04-03T11:50:00.000Z" },
   "syncQueue": {
     "waiting": 0,
     "active": 1,
@@ -374,7 +374,7 @@ curl -sS "$BASE/pinning/stats"
 `reopened`. With neither variable set only `open` is ever above zero.
 
 **`peerRelays`** counts the other relays this relay is connected to (`connected`, `named`, `max`,
-`candidates`, `backedOff`, `recognised`, `listReadAt`). Counts only: no addresses, no peer ids and
+`candidates`, `sighted`, `backedOff`, `recognised`, `listReadAt`). Counts only: no addresses, no peer ids and
 no database addresses. The fields are described in [Peer relays](../concepts/peer-relays.md#what-it-says-about-itself).
 
 **`syncQueue`** describes the queue behind pubsub-driven discovery, and is absent while the

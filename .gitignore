@@ -26,3 +26,4 @@ coverage/
 
 # Local relay / Helia / OrbitDB / LevelDB data (DATASTORE_PATH, default ./orbitdb/pinning-service, identities, ipfs blocks, etc.)
 orbitdb/
+bench/results/

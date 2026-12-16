@@ -146,6 +146,10 @@ const relayInboundOrbitdbHeadsRejectCounter = new client.Counter({
  * being counted and never exported. The objects survive the clear with their
  * values, so registering them again on a scrape restores them with nothing lost.
  */
+const UNHANDLED_REJECTIONS = 'relay_unhandled_rejections_total'
+
+let unhandledRejectionCounter: client.Counter<string> | null = null
+
 const MODULE_METRICS: client.Metric<string>[] = [
   syncCounter,
   syncDurationHistogram,
@@ -156,6 +160,10 @@ function restoreModuleMetrics(): void {
   for (const metric of MODULE_METRICS) {
     const name = (metric as unknown as { name: string }).name
     if (client.register.getSingleMetric(name) == null) client.register.registerMetric(metric)
+  }
+  // Created on the first unhandled rejection, possibly before the clear.
+  if (unhandledRejectionCounter != null && client.register.getSingleMetric(UNHANDLED_REJECTIONS) == null) {
+    client.register.registerMetric(unhandledRejectionCounter)
   }
 }
 
@@ -189,6 +197,26 @@ function webSocketProtocolErrorCounter(): client.Counter<string> {
  */
 export function incWebSocketProtocolError(code: string): void {
   webSocketProtocolErrorCounter().labels(code).inc()
+}
+
+
+/**
+ * Incremented for every promise rejection nobody handled
+ * (`services/unhandled-rejection-guard.ts`). The guard is on before libp2p
+ * starts, so a rejection can be counted before `@libp2p/prometheus-metrics`
+ * clears the registry: the counter is kept here and registered again whenever
+ * it is missing from the registry, with its count.
+ */
+export function incUnhandledRejection(): void {
+  unhandledRejectionCounter ??= new client.Counter({
+    name: UNHANDLED_REJECTIONS,
+    help: 'Promise rejections nobody handled; the relay logged them and kept running',
+    registers: [],
+  })
+  if (client.register.getSingleMetric(UNHANDLED_REJECTIONS) == null) {
+    client.register.registerMetric(unhandledRejectionCounter)
+  }
+  unhandledRejectionCounter.inc()
 }
 
 /**

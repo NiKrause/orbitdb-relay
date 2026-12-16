@@ -12,16 +12,105 @@
 - `POST /pinning/has-entry` for a database that is not open but held on disk (closed this way, or not opened since a restart) reads the entry from the local blockstore without opening the database: `source: "blockstore (database closed)"`, `hasEntry` true only if the entry is there and its log id is the database's address. Before, it answered `null`, `database-not-open`; that answer remains for a database the relay does not hold.
 - Tests: `mocha/unfollowed-databases.mjs`, `mocha/unfollowed-databases-relay.mjs`. Docs: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`.
 
+## v0.12.1
+
+The relay names itself and its version when a peer identifies it (#121), so an app can show which version a relay runs.
+
+### The relay names its version when identified
+- libp2p identify's `agentVersion` is now `orbitdb-relay/<version> node/<version>` (`relayUserAgent` in `src/config/libp2p.ts`), where it was libp2p's own `js-libp2p/<version> node/<version>`. An app that connects to a relay has it in its peer store after identify (metadata `AgentVersion`) and can show which version the relay runs.
+
+### Tests
+- `mocha/relay-user-agent.mjs`: the relay's libp2p config carries the agent version; an app that dials a node with it reads it from the `peer:identify` event and from its peer store.
+
+## v0.12.0
+
+Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1); many apps arriving at once no longer cost the relay books (#118, #119); `@helia/bitswap` 4.0.20.
+
+**Behaviour change:** a relay with `RELAY_PEER_DISCOVERY` unset now dials the relays it sees on its discovery topic. `RELAY_PEER_DISCOVERY=off` keeps the earlier behaviour.
+
+### Peer relays from the discovery topic
+- A relay reads the signed `@libp2p/pubsub-peer-discovery` records on its discovery topics (`PUBSUB_TOPICS`, default `todo._peer-discovery._p2p._pubsub`) and dials the relays it sees there, sharing the `RELAY_PEER_MAX` places with the Aleph list. Until now it received those records too, whenever an app connected to two relays forwarded them, and libp2p put the other relay in its peer store; libp2p dials nobody it discovers, so the two were never connected unless an operator named one in `RELAY_PEERS`.
+- `RELAY_PEER_DISCOVERY` is now a list: `pubsub` (the default when unset), `aleph`, `pubsub,aleph`, `off`. **Behaviour change:** a relay with nothing set now dials relays it sees on the topic; `RELAY_PEER_DISCOVERY=off` restores the earlier behaviour.
+- A record counts only if gossipsub verified its signature and it carries its author's key; the relay's own is ignored. At most 256 sighted relays are kept, each forgotten `RELAY_PEER_SIGHTING_TTL_MS` (default 10 minutes) after its last record. A sighted relay keeps its place only if it announces `/orbitdb-relay/peer/1.0.0`; the circuit hop protocol is enough for named and listed relays only.
+- `/pinning/stats` `peerRelays` has `sighted`.
+
+### AutoTLS addresses are dialled
+- The rule for addresses from an open source (the Aleph list, the discovery topic) also takes `/ip4|ip6/<ip>/tcp/<port>/tls/sni/<name>/ws/p2p/<peer id>` when `<name>` is `<ip>.<peer id>.libp2p.direct` for exactly that public IP and peer id, which is what relays behind AutoTLS announce. The WebSocket transport dials it as `wss://<name>:<port>`; `libp2p.direct` answers with the IP in the name, so the address dialled is the one checked. Other host names stay refused. With this, `RELAY_PEER_DISCOVERY=aleph` connects to today's deployed relays, which announce such an address and none other a server could dial.
+
+### Tests
+- `mocha/peer-relays.mjs`: discovery records (signature, author, topic, size, addresses), the bound and expiry of sighted relays, the shared places, the AutoTLS rule (with a deployed relay's address), `RELAY_PEER_DISCOVERY` as a list.
+- `mocha/peer-relay-discovery.mjs`: three relays in their own processes and an app on the discovery topic connected to all three. The two that watch the topic connect; the one that does not dials nobody; a database only one of them holds reaches an app that reaches the other alone, while the app on the topic holds nothing of it.
+
+### Many apps arriving at once
+With ten apps that opened their books at the same moment, the relay missed one or two of the books in about half the runs of `bench/repro-concurrent-arrivals.mjs` (#118). Two causes, both fixed in the relay's own code; deContact patches the same in its install. Since then 43 of 44 runs synced every book within 3 s.
+- **`@helia/bitswap` 4.0.20** (from 4.0.6), as deContact runs it. 4.0.9 stopped answering a peer's want through the networked blockstore; the relay had worked around that since #66 and keeps the workaround.
+- **A want listens before it is sent.** Bitswap (up to 4.0.22) waited for a wanted block only after the want was sent, and a block that came back in between was dropped; the open then hung until the sync timeout, holding one of the two places of the sync queue. The relay replaces `addEntry` on its want list with the same steps in the other order (`src/services/bitswap-want-race.ts`), only while bitswap's own still sends first.
+- **Heads exchanged with the peers subscribed before a database was opened.** The relay subscribes to a database's topic as soon as an app does and opens the database later in its queue. An app that dialled the heads exchange in between was refused and did not try again, and OrbitDB 4.0.4 starts no exchange with a peer subscribed before the open. Now, once the relay has opened a database, OrbitDB is handed a `subscription-change` for each peer subscribed to it, and exchanges with those it has not exchanged with yet (`withSubscriberExchange` in `src/services/orbitdb-replication-service.ts`).
+
+### Tests
+- `mocha/bitswap-want-race.mjs`: bitswap's own want list loses a block that arrives during the send and, changed by the relay, takes it, for a block and for a presence; a want still ends with its signal; a want list that listens first is left alone; the relay runs the change.
+- `mocha/heads-exchange-on-open.mjs`: with OrbitDB as published, a node that subscribed before it opened a book never gets the entry of a writer that tried the exchange in between, and gets it once it exchanges with the subscribers; the listeners OrbitDB registered are the only ones handed the events; the relay calls it for every database it opens.
+
+## v0.11.6
+
+`@orbitdb/core` 4.0.4; heads that OrbitDB lost in the heads exchange now arrive; relays find each other and stop copying each other's databases; an unhandled promise rejection no longer ends the relay; deContact's access controller 0.1.1.
+
+**Run the same `@orbitdb/core` in relay and app.** A relay on another version than the app can refuse valid entries or accept invalid ones (threat model, "Version drift"). deContact's app moves to 4.0.4 in its own change and ships with this release; update relay and app together.
+
+### OrbitDB 4.0.4
+- `@orbitdb/core` goes from `^4.0.2` to `4.0.4`, pinned exactly so that relay and app can name the same version. From 4.0.3: a `LastWriteWins` tie of equal clock id and time is broken by entry hash rather than by argument order, so every replica picks the same winner (a relay on 4.0.2 and an app on 4.0.4 can disagree on which of two such writes wins); `joinEntry` no longer fetches entries it already has; the heads exchange also runs on limited (relayed) connections. From 4.0.4: Helia 7 support, `@ipld/dag-cbor` 10 and `multiformats` 14 (the versions the relay already uses; OrbitDB no longer brings its own older copies, though `@ipld/dag-cbor` 9 and `multiformats` 13 stay in the tree through other packages), checks of the Helia node at start, Sync that starts only on a started node with pubsub and undoes a partial start, storages closed after a failed open, and in documents and keyvalue stores ids `0` and `''` and keys named like `Object.prototype` members.
+- The relay's tests pass on 4.0.4 unchanged, apart from a stand-in libp2p in one unit test that now has to say it is started. The relay's Helia carries the dag-cbor codec and is started before OrbitDB, and the libp2p facade OrbitDB sees reports `started`.
+- 4.0.4 does not have the heads framing below (orbitdb/orbitdb#1265 is open), so the relay keeps its own.
+
+### Fixed: heads lost in OrbitDB's heads exchange
+- OrbitDB (4.0.2 to 4.0.4) sends the heads of a log one after another on `/orbitdb/heads/<address>`, with nothing between them, and reads every stream chunk as exactly one head (orbitdb/orbitdb#1261). A log with two heads, as two people who wrote before they met have, often arrives as one chunk and fails with `CBOR decode error: too many terminals`; a head larger than the muxer's message, such as a contact card with a photo, arrives in several and fails with `not enough data for type`. Either way the heads were lost, and the exchange is not repeated.
+- The relay now frames every heads stream it hands OrbitDB, received or dialled: the bytes are collected and passed on one CBOR item at a time, at most 4 MiB a head, and a stream that ends inside a head is reported as an error with the heads before it kept.
+- Its cost is bounded. Time is linear in the bytes a stream delivers, however they are cut: the scan keeps its place between chunks and skips the contents of strings.
+- A head must arrive within 30 s of waiting for it, or its stream is ended and what it held is given back at once. Only time spent waiting on the peer counts, not the time OrbitDB spends on the heads before it. A head of the largest size (4 MiB) needs about 140 KB/s; a card with a photo of a few hundred KB, about 10 KB/s.
+- Memory: a stream gives back what it no longer needs once a head is complete. Its first 64 KiB come from a pool of 64 MiB for the whole process, the rest from a second pool of 64 MiB, and all streams of one remote peer hold at most 16 MiB. When a pool is full, a stream of the peer that holds the most of it gives way, and only to a peer that would then hold less; a peer that holds less than the others always gets its head in. What remains: peers that cooperate can keep out the heads of a peer that holds more than each of them, such as one sending a card with a large photo, by each holding a little less, for as long as they keep sending. OrbitDB does not retry a heads exchange that was refused or ended, so those heads stay out until the next exchange (a reconnect, a new subscription, a re-announce) or until a later change carries a newer head. It takes many connections that keep sending: about 64 MiB divided by what each holds, so hundreds to keep out heads of a few hundred KB, and tens for heads of 1 MB or more.
+- Heads handlers take at most 4 streams per connection, database and direction (libp2p's defaults are 32 in and 64 out). Nothing changes on the wire, and an OrbitDB that splits heads itself (orbitdb/orbitdb#1265) gets one head per chunk from it.
+- The same fix as deContact's patch of `@orbitdb/core` 4.0.2 (NiKrause/deContact#279), done in the relay's own code (`src/services/orbitdb-heads-framing.ts`): a pnpm patch would reach neither installs from npm nor the Aleph image, which installs without a `patches/` directory.
+- The fix is on the relay's receiving side. An app on unpatched OrbitDB 4.0.4 or older that gets two heads from the relay still loses them; deContact's app carries the patch.
+- Coverage: `mocha/heads-framing.mjs` (deContact's cases, against OrbitDB 4.0.4's own Sync) with timing and memory bounds, and `mocha/heads-framing-peers.mjs`: two peers write before they meet, one brings both heads to the relay and a third gets both from it; and a peer with two heads whose heads reach the relay only on the stream the relay dials. Without the fix the relay misses the entries in both.
+
+### deContact's access controller 0.1.1
+- `@le-space/orbitdb-access-controller-decontact` goes from `^0.1.0` to `^0.1.1`. An address book now takes writers of deContact's identity type only (`webauthn`, a passkey), the owner included: an entry written under any other identity type is refused by the relay as by the app. A book created with `deletes: 'invited'` also asks a contact's delete of their own card to carry the owner's invitation; no such book exists yet.
+- The relay already registers the passkey identity provider, so books written by the app replicate as before. `mocha/decontact-access-controller.mjs` now writes with a software passkey, and checks that a `publickey` owner is refused.
+
 ### Peer relays: relays find each other, and do not copy each other
 - Opt-in. `RELAY_PEERS` names relays to stay connected to; `RELAY_PEER_DISCOVERY=aleph` also takes up to `RELAY_PEER_MAX` (default 8) relays from the open list of announced relays on Aleph, chosen at random, public IP addresses only (no host names), never the relay itself. A list entry does nothing to a peer that is connected already. Relays on the list that announce TLS WebSocket addresses only, as today's deployments do, are not dialled: until they also announce an address a server dials by IP, `RELAY_PEERS` is the way that works. A relay that does not answer (connection, identify, gossipsub, is a relay) loses its place to another candidate and waits out a backoff; a lost one is dialled again. With nothing set, no relay is dialled.
 - A relay announces `/orbitdb-relay/peer/1.0.0` in identify. A database that a peer relay is subscribed to is not taken because of that: held open, OrbitDB exchanges by itself; held on disk, it is opened and its heads are published so the peer gets it; not held, it is left alone. Until now two connected relays fetched every database of each other (`mocha/peer-relay-replication.mjs` shows it). A peer that does not announce the protocol is served as before. This half is on by default, also for a relay that dials nobody: two relays that were run as copies of each other stop copying after the upgrade. `RELAY_PEER_PROTOCOL=off` switches the announcement and the recognition off.
 - An app that reaches one relay gets a database another relay holds, open or on disk after a restart, and later changes pass between the two.
 - `/pinning/stats` has `peerRelays` (counts only).
 - `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` and `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER` set gossipsub's bounds on what one peer may announce; unset, gossipsub's defaults stay. The second needs gossipsub 17 or later and has no effect with the gossipsub 16 this package installs.
-- New dependency `@le-space/aleph-bootstrap`, loaded only when the Aleph list is switched on. Docs: `docs/docusaurus/docs/concepts/peer-relays.md`.
+- New dependency `@le-space/aleph-bootstrap` (`^0.13.0`, relay-button 0.13.0), loaded only when the Aleph list is switched on. 0.13.0 checks a registration before choosing it and can be told which owners to trust; it changes nothing in how the relay reads the list. Docs: `docs/docusaurus/docs/concepts/peer-relays.md`.
+
+### A promise rejection nobody handled no longer ends the relay
+- `startRelay()` listens for `unhandledRejection`: each one is counted in the new `relay_unhandled_rejections_total` and logged with its stack, at most one line per minute carrying the number it stands for. The listener is removed by `stop()`. New `src/services/unhandled-rejection-guard.ts`; its header says how this differs from an `uncaughtException` net, which the relay still does not have.
+- What it does not do: the work whose promise rejected is not retried, and whatever it held is not cleaned up for it; a restart did that before. A synchronous exception still ends the process. The counter is registered again on each scrape, so a rejection counted while libp2p was starting keeps its count.
+- The counter is the complete record; the log is a sample. A burst followed by quiet logs its first line only, and the number it stood for shows in the counter alone. Several relays in one process share one listener, so a rejection is counted once. While any relay in the process runs with `log`, the process keeps running, also for a relay started with `exit`: `exit` only means that relay adds no listener.
+- `RELAY_UNHANDLED_REJECTIONS=exit` (or `startRelay({ unhandledRejections: 'exit' })`) keeps Node's default, the process ending; any other value keeps the relay running. Alert on the counter: a rejection that used to restart the relay is now only visible there and in the log.
+
+### `startRelay()` returns the relay's handles
+- The runtime now carries `libp2p`, `ipfs` (Helia) and `orbitdb` beside `stop()`, so an embedding application can, for example, `libp2p.handle()` a protocol of its own right after start. `ipfs` and `orbitdb` are `null` once the relay stopped. `orbitdbReplicationService` exposes `orbitdb` the same way. Additive; existing callers are unaffected.
 
 ### Fixed: `relay_storage_inventory_total` never had a value
 - The gauges read the storage-usage snapshot, which carries no inventory summary, so `relay_storage_inventory_total` was registered but empty on every relay since 0.11.4. The unit test handed the gauges a hand-built snapshot with an `inventory` field and passed. The relay now merges `inventory.summary()` into what the gauges read, and the wiring test checks `/metrics` of a running relay instead (it fails without the fix).
+
+### Deployments are recorded again
+- A deploy of a published image from `aleph-deploy.yml` now records itself in the deployer address's list of successful deployments (`uc-go-peer-successful-deployments`), with `vm_name`, `deployed_at`, `rootfs_version` and `rootfs_item_hash`, so relay-button's "deploy the latest relay" finds it. Before, a deploy recorded itself only together with pruning, and deploys were run without it, so the newest record was from 17 November.
+- Pruning is gone from this workflow: the `retain_successful_deployments` input is removed, and a dispatch records and removes nothing. Pruning kept the N newest records of the deployer address whatever their `vm_name`, and for every other recorded instance erased the VM on its CRN and forgot the instance and its rootfs and site items, other relays included; a mistaken number could not be undone.
+- The record is a read, change and write of one aggregate: if the API answers "not found" for it at that moment, or two deploys record at the same time, earlier records can be dropped. No VM is touched by that.
+- With nothing trimmed, the record grows with every deploy (about 0.4 KB each); it will need trimming per `vm_name` in relay-button some day.
+- Keep the deployer address of orbitdb-relay separate from any address whose deploys prune, for example with relay-button's own workflows set to a number above 0: their pruning would erase this relay's VMs.
+- A deploy of an existing image (`rootfs_item_hash` given, no publish) is still not recorded; that condition is in relay-button's reusable workflow.
+- `aleph-retention.yml`, which only removes deployments, now runs only with a number of 1 or more (no default) and the typed confirmation `erase other deployments`; it keeps the N newest records of the deployer address whatever their `vm_name`, and for every other recorded instance erases the VM on its CRN and then forgets it, other relays included. That cannot be undone. Before, it ran with a default of 1, and 0 would have removed every recorded instance, the newest included.
+- The Aleph image is built with relay-button 0.13.0 (pinned to the commit of its tag). Over the commit used before it adds that a registration also lists the relay's plain TCP and QUIC addresses for servers; the build, deploy and recording steps are unchanged.
+
+### Docs and tests
+- New concept page: a threat model, for people whose app uses a relay and for people who run one (`docs/docusaurus/docs/concepts/threat-model.md`).
+- A paper concept for paid pinning over Lightning (`docs/internal/concept-paid-pinning-lightning.md`): any Lightning wallet pays, credit per owner DID. Nothing of it is built.
+- `blockstore-core` and `datastore-core` are declared as dev dependencies; two test files import them, and `pnpm test` stopped at load on a fresh install.
 
 ## v0.11.5
 

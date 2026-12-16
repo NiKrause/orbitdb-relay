@@ -82,12 +82,26 @@ export type {
 export {
   PEER_RELAY_PROTOCOL,
   PEER_RELAY_TAG,
+  decodeDiscoveryRecord,
   isPublicDialAddress,
   peerRelayService,
 } from './services/peer-relays.js'
 export type { AlephPeerRelaySourceOptions } from './config/peer-relays-env.js'
-export { alephPeerRelaySource, gossipsubBoundsFromEnv, peerRelayInitFromEnv } from './config/peer-relays-env.js'
+export {
+  alephPeerRelaySource,
+  gossipsubBoundsFromEnv,
+  peerRelayDiscoveryFromEnv,
+  peerRelayInitFromEnv,
+  pubsubDiscoveryTopicsFromEnv,
+} from './config/peer-relays-env.js'
 export type { PeerRelayClassifier } from './services/orbitdb-replication-service.js'
+export type { UnhandledRejectionMode, UnhandledRejectionReporterInit } from './services/unhandled-rejection-guard.js'
+export {
+  UNHANDLED_REJECTIONS_ENV,
+  createUnhandledRejectionReporter,
+  guardUnhandledRejections,
+  unhandledRejectionModeFromEnv,
+} from './services/unhandled-rejection-guard.js'
 export type { HeldOpenLimits } from './config/held-open-env.js'
 export { HELD_OPEN_MAX_ENV, HELD_OPEN_QUIET_ENV, heldOpenLimitsFromEnv } from './config/held-open-env.js'
 export type { CloseChoice, CloseReason, HeldOpenCandidate } from './services/unfollowed-databases.js'

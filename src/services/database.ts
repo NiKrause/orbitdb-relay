@@ -377,6 +377,12 @@ export class DatabaseService {
     get?: (cid: any) => unknown;
   } | null;
   knownDatabasesByAddress: Set<string>;
+  /**
+   * Called with the address of every database `openDatabase` opened, once
+   * OrbitDB has started its sync. The replication service makes OrbitDB
+   * exchange heads there with the peers subscribed before the open.
+   */
+  onDatabaseOpened: ((dbAddress: string) => void) | null = null;
   /** Manifest `name` by OrbitDB address (for logs / pubsub). */
   orbitDbNameByAddress: Map<string, string>;
   /** Peers observed subscribing to a native OrbitDB database topic. */
@@ -3397,6 +3403,15 @@ export class DatabaseService {
       const db = await openPromise;
       this.installNonFatalDatabaseErrorHandlers(db, dbAddress);
       this.trackJoins(db);
+      try {
+        this.onDatabaseOpened?.(dbAddress);
+      } catch (error: any) {
+        syncLog(
+          "Could not exchange heads with the subscribers of a database just opened:",
+          dbAddress,
+          error?.message || String(error),
+        );
+      }
       return db;
     } finally {
       if (this.openInFlight.get(dbAddress)?.promise === openPromise) {

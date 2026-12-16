@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
  */
 
 import { generateKeyPair } from '@libp2p/crypto/keys'
+import { multiaddr } from '@multiformats/multiaddr'
 import { base58btc } from 'multiformats/bases/base58'
 
 // Real peer ids: an address is only dialled if it parses, peer id included.
@@ -58,6 +59,8 @@ function createFakeNode(answers = () => RELAY_PROTOCOLS) {
     components: {
       peerId: { toString: () => SELF },
       events,
+      // the discovery topics: `sighting()` below dispatches their messages
+      pubsub: new EventTarget(),
       registrar: {
         handle: async (protocol) => void node.handled.push(protocol),
         unhandle: async () => {},
@@ -539,6 +542,8 @@ describe('peer relays', function () {
 
     const off = peerRelayInitFromEnv({})
     assert.equal(off.discover, null)
+    // Watching the discovery topic is on unless switched off.
+    assert.deepEqual(off.sightingTopics, ['todo._peer-discovery._p2p._pubsub'])
     assert.deepEqual(off.named, [])
     assert.equal(off.max, 8)
     assert.equal(off.recognise, true)
@@ -630,6 +635,255 @@ describe('peer relays', function () {
     node.connect(peer(1))
     node.identify(peer(1), [...RELAY_PROTOCOLS, PEER_RELAY_PROTOCOL])
     assert.equal(service.isPeerRelay(peer(1)), false)
+  })
+})
+
+describe('peer relays seen on a discovery topic', function () {
+  this.timeout(20000)
+
+  const TOPIC = 'todo._peer-discovery._p2p._pubsub'
+  let peerRelayService
+  let decodeDiscoveryRecord
+  let isPublicDialAddress
+  let PEER_RELAY_PROTOCOL
+  let publicKeyToProtobuf
+  let CID
+  let base36
+  let service
+  /** Peers with their keys: a record has to carry its author's key. */
+  let keyed
+
+  const start = async (node, init) => {
+    service = peerRelayService({ ...FAST, sightingTopics: [TOPIC], ...init })(node.components)
+    await service.start()
+    await service.afterStart()
+    await service.maintain()
+    return service
+  }
+
+  /** A record as `@libp2p/pubsub-peer-discovery` encodes it. */
+  const encodeRecord = (publicKey, addrs) => {
+    const field = (tag, bytes) => {
+      const length = []
+      let n = bytes.length
+      do {
+        length.push((n & 0x7f) | (n > 0x7f ? 0x80 : 0))
+        n >>>= 7
+      } while (n > 0)
+      return [tag, ...length, ...bytes]
+    }
+    const parts = [field(0x0a, publicKey)]
+    for (const addr of addrs) parts.push(field(0x12, addr))
+    return Uint8Array.from(parts.flat())
+  }
+
+  /** What gossipsub hands on for a record on the topic. */
+  const sighting = (node, author, addrs, { topic = TOPIC, type = 'signed', key = author.key, recordKey = author.key } = {}) => {
+    const data = encodeRecord(publicKeyToProtobuf(recordKey), addrs.map((addr) => multiaddr(addr).bytes))
+    node.components.pubsub.dispatchEvent(
+      new CustomEvent('message', {
+        detail: type === 'signed' ? { type, topic, data, from: { toString: () => author.id }, key } : { type, topic, data },
+      }),
+    )
+  }
+
+  const autoTlsName = (ip, id) => {
+    return `${ip.replaceAll('.', '-').replaceAll(':', '-')}.${CID.createV1(0x72, keyed.digests.get(id)).toString(base36)}.libp2p.direct`
+  }
+
+  before(async () => {
+    ;({ peerRelayService, decodeDiscoveryRecord, isPublicDialAddress, PEER_RELAY_PROTOCOL } = await import('../dist/index.js'))
+    const [{ generateKeyPair, publicKeyToProtobuf: toProtobuf }, cid, bases] = await Promise.all([
+      import('@libp2p/crypto/keys'),
+      import('multiformats/cid'),
+      import('multiformats/bases/base36'),
+    ])
+    publicKeyToProtobuf = toProtobuf
+    CID = cid.CID
+    base36 = bases.base36
+    keyed = { peers: [], digests: new Map() }
+    for (let n = 0; n < 6; n++) {
+      const key = (await generateKeyPair('Ed25519')).publicKey
+      const digest = key.toMultihash()
+      const id = base58btc.encode(digest.bytes).slice(1)
+      keyed.peers.push({ id, key })
+      keyed.digests.set(id, digest)
+    }
+  })
+
+  afterEach(async () => {
+    await service?.beforeStop()
+    await service?.stop()
+    service = null
+  })
+
+  const relayAnswers = () => ['/meshsub/1.2.0', PEER_RELAY_PROTOCOL]
+
+  it('dials a relay seen on the topic and keeps it when it announces the peer protocol', async () => {
+    const node = createFakeNode(relayAnswers)
+    await start(node, {})
+    const [relay] = keyed.peers
+    const addr = `/ip4/203.0.7.7/tcp/9091/p2p/${relay.id}`
+    // As libp2p's address manager writes them: with this peer's id, and a private one beside it.
+    sighting(node, relay, [addr, `/ip4/10.0.0.7/tcp/9091/p2p/${relay.id}`])
+    assert.equal(service.stats().sighted, 1)
+    await waitFor(() => service.stats().connected === 1, 'the sighted relay to be connected')
+    assert.deepEqual(node.dialled, [{ id: relay.id, addrs: [addr] }])
+    assert.equal(service.isKnownPeerRelay(relay.id), true)
+    assert.deepEqual(node.tags.get(relay.id), ['orbitdb-relay-peer'])
+  })
+
+  it('adds the peer id to an address that has none', async () => {
+    const node = createFakeNode(relayAnswers)
+    await start(node, {})
+    const [relay] = keyed.peers
+    sighting(node, relay, ['/ip4/203.0.7.8/tcp/9091'])
+    await waitFor(() => service.stats().connected === 1, 'the sighted relay to be connected')
+    assert.deepEqual(node.dialled[0].addrs, [`/ip4/203.0.7.8/tcp/9091/p2p/${relay.id}`])
+  })
+
+  it('does not keep a sighted peer that is a circuit relay without the peer protocol', async () => {
+    const node = createFakeNode(() => ['/meshsub/1.2.0', '/libp2p/circuit/relay/0.2.0/hop'])
+    await start(node, {})
+    const [kubo] = keyed.peers
+    sighting(node, kubo, [`/ip4/203.0.7.9/tcp/4001/p2p/${kubo.id}`])
+    await waitFor(() => node.closed.includes(kubo.id), 'the connection to be closed')
+    assert.equal(service.stats().connected, 0)
+    assert.equal(service.stats().backedOff, 1)
+    assert.equal(service.isKnownPeerRelay(kubo.id), false)
+  })
+
+  it('takes no record that is unsigned, about somebody else, on another topic, its own, or without an address it may dial', async () => {
+    const node = createFakeNode(relayAnswers)
+    await start(node, {})
+    const [a, b, c] = keyed.peers
+    const addrOf = (p, n = 1) => `/ip4/203.0.7.${n}/tcp/9091/p2p/${p.id}`
+    sighting(node, a, [addrOf(a)], { type: 'unsigned' })
+    // Signed by b, but the record carries a's key: a claim about a.
+    sighting(node, b, [addrOf(a)], { recordKey: a.key })
+    sighting(node, a, [addrOf(a)], { topic: 'another-topic' })
+    // An app: circuit and WebRTC addresses only.
+    sighting(node, c, [
+      `/ip4/203.0.7.5/tcp/443/p2p/${b.id}/p2p-circuit/p2p/${c.id}`,
+      `/ip4/192.168.1.2/udp/9093/webrtc-direct/p2p/${c.id}`,
+    ])
+    // An address that names another peer than the author.
+    sighting(node, a, [addrOf(b, 2)])
+    // A host name.
+    sighting(node, a, [`/dns4/relay.example/tcp/443/tls/ws/p2p/${a.id}`])
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(service.stats().sighted, 0)
+    assert.deepEqual(node.dialled, [])
+  })
+
+  it('reads a record only when it is well formed and small', async () => {
+    const [a] = keyed.peers
+    const key = publicKeyToProtobuf(a.key)
+    const addr = multiaddr(`/ip4/203.0.7.1/tcp/9091/p2p/${a.id}`).bytes
+    const record = decodeDiscoveryRecord(encodeRecord(key, [addr]))
+    assert.deepEqual([...record.publicKey], [...key])
+    assert.equal(record.addrs.length, 1)
+    assert.equal(decodeDiscoveryRecord(new Uint8Array(0)), null, 'no key')
+    assert.equal(decodeDiscoveryRecord(Uint8Array.from([0x0a, 0x40, 1, 2])), null, 'truncated')
+    assert.equal(decodeDiscoveryRecord(Uint8Array.from([0x0b, 1])), null, 'unknown wire type')
+    assert.equal(decodeDiscoveryRecord(new Uint8Array(9000)), null, 'too large')
+    assert.equal(decodeDiscoveryRecord(encodeRecord(key, Array.from({ length: 33 }, () => addr))), null, 'too many addresses')
+    assert.equal(decodeDiscoveryRecord('not bytes'), null)
+  })
+
+  it('keeps a bounded number of sighted relays and forgets one whose records stop', async () => {
+    const { generateKeyPair } = await import('@libp2p/crypto/keys')
+    // Nothing answers: the test is about what is kept, not about places.
+    const node = createFakeNode(() => 'refuse')
+    await start(node, { max: 0, sightingTtlMs: 200 })
+    for (let n = 0; n < 260; n++) {
+      const key = (await generateKeyPair('Ed25519')).publicKey
+      const id = base58btc.encode(key.toMultihash().bytes).slice(1)
+      sighting(node, { id, key }, [`/ip4/203.0.${Math.floor(n / 200)}.${(n % 200) + 1}/tcp/9091/p2p/${id}`])
+    }
+    assert.equal(service.stats().sighted, 256)
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.equal(service.stats().sighted, 0)
+  })
+
+  it('shares the places with the list, a relay on both counting as listed', async () => {
+    const node = createFakeNode(() => ['/meshsub/1.2.0', '/libp2p/circuit/relay/0.2.0/hop'])
+    const [listed, sightedOnly] = keyed.peers
+    const listedAddr = `/ip4/203.0.7.20/tcp/9091/p2p/${listed.id}`
+    await start(node, { max: 1, discover: async () => [{ peerId: listed.id, multiaddrs: [listedAddr] }] })
+    // The listed relay took the only place before it was also seen.
+    sighting(node, listed, [listedAddr])
+    sighting(node, sightedOnly, [`/ip4/203.0.7.21/tcp/9091/p2p/${sightedOnly.id}`])
+    await service.maintain()
+    assert.equal(service.stats().connected, 1)
+    assert.deepEqual(node.dialled.map((d) => d.id), [listed.id])
+    // Listed, it keeps its place with the hop protocol alone, as relays before the peer protocol do.
+    assert.equal(service.isKnownPeerRelay(listed.id), true)
+  })
+
+  it('watches nothing when no topic is given', async () => {
+    const node = createFakeNode(relayAnswers)
+    await start(node, { sightingTopics: [] })
+    const [relay] = keyed.peers
+    sighting(node, relay, [`/ip4/203.0.7.7/tcp/9091/p2p/${relay.id}`])
+    assert.equal(service.stats().sighted, 0)
+    assert.deepEqual(node.dialled, [])
+  })
+
+  it('dials an AutoTLS address only when its name is that IP and that peer', async () => {
+    const [p, q] = keyed.peers
+    const ok = (ip, name, id = p.id) => `/ip4/${ip}/tcp/38190/tls/sni/${name}/ws/p2p/${id}`
+    assert.equal(isPublicDialAddress(ok('45.144.209.37', autoTlsName('45.144.209.37', p.id))), true)
+    // As a deployed relay announces it (2026-12-15).
+    assert.equal(
+      isPublicDialAddress(
+        '/ip4/45.144.209.37/tcp/38190/tls/sni/45-144-209-37.k51qzi5uqu5diog6k04bqtnwftnfwms5esdmpq85yigi528tm2oail1t27pieg.libp2p.direct/ws/p2p/12D3KooWGZJm5ck84TCFhFex8RDjPgCVJxZrA4fzu3m12bVo89DR',
+      ),
+      true,
+    )
+    assert.equal(
+      isPublicDialAddress(`/ip6/2a01:4f8::1/tcp/443/tls/sni/${autoTlsName('2a01-4f8--1', p.id)}/ws/p2p/${p.id}`),
+      true,
+    )
+    // another IP in the name than in the address
+    assert.equal(isPublicDialAddress(ok('45.144.209.37', autoTlsName('45.144.209.38', p.id))), false)
+    // another peer in the name than in the address
+    assert.equal(isPublicDialAddress(ok('45.144.209.37', autoTlsName('45.144.209.37', q.id))), false)
+    // a private IP, also when the name matches it
+    assert.equal(isPublicDialAddress(ok('10.0.0.1', autoTlsName('10.0.0.1', p.id))), false)
+    assert.equal(isPublicDialAddress(ok('127.0.0.1', autoTlsName('127.0.0.1', p.id))), false)
+    // another domain, a longer name, a name alone
+    assert.equal(isPublicDialAddress(ok('45.144.209.37', autoTlsName('45.144.209.37', p.id).replace('libp2p.direct', 'libp2p.example'))), false)
+    assert.equal(isPublicDialAddress(ok('45.144.209.37', `x.${autoTlsName('45.144.209.37', p.id)}`)), false)
+    assert.equal(isPublicDialAddress(`/dns4/${autoTlsName('45.144.209.37', p.id)}/tcp/443/tls/ws/p2p/${p.id}`), false)
+    // not a TLS WebSocket after all
+    assert.equal(isPublicDialAddress(`/ip4/45.144.209.37/tcp/443/tls/sni/${autoTlsName('45.144.209.37', p.id)}/p2p/${p.id}`), false)
+  })
+
+  it('reads RELAY_PEER_DISCOVERY as a list, with pubsub as the default', async () => {
+    const { peerRelayDiscoveryFromEnv, peerRelayInitFromEnv, pubsubDiscoveryTopicsFromEnv } = await import('../dist/index.js')
+    const sources = (value) => [...peerRelayDiscoveryFromEnv(value == null ? {} : { RELAY_PEER_DISCOVERY: value })].sort()
+    assert.deepEqual(sources(undefined), ['pubsub'])
+    assert.deepEqual(sources(''), ['pubsub'])
+    assert.deepEqual(sources('aleph'), ['aleph'])
+    assert.deepEqual(sources(' Pubsub , aleph '), ['aleph', 'pubsub'])
+    assert.deepEqual(sources('off'), [])
+    assert.deepEqual(sources('pubsub,off'), [])
+    const warn = console.warn
+    console.warn = () => {}
+    try {
+      assert.deepEqual(sources('dht,aleph'), ['aleph'])
+    } finally {
+      console.warn = warn
+    }
+    assert.deepEqual(pubsubDiscoveryTopicsFromEnv({}), [TOPIC])
+    assert.deepEqual(pubsubDiscoveryTopicsFromEnv({ PUBSUB_TOPICS: 'a, b,' }), ['a', 'b'])
+    assert.deepEqual(pubsubDiscoveryTopicsFromEnv({ VITE_PUBSUB_TOPICS: 'c' }), ['c'])
+    assert.deepEqual(peerRelayInitFromEnv({ RELAY_PEER_DISCOVERY: 'aleph' }).sightingTopics, [])
+    assert.deepEqual(peerRelayInitFromEnv({ PUBSUB_TOPICS: 'x' }).sightingTopics, ['x'])
+    assert.equal(peerRelayInitFromEnv({}).sightingTtlMs, 600_000)
+    assert.equal(peerRelayInitFromEnv({ RELAY_PEER_SIGHTING_TTL_MS: '5' }).sightingTtlMs, 600_000)
+    assert.equal(peerRelayInitFromEnv({ RELAY_PEER_SIGHTING_TTL_MS: '120000' }).sightingTtlMs, 120_000)
   })
 })
 
