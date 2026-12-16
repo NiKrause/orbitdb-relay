@@ -2,9 +2,21 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+import { Entry, Identities, KeyStore } from '@orbitdb/core'
+
 import { DatabaseService } from '../dist/services/database.js'
+import { mayCarrySubscriptions, trackUnreadableSubscriptions } from '../dist/services/unreadable-subscriptions.js'
 import { chooseDatabasesToClose } from '../dist/services/unfollowed-databases.js'
-import { heldOpenLimitsEnabled, heldOpenLimitsFromEnv, heldOpenSweepMs } from '../dist/config/held-open-env.js'
+import {
+  checkHeldOpenOption,
+  heldOpenLimitsEnabled,
+  heldOpenLimitsFromEnv,
+  heldOpenSweepMs,
+} from '../dist/config/held-open-env.js'
 import { setupOrbitdbReplicationHandlers } from '../dist/services/orbitdb-replication-service.js'
 
 /**
@@ -76,24 +88,44 @@ describe('which held-open databases to close', () => {
 
 describe('the settings for held-open databases', () => {
   it('are off until set', () => {
-    const limits = heldOpenLimitsFromEnv({})
+    const limits = heldOpenLimitsFromEnv({}, () => assert.fail('warned with nothing set'))
     assert.deepEqual(limits, { quietMs: 0, max: 0 })
     assert.equal(heldOpenLimitsEnabled(limits), false)
   })
 
-  it('take whole numbers above zero; anything else is off', () => {
-    assert.deepEqual(heldOpenLimitsFromEnv({ RELAY_HELD_OPEN_QUIET_MS: '600000', RELAY_HELD_OPEN_MAX: '500' }), {
-      quietMs: 600000,
-      max: 500,
+  it('take digits only; anything else is off, and said so', () => {
+    const silent = () => assert.fail('warned about a value that was taken')
+    assert.deepEqual(
+      heldOpenLimitsFromEnv({ RELAY_HELD_OPEN_QUIET_MS: '600000', RELAY_HELD_OPEN_MAX: ' 500 ' }, silent),
+      { quietMs: 600000, max: 500 },
+    )
+    assert.deepEqual(heldOpenLimitsFromEnv({ RELAY_HELD_OPEN_QUIET_MS: '0', RELAY_HELD_OPEN_MAX: '' }, silent), {
+      quietMs: 0,
+      max: 0,
     })
-    for (const value of ['0', '', '  ', '-5', 'soon', 'NaN']) {
-      assert.deepEqual(heldOpenLimitsFromEnv({ RELAY_HELD_OPEN_QUIET_MS: value, RELAY_HELD_OPEN_MAX: value }), {
-        quietMs: 0,
-        max: 0,
-      })
+    for (const value of ['-5', 'soon', 'NaN', '1.5', '0.5', '0x10', '1e3', '10m', '1,000', '600_000', 'Infinity']) {
+      const warnings = []
+      assert.deepEqual(
+        heldOpenLimitsFromEnv({ RELAY_HELD_OPEN_QUIET_MS: value, RELAY_HELD_OPEN_MAX: value }, (message) =>
+          warnings.push(message),
+        ),
+        { quietMs: 0, max: 0 },
+        value,
+      )
+      assert.equal(warnings.length, 2, `${value}: not said for both`)
+      assert.match(warnings[0], /RELAY_HELD_OPEN_QUIET_MS/)
+      assert.match(warnings[1], /RELAY_HELD_OPEN_MAX/)
     }
     assert.equal(heldOpenLimitsEnabled({ quietMs: 0, max: 3 }), true)
     assert.equal(heldOpenLimitsEnabled({ quietMs: 3, max: 0 }), true)
+  })
+
+  it('refuse an option that is not a whole number, instead of reading it as off', () => {
+    assert.deepEqual(checkHeldOpenOption({ quietMs: 60000, max: 0, sweepMs: 1 }), { quietMs: 60000, max: 0, sweepMs: 1 })
+    assert.deepEqual(checkHeldOpenOption({}), {})
+    for (const option of [{ quietMs: 0.5 }, { quietMs: '60000' }, { max: -1 }, { max: Number.NaN }, { sweepMs: 0 }]) {
+      assert.throws(() => checkHeldOpenOption(option), TypeError, JSON.stringify(option))
+    }
   })
 
   it('look a quarter of the quiet time apart, between 250 ms and 30 s', () => {
@@ -107,8 +139,41 @@ describe('the settings for held-open databases', () => {
 
 class FakePubsub extends EventTarget {
   subscribers = new Map()
+  /** Connected peers, as gossipsub lists them. */
+  peers = new Set()
+  /** gossipsub's bound on the subscriptions in one RPC. */
+  maxSubscriptions = 5
 
   subscribe() {}
+
+  getPeers() {
+    return Array.from(this.peers)
+  }
+
+  /** Throws for an RPC with more subscriptions than the bound, as gossipsub's does. */
+  decodeRpc(bytes) {
+    if (countSubscriptions(bytes) > this.maxSubscriptions) throw new Error('too many subscriptions')
+    return {}
+  }
+
+  /** gossipsub reads a peer's inbound stream here. */
+  async pipePeerReadStream(peerId, source) {
+    for await (const chunk of source) {
+      try {
+        this.decodeRpc(chunk)
+      } catch {
+        // gossipsub drops the RPC, and says nothing
+      }
+    }
+  }
+
+  /** A peer connects and sends one RPC with these subscriptions. */
+  async connectWith(peerId, topics) {
+    this.peers.add(peerId)
+    await this.pipePeerReadStream(peerId, (async function* () {
+      yield subscriptionsRpc(topics)
+    })())
+  }
 
   getSubscribers(topic) {
     return this.subscribers.get(topic) ?? []
@@ -124,14 +189,14 @@ class FakePubsub extends EventTarget {
 }
 
 /** A database that records what was done to it. */
-function fakeDatabase(address, { accessController, closeGate } = {}) {
+function fakeDatabase(address, { accessController, closeGate, log } = {}) {
   const db = {
     address,
     name: address,
     done: [],
     events: new EventEmitter(),
     access: { address: accessController ?? '/ipfs/zdpuFakeAccessController' },
-    log: { heads: async () => [] },
+    log: log ?? { heads: async () => [] },
     all: async () => [],
     sync: {
       stop: async () => void db.done.push('sync stopped'),
@@ -426,7 +491,263 @@ describe('closing a database nobody connected follows', function () {
     assert.equal(service.wasClosedUnfollowed(db.address), false)
     assert.deepEqual(service.heldOpenCounters, { closedQuiet: 1, closedCap: 0, reopened: 1 })
     const stats = service.createPinningHttpHandlers().getStats()
-    assert.deepEqual(stats.heldOpen, { open: 1, closedNow: 0, closedQuiet: 1, closedCap: 0, reopened: 1 })
+    assert.deepEqual(stats.heldOpen, {
+      open: 1,
+      closedNow: 0,
+      closedQuiet: 1,
+      closedCap: 0,
+      reopened: 1,
+      peersWithUnreadableSubscriptions: 0,
+    })
+  })
+
+  describe('when the subscriptions of a connected peer could not be read', () => {
+    it('closes nothing while that peer is connected, and closes again once it has gone', async () => {
+      const db = hold(fakeDatabase('/orbitdb/its-book'))
+      start()
+      // More subscriptions in one RPC than gossipsub reads: it drops the RPC.
+      await pubsub.connectWith('app', ['/orbitdb/its-book', 'b', 'c', 'd', 'e', 'f'])
+      await handlers.sweepHeldOpen()
+      assert.deepEqual(db.done, [], 'closed a book the app may still follow')
+      assert.equal(service.createPinningHttpHandlers().getStats().heldOpen.peersWithUnreadableSubscriptions, 1)
+
+      // Followed counts as used: its quiet time starts when the peer has gone.
+      pubsub.peers.delete('app')
+      service.heldOpenLastUsedAt.set(db.address, Date.now() - QUIET_MS * 2)
+      await handlers.sweepHeldOpen()
+      assert.equal(service.isHeldOpen(db.address), false)
+    })
+
+    it('does not mark a peer whose subscriptions were read, nor one that is a peer relay', async () => {
+      const db = hold(fakeDatabase('/orbitdb/its-book'))
+      relays.add('peer-relay')
+      start()
+      await pubsub.connectWith('app', ['a', 'b', 'c'])
+      await pubsub.connectWith('peer-relay', ['a', 'b', 'c', 'd', 'e', 'f'])
+      await handlers.sweepHeldOpen()
+      assert.equal(service.isHeldOpen(db.address), false)
+    })
+
+    it('does not open every closed database for such a peer', async () => {
+      const db = hold(fakeDatabase('/orbitdb/closed-book'))
+      start()
+      await handlers.sweepHeldOpen()
+      assert.equal(service.wasClosedUnfollowed(db.address), true)
+      await pubsub.connectWith('app', ['a', 'b', 'c', 'd', 'e', 'f'])
+      await handlers.sweepHeldOpen()
+      await delay(50)
+      assert.deepEqual(synced, [])
+    })
+
+    it('finds the subscriptions field without decoding, and cannot be fooled by bytes it cannot skip', () => {
+      assert.equal(mayCarrySubscriptions(subscriptionsRpc(['a'])), true)
+      // Field 2 (a message) only, and field 3 (control) only.
+      assert.equal(mayCarrySubscriptions(Uint8Array.from([0x12, 0x02, 0x0a, 0x00])), false)
+      assert.equal(mayCarrySubscriptions(Uint8Array.from([0x1a, 0x00])), false)
+      assert.equal(mayCarrySubscriptions(Uint8Array.from([0x12, 0x05, 0x00])), true, 'a length past the end')
+      assert.equal(mayCarrySubscriptions(Uint8Array.from([0x13])), true, 'an unknown wire type')
+      assert.equal(mayCarrySubscriptions(Uint8Array.from([0x12, 0x00, 0x0a, 0x00])), true)
+    })
+
+    it('is installed once per pubsub, and leaves what gossipsub reads as it was', async () => {
+      const read = []
+      const fake = {
+        decodeRpc: () => ({}),
+        getPeers: () => [],
+        pipePeerReadStream: async (peerId, source) => {
+          for await (const chunk of source) read.push(chunk)
+        },
+      }
+      const first = trackUnreadableSubscriptions(fake)
+      assert.equal(trackUnreadableSubscriptions(fake), first)
+      const rpc = subscriptionsRpc(['a'])
+      await fake.pipePeerReadStream('peer', (async function* () {
+        yield rpc
+      })())
+      assert.deepEqual(read, [rpc])
+    })
+  })
+
+  describe('messages Sync had not started on when it was stopped', () => {
+    let directory
+    let identity
+
+    before(async () => {
+      directory = await mkdtemp(join(tmpdir(), 'unfollowed-entry-'))
+      const keystore = await KeyStore({ path: join(directory, 'keys') })
+      const identities = await Identities({ keystore, path: join(directory, 'identities') })
+      identity = await identities.createIdentity({ id: 'writer' })
+    })
+
+    after(async () => {
+      if (directory) await rm(directory, { recursive: true, force: true })
+    })
+
+    it('are applied before the close, and their media pinned', async () => {
+      const address = '/orbitdb/queued-message'
+      const cid = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy'
+      const entry = await Entry.encode(await Entry.create(identity, address, { op: 'ADD', value: { imageCid: cid } }))
+      const joined = new Set()
+      const log = {
+        heads: async () => [],
+        has: async (hash) => joined.has(hash),
+        joinEntry: async (received) => {
+          if (joined.has(received.hash)) return false
+          joined.add(received.hash)
+          return true
+        },
+      }
+      const db = hold(fakeDatabase(address, { log }))
+      const pinned = []
+      service.enqueueImageCidsForPinning = (entries) => void pinned.push(...entries.map((each) => each.cid))
+      service.watchDatabaseUpdates(db.address, db)
+      start()
+      // The relay hears the message; Sync queued it behind a slow task and
+      // drops it when it is stopped.
+      pubsub.dispatchEvent(new CustomEvent('message', { detail: { topic: address, data: entry.bytes, from: 'app' } }))
+      service.heldOpenLastUsedAt.set(address, Date.now() - QUIET_MS * 2)
+      await handlers.sweepHeldOpen()
+      assert.equal(service.isHeldOpen(address), false)
+      assert.deepEqual(Array.from(joined), [entry.hash], 'the entry of the dropped message was not joined')
+      assert.deepEqual(pinned, [cid])
+    })
+
+    it('count as a use of the database', async () => {
+      const db = hold(fakeDatabase('/orbitdb/messages'))
+      start()
+      pubsub.dispatchEvent(new CustomEvent('message', { detail: { topic: db.address, data: new Uint8Array([1]), from: 'app' } }))
+      await handlers.sweepHeldOpen()
+      assert.deepEqual(db.done, [])
+    })
+  })
+
+  describe('what keeps a database open, each by itself', () => {
+    it('an entry that arrived counts as a use', async () => {
+      const db = hold(fakeDatabase('/orbitdb/updated'))
+      service.watchDatabaseUpdates(db.address, db)
+      service.heldOpenLastUsedAt.set(db.address, Date.now() - QUIET_MS * 2)
+      start()
+      db.events.emit('update', { payload: { value: {} } })
+      await handlers.sweepHeldOpen()
+      assert.deepEqual(db.done, [])
+    })
+
+    it('an on-demand heads exchange that is running', async () => {
+      const db = hold(fakeDatabase('/orbitdb/on-demand'))
+      service.knownDatabasesByAddress.add(db.address)
+      service.loadManifest = async () => ({ name: 'on-demand', accessController: '/ipfs/zdpuFakeAccessController' })
+      service.orbitdb = { open: async () => db }
+      start()
+      let release
+      const gate = new Promise((resolve) => (release = resolve))
+      const exchange = service.handleOnDemandHeadsProtocol(
+        `/orbitdb/heads${db.address}`,
+        { stream: {}, connection: {} },
+        () => ({ handler: async () => await gate }),
+      )
+      await delay(50)
+      service.heldOpenLastUsedAt.set(db.address, Date.now() - QUIET_MS * 2)
+      await handlers.sweepHeldOpen()
+      assert.deepEqual(db.done, [], 'closed under an on-demand heads exchange')
+      release()
+      await exchange
+    })
+
+    it('a sync of another database that works on its access-controller database', async () => {
+      const ACL = '/orbitdb/shared-controller'
+      const acl = hold(fakeDatabase(ACL))
+      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      let fail
+      const gate = new Promise((resolve, reject) => (fail = reject))
+      service.loadManifest = async () => ({ name: 'other', accessController: ACL })
+      // The sync has the access-controller database in hand, before it opens
+      // its own database.
+      service.preOpenAccessController = async () => await gate
+      start()
+      const syncing = DatabaseService.prototype.syncAllOrbitDBRecords.call(service, '/orbitdb/other-list')
+      await delay(50)
+      await handlers.sweepHeldOpen()
+      for (const each of [acl, db]) assert.deepEqual(each.done, [], `${each.address} was closed under a sync`)
+      fail(new Error('test over'))
+      await syncing.catch(() => {})
+    })
+
+    it('a /pinning/has-entry scan that is running', async () => {
+      let release
+      const gate = new Promise((resolve) => (release = resolve))
+      const db = hold(fakeDatabase('/orbitdb/scanned'))
+      db.all = async () => {
+        await gate
+        return []
+      }
+      start()
+      const scan = service.hasLocalOrbitDBEntry(db.address, 'zdpuEntry')
+      await delay(20)
+      await handlers.sweepHeldOpen()
+      assert.deepEqual(db.done, [], 'closed under an entry scan')
+      release()
+      await scan
+    })
+
+    it('a new instance held open while the relay waited to close the old one', async () => {
+      const address = '/orbitdb/replaced'
+      const old = hold(fakeDatabase(address))
+      const stream = { protocol: `/orbitdb/heads${address}`, status: 'open' }
+      streams.push(stream)
+      start()
+      const sweep = handlers.sweepHeldOpen()
+      await delay(100)
+      const replacement = fakeDatabase(address)
+      service.holdOpen(address, replacement)
+      service.heldOpenLastUsedAt.set(address, Date.now() - QUIET_MS * 2)
+      stream.status = 'closed'
+      await sweep
+      assert.deepEqual(old.done, [])
+      assert.deepEqual(replacement.done, [], 'closed an instance it had not decided to close')
+      assert.equal(service.pinnedOpenDatabases.get(address), replacement)
+    })
+  })
+
+  it('forgets the use count of a database it closed', async () => {
+    const db = hold(fakeDatabase('/orbitdb/counted-uses'))
+    service.databaseUseCounts.set(db.address, 1)
+    start()
+    await handlers.sweepHeldOpen()
+    assert.equal(service.isHeldOpen(db.address), false)
+    assert.equal(service.databaseUseCounts.has(db.address), false)
+  })
+
+  it('finishes a close that has begun before the handlers are cleaned up', async () => {
+    let release
+    const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
+    const db = hold(fakeDatabase('/orbitdb/closing-at-stop', { closeGate }))
+    start()
+    const sweep = handlers.sweepHeldOpen()
+    await waitUntil(() => db.done.includes('closing'))
+    let cleanedUp = false
+    const cleanup = handlers.cleanup().then(() => (cleanedUp = true))
+    handlers = undefined
+    await delay(100)
+    assert.equal(cleanedUp, false, 'cleaned up while a close was running')
+    release()
+    await Promise.all([sweep, cleanup])
+    assert.deepEqual(db.done, ['sync stopped', 'closing', 'closed'])
+  })
+
+  it('queues the reopen of a followed database that does not open again less and less often', async () => {
+    const db = hold(fakeDatabase('/orbitdb/does-not-reopen'))
+    start()
+    await handlers.sweepHeldOpen()
+    pubsub.subscribers.set(db.address, ['app'])
+    for (let look = 0; look < 10; look++) {
+      await handlers.sweepHeldOpen()
+      await delay(30)
+    }
+    // The first look queues one; the next may come a second later.
+    assert.equal(synced.length, 1, `queued ${synced.length} times in 300 ms`)
+    await delay(1100)
+    await handlers.sweepHeldOpen()
+    await waitUntil(() => synced.length === 2)
   })
 
   describe('with a cap', () => {
@@ -454,6 +775,23 @@ describe('closing a database nobody connected follows', function () {
       await delay(350)
       await handlers.sweepHeldOpen()
       assert.equal(service.isHeldOpen(db.address), false)
+    })
+
+    it('reads the count again before each close: one that left meanwhile counts', async () => {
+      let release
+      const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
+      const oldest = hold(fakeDatabase('/orbitdb/oldest', { closeGate }), 400_000)
+      const older = hold(fakeDatabase('/orbitdb/older'), 300_000)
+      hold(fakeDatabase('/orbitdb/newer'), 200_000)
+      hold(fakeDatabase('/orbitdb/newest'), 100_000)
+      start({ quietMs: 0, max: 2, sweepMs: 3_600_000 })
+      const sweep = handlers.sweepHeldOpen()
+      await waitUntil(() => oldest.done.includes('closing'))
+      // Another one leaves while the first close runs.
+      service.pinnedOpenDatabases.delete('/orbitdb/newest')
+      release()
+      await sweep
+      assert.equal(service.isHeldOpen(older.address), true, 'closed below the cap')
     })
 
     it('leaves a followed database open although the cap is passed', async () => {
@@ -487,13 +825,173 @@ describe('closing a database nobody connected follows', function () {
       assert.equal(service.heldOpenCounters.closedQuiet, 2)
     })
 
-    it('closes neither while two open databases read it', async () => {
+    it('closes every database that reads it together with it, the access-controller database last and once', async () => {
       const acl = hold(fakeDatabase(ACL))
       const first = hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }))
       const second = hold(fakeDatabase('/orbitdb/list-2', { accessController: `/orbitdb-deferred/${ACL.slice(9)}` }))
+      // OrbitDB closes the shared access-controller database with any reader.
+      for (const db of [first, second]) db.access.close = async () => await acl.close()
       start()
       await handlers.sweepHeldOpen()
-      for (const db of [acl, first, second]) assert.deepEqual(db.done, [], `${db.address} was closed`)
+      for (const db of [acl, first, second]) assert.equal(service.isHeldOpen(db.address), false, `${db.address} still open`)
+      assert.deepEqual(first.done, ['sync stopped', 'closing', 'closed'])
+      assert.deepEqual(second.done, ['sync stopped', 'closing', 'closed'])
+      assert.deepEqual(acl.done, ['sync stopped', 'closing', 'closed'], 'closed more than once, or not at all')
+      assert.equal(service.heldOpenCounters.closedQuiet, 3)
+    })
+
+    it('closes none of them while one reader is recent, followed, or open but not held open', async () => {
+      const acl = hold(fakeDatabase(ACL))
+      const first = hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }))
+      const second = hold(fakeDatabase('/orbitdb/list-2', { accessController: ACL }), QUIET_MS / 2)
+      start()
+      await handlers.sweepHeldOpen()
+      for (const db of [acl, first, second]) assert.deepEqual(db.done, [], `${db.address} was closed (recent reader)`)
+
+      service.heldOpenLastUsedAt.set(second.address, Date.now() - QUIET_MS * 2)
+      pubsub.subscribers.set(second.address, ['app'])
+      await handlers.sweepHeldOpen()
+      for (const db of [acl, first, second]) assert.deepEqual(db.done, [], `${db.address} was closed (followed reader)`)
+
+      pubsub.subscribers.delete(second.address)
+      for (const db of [acl, first, second]) service.heldOpenLastUsedAt.set(db.address, Date.now() - QUIET_MS * 2)
+      // A third reader a sync or a heads exchange has open for a moment.
+      service.openInstances.set('/orbitdb/list-3', fakeDatabase('/orbitdb/list-3', { accessController: ACL }))
+      await handlers.sweepHeldOpen()
+      for (const db of [acl, first, second]) assert.deepEqual(db.done, [], `${db.address} was closed (reader in use)`)
+
+      service.openInstances.delete('/orbitdb/list-3')
+      await handlers.sweepHeldOpen()
+      for (const db of [acl, first, second]) assert.equal(service.isHeldOpen(db.address), false)
+    })
+
+    it('closes none of them while the relay has a reader open for a moment, and all once it has closed it', async () => {
+      const acl = hold(fakeDatabase(ACL))
+      const held = hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }))
+      const reader = fakeDatabase('/orbitdb/list-2', { accessController: ACL })
+      service.loadManifest = async () => ({ name: 'list-2', accessController: ACL })
+      service.orbitdb = { open: async () => reader }
+      start()
+      // As a sync or an on-demand heads exchange opens it.
+      await service.retainOpenDatabase(reader.address)
+      await handlers.sweepHeldOpen()
+      for (const db of [acl, held]) assert.deepEqual(db.done, [], `${db.address} was closed under a reader in use`)
+
+      reader.events.emit('close')
+      await handlers.sweepHeldOpen()
+      for (const db of [acl, held]) assert.equal(service.isHeldOpen(db.address), false)
+    })
+
+    it('counts the whole group against the cap', async () => {
+      hold(fakeDatabase(ACL), 900_000)
+      hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }), 900_000)
+      hold(fakeDatabase('/orbitdb/list-2', { accessController: ACL }), 900_000)
+      const newer = hold(fakeDatabase('/orbitdb/newer'), 1000)
+      const newest = hold(fakeDatabase('/orbitdb/newest'), 500)
+      start({ quietMs: 0, max: 2, sweepMs: 3_600_000 })
+      await handlers.sweepHeldOpen()
+      // Closing the group of three leaves two: nothing more is closed.
+      assert.equal(service.pinnedOpenDatabases.size, 2)
+      assert.equal(service.isHeldOpen(newer.address), true)
+      assert.equal(service.isHeldOpen(newest.address), true)
+      assert.equal(service.heldOpenCounters.closedCap, 3)
+    })
+
+    it('makes an open of the access-controller database wait for the close of its group', async () => {
+      let release
+      const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
+      const acl = hold(fakeDatabase(ACL, { closeGate }))
+      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      db.access.close = async () => await acl.close()
+      const opened = []
+      service.loadManifest = async () => ({ name: 'acl', accessController: '/ipfs/zdpuFakeAccessController' })
+      service.orbitdb = {
+        open: async (address) => {
+          opened.push(acl.done.includes('closed') ? 'a new instance' : 'the closing instance')
+          return fakeDatabase(address)
+        },
+      }
+      start()
+      const sweep = handlers.sweepHeldOpen()
+      await waitUntil(() => acl.done.includes('closing'))
+      const reopening = service.retainOpenDatabase(ACL)
+      await delay(100)
+      assert.deepEqual(opened, [], 'opened while the close was running')
+      release()
+      await sweep
+      await reopening
+      assert.deepEqual(opened, ['a new instance'])
+    })
+
+    it('makes an open of another reader wait for the close of its access-controller database', async () => {
+      // OrbitDB opens the access-controller database inside open(), where it
+      // would be handed the instance that is closing.
+      let release
+      const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
+      const acl = hold(fakeDatabase(ACL, { closeGate }))
+      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      db.access.close = async () => await acl.close()
+      const opened = []
+      service.loadManifest = async () => ({ name: 'other', accessController: ACL })
+      service.orbitdb = {
+        open: async (address) => {
+          opened.push(acl.done.includes('closed') ? 'after the close' : 'during the close')
+          return fakeDatabase(address, { accessController: ACL })
+        },
+      }
+      start()
+      const sweep = handlers.sweepHeldOpen()
+      await waitUntil(() => acl.done.includes('closing'))
+      const reopening = service.retainOpenDatabase('/orbitdb/other-list')
+      await delay(100)
+      assert.deepEqual(opened, [], 'a reader of the closing access-controller database was opened')
+      release()
+      await sweep
+      await reopening
+      assert.deepEqual(opened, ['after the close'])
+    })
+
+    it('does not begin a close while an open that may be handed one of its databases is waiting', async () => {
+      const acl = hold(fakeDatabase(ACL))
+      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      let releaseOpen
+      const openGate = new Promise((resolve) => (releaseOpen = resolve))
+      service.loadManifest = async () => ({ name: 'other', accessController: ACL })
+      service.orbitdb = {
+        open: async (address) => {
+          await openGate
+          return fakeDatabase(address, { accessController: ACL })
+        },
+      }
+      start()
+      const opening = service.openDatabase('/orbitdb/other-list')
+      await delay(20)
+      await handlers.sweepHeldOpen()
+      for (const each of [acl, db]) assert.deepEqual(each.done, [], `${each.address} was closed under an open`)
+      releaseOpen()
+      await opening
+    })
+
+    it('holds back every close while an open whose manifest cannot be read runs', async () => {
+      const db = hold(fakeDatabase('/orbitdb/unrelated'))
+      let releaseOpen
+      const openGate = new Promise((resolve) => (releaseOpen = resolve))
+      service.loadManifest = async () => null
+      service.orbitdb = {
+        open: async (address) => {
+          await openGate
+          return fakeDatabase(address)
+        },
+      }
+      start()
+      const opening = service.openDatabase('/orbitdb/unknown-manifest')
+      await delay(20)
+      await handlers.sweepHeldOpen()
+      assert.deepEqual(db.done, [], 'closed while an open of unknown reach ran')
+      releaseOpen()
+      await opening
+      await handlers.sweepHeldOpen()
+      assert.equal(service.isHeldOpen(db.address), false)
     })
 
     it('keeps both while somebody follows either', async () => {
@@ -523,4 +1021,28 @@ async function waitUntil(predicate, timeoutMs = 5000) {
     await delay(10)
   }
   assert.fail(`timed out after ${timeoutMs}ms`)
+}
+
+/** The number of subscriptions (top-level field 1) in an RPC. */
+function countSubscriptions(bytes) {
+  let count = 0
+  let offset = 0
+  while (offset < bytes.length) {
+    const key = bytes[offset++]
+    const length = bytes[offset++]
+    if (key === 0x0a) count++
+    offset += length
+  }
+  return count
+}
+
+/** A gossipsub RPC with these subscriptions (short topics only). */
+function subscriptionsRpc(topics) {
+  const bytes = []
+  for (const topic of topics) {
+    const name = Array.from(new TextEncoder().encode(topic))
+    const subOpts = [0x08, 0x01, 0x12, name.length, ...name]
+    bytes.push(0x0a, subOpts.length, ...subOpts)
+  }
+  return Uint8Array.from(bytes)
 }

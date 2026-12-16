@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { IPFSAccessController } from '@orbitdb/core'
+import { IPFSAccessController, OrbitDBAccessController } from '@orbitdb/core'
 import { multiaddr } from '@multiformats/multiaddr'
 
 import { createClient, stopClient, waitFor } from './lib/relay-replication-harness.mjs'
@@ -229,12 +229,17 @@ describe('a relay that closes the databases nobody connected follows', function 
     })
 
     it('opens the book again when Bob comes back, and gives him the change', async () => {
-      // Step 3.
+      // Step 3. Bob wrote while he was offline, and writes nothing more: what
+      // he wrote reaches the relay by the heads exchange alone.
+      await bob.db.add({ name: 'Bob', written: 'while offline' })
       await bob.libp2p.dial(multiaddr(relay.addr))
-      await waitFor(async () => (await bob.db.all()).length === 3, 60000)
+      await waitFor(async () => (await bob.db.all()).length === 4, 60000)
       assert.ok((await bob.db.all()).some((entry) => entry.hash === alice.change))
 
-      await waitFor(async () => (await relay.state(book)).holdsOpen, 60000)
+      await waitFor(async () => {
+        const state = await relay.state(book)
+        return state.holdsOpen && state.entries === 4
+      }, 60000)
       const usage = await relay.usage()
       assert.equal(usage.heldOpen, 1, 'only the book that is followed again is open')
       assert.equal(usage.stats.reopened, 1)
@@ -245,11 +250,11 @@ describe('a relay that closes the databases nobody connected follows', function 
 
     it('gets what Bob writes afterwards, and gives it to Alice when she comes back', async () => {
       await bob.db.add({ name: 'Bob', version: 2 })
-      await waitFor(async () => (await relay.state(book)).entries === 4, 60000)
+      await waitFor(async () => (await relay.state(book)).entries === 5, 60000)
       await leave(bob, relay)
       await waitFor(async () => !(await relay.state(book)).holdsOpen, 60000)
       await alice.libp2p.dial(multiaddr(relay.addr))
-      await waitFor(async () => (await alice.db.all()).length === 4, 60000)
+      await waitFor(async () => (await alice.db.all()).length === 5, 60000)
     })
   })
 
@@ -376,6 +381,97 @@ describe('a relay that closes the databases nobody connected follows', function 
     })
   })
 
+  describe('an app whose subscriptions the relay could not read', () => {
+    const BOOKS = 8
+    let relay
+    let app
+    const books = []
+
+    before(async () => {
+      // gossipsub reads at most 5 subscriptions in one RPC. An app sends all
+      // of its subscriptions in one when it connects.
+      relay = await startRelay('relay-unreadable', 12, { heldOpen: { quietMs: 2000 }, pubsubMaxSubscriptions: 5 })
+      app = await startClient('app-unreadable')
+      await app.libp2p.dial(multiaddr(relay.addr))
+      // One at a time while connected: each subscription comes by itself.
+      for (let index = 0; index < BOOKS; index++) {
+        const db = await openBook(app, `unreadable-${index}`)
+        await db.add({ name: `contact ${index}` })
+        books.push(db)
+        await waitFor(async () => (await relay.state(db.address)).entries === 1, 60000)
+      }
+      await waitFor(async () => (await relay.usage()).heldOpen === BOOKS, 60000)
+    })
+
+    it('keeps its books open after it reconnects, and gets what it writes then', async () => {
+      // Still subscribed: on the new connection all its subscriptions come
+      // in one RPC, which the relay cannot read.
+      await leave(app, relay)
+      await app.libp2p.dial(multiaddr(relay.addr))
+      await waitFor(async () => (await relay.usage()).stats.peersWithUnreadableSubscriptions === 1, 20000)
+      await delay(8000)
+      assert.equal((await relay.usage()).heldOpen, BOOKS, 'closed books a connected app follows')
+
+      await books[3].add({ name: 'contact 3', version: 2 })
+      await waitFor(async () => (await relay.state(books[3].address)).entries === 2, 30000)
+    })
+
+    it('closes them once that app has gone', async () => {
+      await leave(app, relay)
+      await waitFor(async () => (await relay.usage()).heldOpen === 0, 60000)
+      assert.equal((await relay.usage()).stats.peersWithUnreadableSubscriptions, 0)
+    })
+  })
+
+  describe('databases that read one access-controller database', () => {
+    let relay
+    let app
+    let first
+    let second
+
+    /** A book whose access controller is the database `shared-access`, as other books'. */
+    const openSharedBook = async (client, name) =>
+      await client.orbitdb.open(name, {
+        type: 'events',
+        AccessController: async (params) =>
+          await OrbitDBAccessController({ write: ['*'] })({ ...params, name: 'shared-access' }),
+      })
+
+    before(async () => {
+      relay = await startRelay('relay-shared-access', 14, { heldOpen: { quietMs: QUIET_MS } })
+      app = await startClient('app-shared-access')
+      first = await openSharedBook(app, 'shared-1')
+      await first.add({ name: 'one' })
+      second = await openSharedBook(app, 'shared-2')
+      await second.add({ name: 'two' })
+      assert.equal(first.access.address, second.access.address)
+      await app.libp2p.dial(multiaddr(relay.addr))
+      await waitFor(async () => {
+        const states = await Promise.all([first, second].map((db) => relay.state(db.address)))
+        return states.every((state) => state.holdsOpen && state.entries === 1)
+      }, 120000)
+    })
+
+    it('closes them together once nobody follows them', async () => {
+      await leave(app, relay)
+      await waitFor(async () => (await relay.usage()).heldOpen === 0, 60000)
+      const closed = await relay.usage()
+      // Both books and their access-controller database.
+      assert.equal(closed.stats.closedQuiet, 3)
+      assert.equal(closed.subscriptions, 0)
+    })
+
+    it('opens them again for their app, and gets what it wrote meanwhile', async () => {
+      await first.add({ name: 'one', written: 'while offline' })
+      await second.add({ name: 'two', written: 'while offline' })
+      await app.libp2p.dial(multiaddr(relay.addr))
+      await waitFor(async () => {
+        const states = await Promise.all([first, second].map((db) => relay.state(db.address)))
+        return states.every((state) => state.holdsOpen && state.entries === 2)
+      }, 120000)
+    })
+  })
+
   describe('a database that is being closed while an app that follows it arrives', () => {
     let relay
     let alice
@@ -421,14 +517,27 @@ describe('a relay that closes the databases nobody connected follows', function 
       return { address, bobDb }
     }
 
-    const expectNothingLost = async ({ address, bobDb }) => {
+    const expectNothingLost = async ({ address, bobDb }, entries = 4) => {
       // The app gets the database: Alice's entry reaches Bob.
-      await waitFor(async () => (await bobDb.all()).length === 4, 60000)
+      await waitFor(async () => (await bobDb.all()).length === entries, 60000)
       // Nothing written in that moment is lost: the relay has Bob's entries.
       await waitFor(async () => {
         const state = await relay.state(address)
-        return state.holdsOpen && state.entries === 4
+        return state.holdsOpen && state.entries === entries
       }, 60000)
+    }
+
+    for (const afterMs of [0, 10, 150]) {
+      it(`Bob connects ${afterMs} ms after the close began, and writes nothing more`, async () => {
+        // What Bob wrote offline reaches the relay by the heads exchange
+        // alone: no later write pulls it in.
+        const made = await bookWithChangesOnBothSides(`arrives-silent-${afterMs}`)
+        await relay.close(made.address, { wait: false })
+        await delay(afterMs)
+        await bob.libp2p.dial(multiaddr(relay.addr))
+        await expectNothingLost(made, 3)
+        await leave(bob, relay)
+      })
     }
 
     for (const afterMs of [0, 2, 10, 40, 150]) {

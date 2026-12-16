@@ -177,6 +177,7 @@ export const createRelayServiceNode = async ({
   discoveryTopics,
   heldOpen,
   identifyAsRelay,
+  pubsubMaxSubscriptions,
 }) => {
   // `peerRelays` (an init object, `{}` for the defaults) mounts the peer relay
   // service beside the replication service, as `startRelay` does.
@@ -184,6 +185,8 @@ export const createRelayServiceNode = async ({
   // second, as `startRelay` does every five (`@libp2p/pubsub-peer-discovery`).
   // `heldOpen` (`{ quietMs, max, sweepMs }`) switches on the closing of
   // databases nobody connected follows; left out, nothing is closed.
+  // `pubsubMaxSubscriptions` lowers gossipsub's bound on the subscriptions
+  // in one RPC, as `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` does for `startRelay`.
   // `identifyAsRelay` wraps identify as `startRelay` does, so the heads
   // protocols of the open databases are not announced. A test that puts more
   // than about a hundred databases on the relay needs it: with all of them
@@ -215,7 +218,14 @@ export const createRelayServiceNode = async ({
           }
         : { identify: identify() }),
       ping: ping(),
-      pubsub: gossipsub({ allowPublishToZeroTopicPeers: true }),
+      pubsub:
+        pubsubMaxSubscriptions != null
+          ? (components) => {
+              const service = gossipsub({ allowPublishToZeroTopicPeers: true })(components)
+              service.decodeRpcLimits = { ...service.decodeRpcLimits, maxSubscriptions: pubsubMaxSubscriptions }
+              return service
+            }
+          : gossipsub({ allowPublishToZeroTopicPeers: true }),
       relay: circuitRelayServer(),
       orbitdbReplication: orbitdbReplicationService({
         datastore: storage.datastore,

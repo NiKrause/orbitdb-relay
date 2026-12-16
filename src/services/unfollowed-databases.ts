@@ -13,6 +13,9 @@
  *   - Quiet time: one that was last used or followed `quietMs` ago or longer.
  *   - Cap: while more than `max` would stay open, the least recently used of
  *     the rest.
+ *
+ * A candidate can stand for several databases that are closed together
+ * (`size`); the cap counts databases, not candidates.
  */
 
 export type HeldOpenCandidate = {
@@ -23,6 +26,11 @@ export type HeldOpenCandidate = {
   followed: boolean
   /** Nothing else stands against closing it now. */
   closable: boolean
+  /**
+   * How many held-open databases closing it closes: it, or a group of
+   * databases that read one access-controller database and that one. Default 1.
+   */
+  size?: number
 }
 
 export type CloseReason = 'quiet' | 'cap'
@@ -49,12 +57,16 @@ export function chooseDatabasesToClose(
     }
   }
   if (max > 0) {
-    let excess = candidates.length - chosen.size - max
+    const sizeOf = (candidate: HeldOpenCandidate) => candidate.size ?? 1
+    let excess = candidates.reduce((sum, candidate) => sum + sizeOf(candidate), 0) - max
+    for (const candidate of mayClose) {
+      if (chosen.has(candidate.address)) excess -= sizeOf(candidate)
+    }
     for (const candidate of mayClose) {
       if (excess <= 0) break
       if (chosen.has(candidate.address)) continue
       choices.push({ address: candidate.address, reason: 'cap' })
-      excess--
+      excess -= sizeOf(candidate)
     }
   }
   return choices
