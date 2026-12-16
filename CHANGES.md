@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+### The relay can close a database nobody connected follows
+- Off unless set. `RELAY_HELD_OPEN_QUIET_MS` closes a held-open database once nobody connected has followed it, and it has not been used, for that long. `RELAY_HELD_OPEN_MAX` holds at most that many databases open; above it the least recently used one that may be closed goes first. With neither set, nothing is closed and no timer runs.
+- Closed is not deleted: entries, inventory record and media pins stay on disk, the relay leaves the database's topic, and the database is opened again when a connected app subscribes to the topic or dials its heads protocol. This is the state every database is in after a restart. Until now a relay held open every database it ever received an entry for.
+- "Follows" means a connected peer that is not another relay is subscribed to the database's topic. A followed database is never closed, so the cap can be exceeded. A peer relay's subscription does not count, or two connected relays holding the same database would keep each other from ever closing it; a peer relay that subscribes still gets a database the relay holds on disk, as before.
+- Nothing on its way is dropped at a close: not while a heads exchange, a join, a sync or a `/pinning/has-entry` scan is running or the database was used in the last 300 ms; followers are asked for again right before the close; OrbitDB's Sync is stopped first and the exchanges it had taken are finished; an open of the same database waits for the close to end. A database is not closed while its access-controller database is shared with another open database; the access-controller database goes with the one database that reads it.
+- A closed database that is followed again is opened by the sync its follower's subscription queues, with its heads published afterwards; each look also queues that sync for a closed database that has a follower and is not open.
+- `/pinning/stats` has `heldOpen` (`open`, `closedNow`, `closedQuiet`, `closedCap`, `reopened`); `/metrics` has `relay_held_open_databases`, `relay_held_open_closed_total{reason}` and `relay_held_open_reopened_total`.
+- `POST /pinning/has-entry` for a database that is not open but held on disk (closed this way, or not opened since a restart) reads the entry from the local blockstore without opening the database: `source: "blockstore (database closed)"`, `hasEntry` true only if the entry is there and its log id is the database's address. Before, it answered `null`, `database-not-open`; that answer remains for a database the relay does not hold.
+- Tests: `mocha/unfollowed-databases.mjs`, `mocha/unfollowed-databases-relay.mjs`. Docs: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`.
+
 ## v0.12.1
 
 The relay names itself and its version when a peer identifies it (#121), so an app can show which version a relay runs.
