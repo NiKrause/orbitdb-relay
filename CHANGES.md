@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.2
+
+The relay can close a database that no connected app follows, after a quiet time (`RELAY_HELD_OPEN_QUIET_MS`) and above a cap (`RELAY_HELD_OPEN_MAX`). Off unless set: with neither variable a relay behaves as 0.12.1. A closed database stays on disk and is opened again when an app follows it.
 
 ### The relay can close a database nobody connected follows
 - Off unless set. `RELAY_HELD_OPEN_QUIET_MS` closes a held-open database once nobody connected has followed it, and it has not been used, for that long. `RELAY_HELD_OPEN_MAX` holds at most that many databases open; above it the least recently used one that may be closed goes first. With neither set, nothing is closed and no timer runs.
