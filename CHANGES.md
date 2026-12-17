@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+- `deploy/orbitdb-relay.env.example`, and so the Aleph image, sets `RELAY_HELD_OPEN_QUIET_MS=600000`: such a relay closes a database no connected app has followed or used for 10 minutes, and opens it again from disk when an app follows it. A relay set up from an older copy of the file is unchanged.
+
 ## v0.12.3
 
 Fixes to closing a database nobody connected follows (0.12.2), and much faster reopening (#125). Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set. Who enabled it on 0.12.2 should update.
