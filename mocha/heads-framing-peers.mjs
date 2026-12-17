@@ -26,6 +26,10 @@ import {
  *
  * Carol's node reads heads framed as well, as an app with deContact's patch of
  * @orbitdb/core does: the relay sends her its two heads in the same way.
+ *
+ * The same for a relay that already holds the database open, which a review
+ * on 8ed2151 (0.11.5, before the framing) found delivering neither head;
+ * without the framing that test fails the same way here.
  */
 
 const localOrbitDbDir = join(process.cwd(), 'orbitdb')
@@ -198,4 +202,62 @@ describe('heads of a log written by two peers before they met', function () {
       await closeRelayServiceNode(relay)
     }
   })
+
+  for (const identifyAsRelay of [false, true]) {
+  it(`reach a relay that holds the database open, on a stream the app dials${identifyAsRelay ? ' (identify as the relay CLI)' : ''}`, async () => {
+    const wsPort = 35001 + Math.floor(Math.random() * 1000)
+    const relay = await createRelayServiceNode({
+      storageDir: join(tempRoot, `relay-held-open-${identifyAsRelay}`),
+      wsPort,
+      tcpPort: wsPort - 1,
+      identifyAsRelay,
+    })
+    const service = relay.libp2p.services.orbitdbReplication.databaseService
+    const relayEntries = async (address) => {
+      const db = service.pinnedOpenDatabases.get(address)
+      return db != null ? (await db.all()).length : 0
+    }
+
+    let alice
+    let bob
+    try {
+      alice = await createClient(join(tempRoot, `alice-held-open-${identifyAsRelay}`))
+      bob = await createClient(join(tempRoot, `bob-held-open-${identifyAsRelay}`))
+
+      // Bob's book with one entry, held open by the relay.
+      bob.db = await bob.orbitdb.open(`held-open-two-heads-${identifyAsRelay}`, {
+        type: 'events',
+        AccessController: IPFSAccessController({ write: ['*'] }),
+      })
+      const address = bob.db.address
+      await bob.db.add({ from: 'Bob', n: 1 })
+      await bob.libp2p.dial(relay.relayAddr)
+      await waitFor(async () => (await relayEntries(address)) === 1, 45000)
+      await bob.libp2p.hangUp(relay.libp2p.peerId)
+      await waitFor(() => !peersOf(bob).has(relay.libp2p.peerId.toString()), 10000)
+
+      // Alice and Bob meet without the relay. Each writes after the entry
+      // both have, so each log ends in two heads.
+      await alice.libp2p.dial(bob.libp2p.getMultiaddrs()[0])
+      alice.db = await alice.orbitdb.open(address)
+      await waitFor(async () => (await alice.db.all()).length === 1, 60000)
+      await Promise.all([alice.db.add({ from: 'Alice' }), bob.db.add({ from: 'Bob', n: 2 })])
+      await waitFor(async () => (await alice.db.all()).length === 3 && (await bob.db.all()).length === 3, 60000)
+      assert.equal((await bob.db.log.heads()).length, 2, 'two heads: neither entry is after the other')
+      await stopClient(alice)
+      alice = null
+      await waitFor(() => peersOf(bob).size === 0, 10000)
+
+      // Bob comes back with both heads and writes nothing more.
+      await bob.libp2p.dial(relay.relayAddr)
+      await waitFor(async () => (await relayEntries(address)) === 3, 45000).catch(async (error) => {
+        throw new Error(`the relay holds ${await relayEntries(address)} of 3 entries: ${error.message}`)
+      })
+    } finally {
+      for (const client of [alice, bob]) {
+        if (client) await stopClient(client)
+      }
+      await closeRelayServiceNode(relay)
+    }
+  })}
 })
