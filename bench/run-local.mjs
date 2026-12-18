@@ -23,7 +23,7 @@
  */
 import { spawn, fork, execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, appendFile } from 'node:fs/promises'
-import { availableParallelism, tmpdir } from 'node:os'
+import { availableParallelism, cpus as cpuList, totalmem, tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -386,6 +386,7 @@ try {
   await record('run', {
     runId, scenario: args.scenario, appStack: args['app-stack'], cores, memoryMiB: Number(args['memory-mib']), steps, entries, entryBytes, quietMs, followPerApp: Number(args['follow-per-app']),
     generators: generatorCount, cpus, relayPeerId: relay.peerId, relayStartMs: relay.startMs, node: process.version,
+    cpuModel: cpuList()[0]?.model ?? null, cpuMHz: cpuList()[0]?.speed || null, machineMemoryMiB: Math.round(totalmem() / 2 ** 20),
   })
   console.log(`run ${runId}: relay ${relay.peerId} on CPUs ${relayCpus}, ${generatorCount} generators on ${generatorCpus}`)
   const target = { get pid() { return relay.pid }, http }

@@ -8,7 +8,7 @@ description: Measured cost of connected apps and of open and closed databases on
 
 These figures come from the benchmark in `bench/`. The relay is the one that ships (`dist/cli.js`); the apps are synthetic (`bench/lib/app.mjs`), with deContact's libp2p and Helia stack. Everything ran on one machine:
 
-- a container with 4 cores of the 2.3 GHz class and 16 GB;
+- a cloud container, a KVM virtual machine with 4 vCPUs (Intel Xeon @ 2.10 GHz, one thread a core) and 16 GB, with the relay and the apps talking over localhost;
 - Node 22;
 - the relay pinned to one core with `taskset`;
 - the generators of synthetic apps on the other three.
@@ -71,8 +71,10 @@ Followers came back for every book at once, 25 books to an app.
 | 1,000 books the running relay had closed | 12 s | 24 s | 990 |
 | 1,000 books after a restart, closing on | 21 min | 38 min | 990 |
 | 300 books after a restart, closing off | 6.3 min | 11.4 min | 299 |
+| 300 books after a restart, closing off, with the fix for #130 | 6.2 s | 9.4 s | 299 |
 
-- **After a restart, books open again at about 0.4 a second,** one by one through the sync queue, whether closing is on or not. The reopen queue, eight at a time, takes only the databases the running process closed itself: [#130](https://github.com/NiKrause/orbitdb-relay/issues/130).
+- **After a restart, books opened again at about 0.4 a second** until [#130](https://github.com/NiKrause/orbitdb-relay/issues/130) was fixed. They went one by one through the sync queue, whether closing was on or not; the reopen queue, eight at a time, took only the databases the running process had closed itself.
+- **With the fix (unreleased), a restarted relay opens them from disk through the reopen queue as well:** about 29 books a second, 70 times faster. The same 300 books took 9.4 s instead of 11.4 min to be 90 % open. Memory went up faster while they opened: a high-water mark of 355 MiB, against 302 MiB before the fix. Once all were open it was about the same (296 against 282 MiB). Measured 2026-12-18 with `--steps 100,300 --quiet-ms 0 --follow-per-app 25`; the 1,000-book run with closing on has not been repeated with the fix.
 - **The books that did not open:** 10 of 1,000 and 1 of 300. That is as many as the syncs that failed while their writers stayed connected; a failed sync is not retried while the writer stays connected and quiet: [#131](https://github.com/NiKrause/orbitdb-relay/issues/131).
 - **Not explained yet:** after the restart with closing on, 1 of 5 fresh readers had all entries of a book within 120 s. In the other runs all 5 had them.
 
@@ -96,18 +98,20 @@ The table assumes 10 % of people online at once, 50 contacts each and closing on
 
 | Placement | People | Relays × CU | Books per relay (open) | Memory | Open again after a restart | Credits a month |
 |---|---|---|---|---|---|---|
-| all | 1,000 | 1 × 1 | 1,000 (995) | 728 MiB | 43 min | 10.4 M |
-| all | 10,000 | none fits | 10,000 (9,954) | 5.4 GiB | 7 h | – |
-| 3 relays a book | 10,000 | 12 × 1 | 2,500 (2,488) | 1.5 GiB | 106 min | 125 M |
-| 3 relays a book | 100,000 | 56 × 2 | 5,357 (5,332) | 3.0 GiB | 3.8 h | 1.2 G |
-| 3 relays a book | 1,000,000 | 553 × 2 | 5,425 (5,400) | 3.0 GiB | 3.8 h | 11.5 G |
+| all | 1,000 | 1 × 1 | 1,000 (995) | 728 MiB | 0.6 min | 10.4 M |
+| all | 10,000 | none fits | 10,000 (9,954) | 5.4 GiB | 5.7 min | – |
+| 3 relays a book | 10,000 | 12 × 1 | 2,500 (2,488) | 1.5 GiB | 1.4 min | 125 M |
+| 3 relays a book | 100,000 | 56 × 2 | 5,357 (5,332) | 3.0 GiB | 3.1 min | 1.2 G |
+| 3 relays a book | 1,000,000 | 553 × 2 | 5,425 (5,400) | 3.0 GiB | 3.1 min | 11.5 G |
+
+The restart column uses the rate with the fix for #130 (29 books a second). Before it, at 0.4 a second, the same relays needed 43 min, 7 h, 106 min and 3.8 h.
 
 What it says:
 
 1. **"all" stops at a few thousand people.** With 10,000 people the memory would fit 4 CU. But each relay would hold about 9,950 books open: more open files than 65,536, and more books than the 8,192 an app hears of from one relay (deContact's `RELAY_BOOKS`). More relays add redundancy, not capacity.
 2. **k relays a book grows linearly.** A relay of 2 CU carries about 5,400 books; memory runs out first.
 3. **Closing does not help during the day.** With 10 % online and 50 contacts almost every book is followed. It helps at night and for people with few contacts.
-4. **Restarts are the operational risk until #130 is fixed.** A relay with 5,000 followed books needs hours until all of them are open again. At the speed of a running relay's reopen queue it would be about two minutes.
+4. **Restarts take minutes, not hours, with the fix for #130.** A relay with 5,000 followed books has them open again in about three minutes; before the fix it took about 3.8 hours. That rate comes from 300 books; whether it holds for thousands is still to be measured.
 5. **The shared discovery topic is the first limit.** If an app should take at most 20 records a second, about 100 open apps and 3 relays can share one topic: about 1,000 people at 10 % online. Beyond that apps have to publish there rarely or not at all (#117, stage 4).
 
 ## Running it yourself

@@ -45,8 +45,7 @@ export const COEFFICIENTS = {
   relayBaseMiB: { value: 200, source: 'deContact docs/relays.md, "What one relay carries": 185-201 MB with no book (orbitdb-relay 0.11.2)' },
   perOpenBookMiB: { value: 0.4, source: 'bench/run-local.mjs books (S2), 2026-12-18, 0.12.3, one core, books of 41 entries of 1.5 KB: 184 MiB with 1,000 books closed after a restart, 578 MiB with 990 of them open again and their 42 followers connected (0.40 MiB a book); without closing 376 MiB with 100 books open, 437 MiB with 300 (0.31 MiB a book). deContact docs/relays.md measured about 1 MB a book with 0.11.2. While books arrive the relay peaks higher (high-water mark 455 MiB with 1,000 books arriving 96 at a time)' },
   perClosedBookMiB: { value: 0.015, source: 'S2, 2026-12-18: 184 MiB with 1,000 closed books after a restart against 165-179 MiB with none. A running relay does not hand memory back: after closing 990 books it stayed at 644 MiB, so a relay is sized for its busiest hour' },
-  restartReopenPerSecond: { value: 0.39, source: 'S2, 2026-12-18: after a restart, 1,000 followed books: half open after 1,277 s, 90 % after 2,299 s, one by one through the sync queue (orbitdb-relay #130). Books closed by a running relay reopen at about 40 a second (90 % of 1,000 in 24 s)' },
-  runningReopenPerSecond: { value: 40, source: 'S2, 2026-12-18: books a running relay closed itself, 1,000 followed again at once: half open after 12 s, 90 % after 24 s (eight at a time beside the sync queue). What a restart would take if #130 is fixed that way' },
+  restartReopenPerSecond: { value: 29, source: 'S2, 2026-12-18, with the fix for orbitdb-relay #130: after a restart, 300 followed books: half open after 6.2 s, 90 % after 9.4 s, eight at a time beside the sync queue. Before the fix about 0.4 a second (1,000 books: 90 % after 2,299 s; 300 books: 90 % after 681 s)' },
   perBookDiskKiB: { value: 125, source: 'deContact docs/relays.md: about 125 KB per book without photos (950 KB with a photo on every card)' },
   perBookOpenFiles: { value: 8, source: 'deContact docs/relays.md: two LevelDB stores of four files; S2 2026-12-18: 8,060 open files with 990 books open, 44 with every book closed' },
   openFilesLimit: { value: 65536, source: 'the guide\'s Compose file; Aleph VMs not measured' },
@@ -93,7 +92,6 @@ export function relayLoad({ people, contacts, online, placement, relays, circuit
     cpuPercent: circuits ? 0 : openApps * c.perConnectedAppCpuPercent,
     // after a restart every book is closed; the followed ones are asked for at once
     resyncMinutes: openBooks / c.restartReopenPerSecond / 60,
-    resyncMinutesFixed: openBooks / c.runningReopenPerSecond / 60,
   }
 }
 
@@ -319,7 +317,7 @@ function main() {
   for (const r of rows) {
     const size = r.cu == null ? 'none fits (> 12 CU)' : `${fmt(r.relays)} × ${r.cu}`
     console.log(
-      `| ${r.placement} | ${r.contacts} | ${fmt(r.people)} | ${size} | ${fmt(r.books)} (${fmt(r.openBooks)}) | ${fmt(r.openApps)} | ${fmt(r.memoryMiB)} MiB | ${fmt(r.openFiles)} | ${fmt(r.resyncMinutes, 0)} min (${fmt(r.resyncMinutesFixed, 1)} with #130 fixed) | ${r.creditsPerMonth == null ? '–' : fmt(r.creditsPerMonth / 1e6, 1) + ' M'} | ${fmt(r.discoveryMessagesPerSecond)} (${fmt(r.discoveryKiBPerSecond)} KiB/s) | ${r.bounds.join('; ') || '–'} |`,
+      `| ${r.placement} | ${r.contacts} | ${fmt(r.people)} | ${size} | ${fmt(r.books)} (${fmt(r.openBooks)}) | ${fmt(r.openApps)} | ${fmt(r.memoryMiB)} MiB | ${fmt(r.openFiles)} | ${fmt(r.resyncMinutes, 1)} min | ${r.creditsPerMonth == null ? '–' : fmt(r.creditsPerMonth / 1e6, 1) + ' M'} | ${fmt(r.discoveryMessagesPerSecond)} (${fmt(r.discoveryKiBPerSecond)} KiB/s) | ${r.bounds.join('; ') || '–'} |`,
     )
   }
   console.log('\nBooks followed (held open with closing on), by people online at once and contacts:\n')

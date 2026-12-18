@@ -110,7 +110,8 @@ open again. Hence the reopen beside the queue.
 relay opens a followed one the same way, beside the queue (#130). This applies to a database the
 inventory records a sync of that was not empty, and whose manifest is in the local blockstore;
 any other database is left to the sync queue. Before, 1,000 databases took about 40 minutes
-after a restart, against 24 s to have 90 % of them open again while running
+after a restart, against 24 s to have 90 % of them open again while running; with the fix, 90 %
+of 300 were open again 9.4 s after a restart, where they had taken 11 minutes
 ([Scaling](./scaling.md#coming-back)). The test is `mocha/reopen-after-restart.mjs`.
 
 As a second way in, each look also reopens a closed database that has a follower but is not open,
