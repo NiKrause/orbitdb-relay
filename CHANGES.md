@@ -4,6 +4,11 @@
 
 - `deploy/orbitdb-relay.env.example`, and so the Aleph image, sets `RELAY_HELD_OPEN_QUIET_MS=600000`: such a relay closes a database no connected app has followed or used for 10 minutes, and opens it again from disk when an app follows it. A relay set up from an older copy of the file is unchanged.
 
+### Fixed: a released database closed the access-controller database of one held open
+- OrbitDB closes the database of an `orbitdb` or `orbitdb-deferred` access controller together with each database that reads it, and every reader shares one instance of it. When two databases shared one and the relay closed one of them at the end of a sync that found nothing, or after an on-demand heads exchange (`releaseOpenDatabase`), the controller database closed under the other one, which stayed open. From then on that database's controller received no grants: an entry from a writer allowed after the close was refused.
+- The relay now leaves such a controller database open (`closeReleasedDatabase`). A released database whose controller database another open database reads, is held open itself or is used by a running sync is closed without it; a released database that is itself the controller database of another open one is not closed, and goes with that one. The `orbitdb-deferred` controller has a `release()` that detaches its listeners from the shared database without closing it.
+- Test: `mocha/shared-access-controller-release.mjs` (fails without the fix: the relay refuses the allowed writer's entry).
+
 ## v0.12.3
 
 Fixes to closing a database nobody connected follows (0.12.2), and much faster reopening (#125). Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set. Who enabled it on 0.12.2 should update.

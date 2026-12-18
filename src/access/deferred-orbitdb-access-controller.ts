@@ -52,6 +52,13 @@ const DeferredOrbitDBAccessController =
     db.events.on('update', markAclActivity)
     db.events.on('join', markAclActivity)
 
+    // The access-controller database can be shared by several databases (one
+    // instance from `orbitdb.open`); this controller's listeners go with it.
+    const detach = () => {
+      db.events.off?.('update', markAclActivity)
+      db.events.off?.('join', markAclActivity)
+    }
+
     const capabilities = async () => {
       const currentCapabilities: Record<string, Set<string>> = {}
       for await (const entry of db.iterator()) {
@@ -129,7 +136,13 @@ const DeferredOrbitDBAccessController =
       get,
       grant,
       revoke,
-      close: async () => db.close(),
+      close: async () => {
+        detach()
+        await db.close()
+      },
+      // Let go of the shared access-controller database without closing it,
+      // for a reader that closes while another database still reads it.
+      release: async () => detach(),
       drop: async () => db.drop(),
       events: db.events,
     }

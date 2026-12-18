@@ -3872,6 +3872,12 @@ export class DatabaseService {
    * be joined against a closed log and lost. If the database is retained again
    * during that wait, the new holder closes it when it is done.
    *
+   * OrbitDB closes the database of an `orbitdb` or `orbitdb-deferred` access
+   * controller with the database that reads it, and every reader shares that
+   * one instance. The close goes through
+   * {@link DatabaseService.closeReleasedDatabase}, which does not close a
+   * controller database another open database still reads.
+   *
    * @param dbAddress - The address being released.
    * @param db - The database instance to close if this was the last reference.
    * @param ignoreStream - The releasing caller's own heads stream, which is not
@@ -3894,11 +3900,89 @@ export class DatabaseService {
           return;
         }
       }
-      await this.closeDatabaseSilently(db);
+      await this.closeReleasedDatabase(dbAddress, db);
       return;
     }
 
     this.databaseUseCounts.set(dbAddress, current - 1);
+  }
+
+  /**
+   * Close a database its last holder released, without closing an
+   * access-controller database that another open database still reads.
+   *
+   * OrbitDB hands every reader of an access-controller database the same
+   * instance and closes it with each of them (`access.close`), which the
+   * per-address use counts do not see. "Another open database" is any
+   * {@link DatabaseService.openDatabasesByAddress} has besides this one: held
+   * open, or open for a moment by a sync or an on-demand heads exchange.
+   *
+   *   - It is itself the access-controller database of another open
+   *     database: left open. That database's access controller reads this
+   *     very instance, and OrbitDB closes it when that database closes.
+   *   - Its access-controller database is read by another open database, is
+   *     held open itself, or is retained by a sync: the database is closed,
+   *     but not its access controller's database
+   *     ({@link DatabaseService.closeWithoutAccessController}). Whoever still
+   *     uses it closes it.
+   *   - Otherwise both are closed, as OrbitDB does.
+   *
+   * The close path for unfollowed databases closes a whole group
+   * ({@link DatabaseService.closeGroupOf}); this is the rule for the older
+   * one (the end of a sync that found nothing, and the on-demand heads
+   * handler).
+   *
+   * @param dbAddress - The released database.
+   * @param db - Its instance.
+   */
+  private async closeReleasedDatabase(dbAddress: string, db: any): Promise<void> {
+    const others = Array.from(this.openDatabasesByAddress())
+      .filter(([address, other]) => address !== dbAddress && other !== db)
+      .map(([, other]) => other);
+    const readByAnother = (address: string) =>
+      others.some((other) => this.accessControllerDatabaseOf(other) === address);
+    if (readByAnother(dbAddress)) return;
+    const acl = this.accessControllerDatabaseOf(db);
+    if (
+      acl != null &&
+      acl !== dbAddress &&
+      (readByAnother(acl) ||
+        this.pinnedOpenDatabases.has(acl) ||
+        this.databaseUseCounts.has(acl))
+    ) {
+      await this.closeWithoutAccessController(db);
+      return;
+    }
+    await this.closeDatabaseSilently(db);
+  }
+
+  /**
+   * Close a database and leave its access controller's database open.
+   *
+   * OrbitDB's `Database.close()` ends with `access.close()`; that call is
+   * replaced on this database's own access controller, which is closed with
+   * it and used by nothing else, by its `release()` when it has one (the
+   * `orbitdb-deferred` controller detaches its listeners from the shared
+   * database) and by nothing otherwise. A controller that cannot be changed
+   * leaves the database open rather than close what another one reads.
+   *
+   * @param db - The database to close.
+   */
+  private async closeWithoutAccessController(db: any): Promise<void> {
+    const access = db?.access;
+    if (access != null && typeof access.close === "function") {
+      const release =
+        typeof access.release === "function"
+          ? () => access.release()
+          : async () => {};
+      try {
+        access.close = release;
+      } catch {
+        // frozen: assignment throws in strict mode
+      }
+      if (access.close !== release) return;
+    }
+    await this.closeDatabaseSilently(db);
   }
 
   /**
