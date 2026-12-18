@@ -70,6 +70,7 @@
     "@ipshipyard/libp2p-auto-tls": "^2.0.2",
     "@le-space/aleph-bootstrap": "^0.13.0",
     "@le-space/orbitdb-access-controller-decontact": "^0.1.1",
+    "@le-space/orbitdb-identity-provider-nostr": "^0.1.1",
     "@le-space/orbitdb-identity-provider-webauthn-did": "^0.14.0",
     "@libp2p/autonat": "^3.0.24",
     "@libp2p/bootstrap": "^12.0.27",

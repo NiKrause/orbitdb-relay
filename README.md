@@ -170,6 +170,7 @@ The relay registers OrbitDB identity providers so it can verify oplog entries fr
 - `did` — `@orbitdb/identity-provider-did`
 - `webauthn` — worker WebAuthn + keystore (e.g. Ed25519 `did:key` via keystore)
 - `webauthn-varsig` — hardware varsig identities (verification uses embedded public key only; no passkey on the relay)
+- `nostr` — a key in a NIP-07 browser extension, `@le-space/orbitdb-identity-provider-nostr` (the extension signs one statement per session for a key the browser holds; the relay accepts a statement for any app and keeps the entries, each app accepts only its own)
 
 The relay uses `@le-space/orbitdb-identity-provider-webauthn-did` **`^0.14.0`** ([GHSA-7j39-c465-x35x](https://github.com/Le-Space/orbitdb-identity-provider-webauthn-did/security/advisories/GHSA-7j39-c465-x35x)). It verifies `webauthn` identities with a proof in the current format, which 0.14.0 creates and 0.13.0 and older cannot verify, and with a proof in the first format, which every identity made before carries. The relay keeps the provider's default (`acceptLegacyProofs` unset): first-format proofs are accepted, with one console notice per process, so existing history keeps verifying. Its identities are wrapped with the provider's `withoutStaleIdentityCache`, so another identity document of the same passkey (another session, a restore, a move from a first-format proof to a current one) verifies instead of being refused by OrbitDB's cache ([orbitdb/orbitdb#1258](https://github.com/orbitdb/orbitdb/issues/1258)).
 
