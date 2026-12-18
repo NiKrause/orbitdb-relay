@@ -22,7 +22,10 @@ Build first: `pnpm run build`.
 ```sh
 node bench/run-local.mjs --scenario connections --cores 1 --steps 25,50,100,200 --hold 60
 node bench/run-local.mjs --scenario books --cores 1 --steps 100,500,1000 --entries 20
+node bench/run-local.mjs --scenario books --cores 1 --steps 100,300,1000 --entries 41 --entry-bytes 1500 --quiet-ms 30000
 ```
+
+`--quiet-ms` turns on closing databases nobody connected follows (`RELAY_HELD_OPEN_QUIET_MS`). The books scenario then has followers come back for every book, all at once and `--follow-per-app` (25) books to an app, first while the books are closed and again after a restart, and measures how long until the relay holds them all open. Without `--quiet-ms` only the return after the restart is measured.
 
 The relay runs with the limits per client IP raised, because every synthetic app comes from 127.0.0.1. The limits for all clients together, `RELAY_MAX_CONNECTIONS` (1024) included, stay as they are. A relay on Aleph that synthetic apps load from a few generator hosts needs the same.
 

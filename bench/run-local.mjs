@@ -21,7 +21,7 @@
  *                holds. Each step reads `--read-sample` books with fresh apps;
  *                after the last step the relay restarts and is read again.
  */
-import { spawn, fork } from 'node:child_process'
+import { spawn, fork, execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, appendFile } from 'node:fs/promises'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -43,6 +43,9 @@ const { values: args } = parseArgs({
     'entry-bytes': { type: 'string', default: '1024' },
     hold: { type: 'string', default: '60' },
     'read-sample': { type: 'string', default: '5' },
+    'quiet-ms': { type: 'string', default: '' },
+    'follow-per-app': { type: 'string', default: '25' },
+    'return-timeout': { type: 'string', default: '3600' },
     parallel: { type: 'string', default: '8' },
     port: { type: 'string', default: '31090' },
     out: { type: 'string', default: join(here, 'results') },
@@ -58,6 +61,7 @@ const generatorCount = Number(args.generators || cpus - cores)
 const steps = args.steps.split(',').map(Number)
 const entries = Number(args.entries)
 const entryBytes = Number(args['entry-bytes'])
+const quietMs = Number(args['quiet-ms'] || 0)
 const port = Number(args.port)
 const http = `http://127.0.0.1:${port}`
 const relayWs = (peerId) => `/ip4/127.0.0.1/tcp/${port + 2}/ws/p2p/${peerId}`
@@ -93,6 +97,8 @@ async function startRelay() {
     RELAY_INBOUND_CONNECTION_THRESHOLD: '100000',
     RELAY_MAX_CONNECTIONS: process.env.RELAY_MAX_CONNECTIONS || '1024',
   }
+  // Closing databases nobody connected follows (0.12.2): off unless --quiet-ms.
+  if (args['quiet-ms']) env.RELAY_HELD_OPEN_QUIET_MS = args['quiet-ms']
   const heapMiB = Math.floor(Number(args['memory-mib']) * 0.75)
   const child = spawn(
     'taskset',
@@ -102,6 +108,7 @@ async function startRelay() {
   const logFile = join(args.out, `${runId}.relay.log`)
   child.stdout.on('data', (d) => appendFile(logFile, d).catch(() => {}))
   child.stderr.on('data', (d) => appendFile(logFile, d).catch(() => {}))
+  child.on('exit', (code, signal) => appendFile(logFile, `[bench] relay ${child.pid} exited: code ${code}, signal ${signal}\n`).catch(() => {}))
   const t0 = Date.now()
   let health = null
   while (Date.now() - t0 < 60000) {
@@ -116,10 +123,15 @@ async function startRelay() {
 }
 
 async function stopRelay() {
-  if (!relay || relay.child.exitCode != null) return
-  const exited = new Promise((resolve) => relay.child.once('exit', resolve))
-  relay.child.kill('SIGTERM')
-  await Promise.race([exited, delay(30000).then(() => relay.child.kill('SIGKILL'))])
+  // This relay's child, not whichever `relay` is current once the timer fires:
+  // a restart would otherwise kill the new relay 30 s after stopping the old.
+  const child = relay?.child
+  if (!child || child.exitCode != null || child.signalCode != null) return
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  child.kill('SIGTERM')
+  const timeout = new AbortController()
+  await Promise.race([exited, delay(30000, null, { signal: timeout.signal }).then(() => child.kill('SIGKILL'), () => {})])
+  timeout.abort()
   await exited
 }
 
@@ -190,9 +202,70 @@ async function holdAndMeasure(seconds) {
     openDatabases: last?.openDatabases,
     syncedDatabases: last?.syncedDatabases,
     failedSyncs: last?.failedSyncs,
-    diskMiB: round(last?.diskMiB, 2),
+    diskMiB: round(datastoreMiB(), 1),
     fds: last?.fds,
+    heldOpen: last?.heldOpen,
+    closedNow: last?.closedNow,
+    reopened: last?.reopened,
   }
+}
+
+/** The relay's datastore on disk (`du`): the storage tracker reports late or not at all. */
+function datastoreMiB() {
+  try {
+    return Number(execFileSync('du', ['-sk', join(root, 'relay')], { encoding: 'utf8' }).split('\t')[0]) / 1024
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Followers come back for `addresses`, all at once, `--follow-per-app` books
+ * to an app. How long until the relay holds every one of them open.
+ */
+async function returnOf(generators, addresses, label) {
+  const perApp = Number(args['follow-per-app'])
+  const heldOpenNow = async () => (await fetch(`${http}/pinning/stats`).then((r) => r.json()).catch(() => null))?.pins?.heldOpen ?? 0
+  // every book of the run is among `addresses`: the target is all of them open
+  const before = await heldOpenNow()
+  const target = addresses.length
+  const t0 = Date.now()
+  const shares = generators.map((_, i) => addresses.filter((_, j) => j % generators.length === i))
+  const following = Promise.all(generators.map((g, i) => g.call('follow', { addresses: shares[i], perApp, relay: relayWs(relay.peerId) }))).then((r) => r.flat())
+  const reached = {}
+  let open = before
+  let lastChange = Date.now()
+  while (Date.now() - t0 < Number(args['return-timeout']) * 1000) {
+    const now = await heldOpenNow()
+    if (now !== open) lastChange = Date.now()
+    open = now
+    // nothing opened for two minutes: what is left does not open
+    if (Date.now() - lastChange > 120000) break
+    for (const share of [0.5, 0.9, 1]) {
+      if (reached[share] == null && open >= Math.ceil(share * target)) reached[share] = Date.now() - t0
+    }
+    if (open >= target) break
+    await delay(500)
+  }
+  const followers = await following
+  const measured = await holdAndMeasure(10)
+  const step = {
+    step: label,
+    books: addresses.length,
+    followers: followers.length,
+    opened: followers.reduce((sum, f) => sum + (f.opened ?? 0), 0),
+    followerErrors: followers.filter((f) => f.error).length,
+    openMsP50: median(followers.map((f) => f.openMs)),
+    openMsMax: percentile(followers.map((f) => f.openMs), 100),
+    heldOpenBefore: before,
+    heldOpenAfter: open,
+    allOpenMs: reached[1] ?? null,
+    halfOpenMs: reached[0.5] ?? null,
+    ninetyOpenMs: reached[0.9] ?? null,
+    ...measured,
+  }
+  await Promise.all(generators.map((g) => g.call('offline')))
+  return step
 }
 
 function writeFigures(results) {
@@ -266,8 +339,10 @@ async function books(generators) {
     const batch = Math.max(generators.length * Number(args.parallel), 1) * 4
     while (held < target) {
       const count = Math.min(batch, target - held)
+      // A writer stays until the relay has its whole book, however long the
+      // sync queue is: one that left early would leave the relay half a book.
       const written = await spread(generators, count, 'online', {
-        relay: relayWs(relay.peerId), http, entries, entryBytes, parallel: Number(args.parallel), timeoutMs: 30000,
+        relay: relayWs(relay.peerId), http, entries, entryBytes, parallel: Number(args.parallel), timeoutMs: 300000,
       })
       await Promise.all(generators.map((g) => g.call('offline')))
       results.push(...written)
@@ -278,18 +353,28 @@ async function books(generators) {
       step: target,
       rampMs: Date.now() - t0,
       ...writeFigures(results),
-      ...(await holdAndMeasure(Math.min(Number(args.hold), 20))),
+      // with closing on, long enough for the books of the writers who left to close
+      ...(await holdAndMeasure(quietMs ? Math.max(Number(args.hold), quietMs / 1000 + 20) : Math.min(Number(args.hold), 20))),
       ...(await readCheck(generators, addresses)),
     }
     await record('step', step)
     console.log(JSON.stringify(step))
   }
-  // A restart with everything on disk.
+  const log = async (step) => {
+    await record('step', step)
+    console.log(JSON.stringify(step))
+  }
+  // With closing on, every book is closed by now: everybody comes back.
+  if (quietMs) {
+    await log(await returnOf(generators, addresses, 'return'))
+    await log({ step: 'closed-again', ...(await holdAndMeasure(quietMs / 1000 + 20)) })
+  }
+  // A restart with everything on disk, then everybody comes back.
   await stopRelay()
   await startRelay()
-  const restart = { step: 'restart', startMs: relay.startMs, ...(await holdAndMeasure(20)), ...(await readCheck(generators, addresses)) }
-  await record('step', restart)
-  console.log(JSON.stringify(restart))
+  await log({ step: 'restart', startMs: relay.startMs, ...(await holdAndMeasure(20)) })
+  await log(await returnOf(generators, addresses, 'return-after-restart'))
+  await log({ step: 'read-after-restart', ...(await readCheck(generators, addresses)) })
 }
 
 // ---------------------------------------------------------------------- run
@@ -299,7 +384,7 @@ let generators = []
 try {
   await startRelay()
   await record('run', {
-    runId, scenario: args.scenario, appStack: args['app-stack'], cores, memoryMiB: Number(args['memory-mib']), steps, entries, entryBytes,
+    runId, scenario: args.scenario, appStack: args['app-stack'], cores, memoryMiB: Number(args['memory-mib']), steps, entries, entryBytes, quietMs, followPerApp: Number(args['follow-per-app']),
     generators: generatorCount, cpus, relayPeerId: relay.peerId, relayStartMs: relay.startMs, node: process.version,
   })
   console.log(`run ${runId}: relay ${relay.peerId} on CPUs ${relayCpus}, ${generatorCount} generators on ${generatorCpus}`)

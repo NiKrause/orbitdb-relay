@@ -44,6 +44,8 @@ export async function sampleRelay({ pid, http }, previous = null) {
     connections: health?.connections?.active ?? null,
     openDatabases: stats?.pins?.openDatabases ?? null,
     heldOpen: stats?.pins?.heldOpen ?? null,
+    closedNow: stats?.heldOpen?.closedNow ?? null,
+    reopened: stats?.heldOpen?.reopened ?? null,
     syncedDatabases: stats?.totalPinned ?? null,
     syncOperations: stats?.syncOperations ?? null,
     failedSyncs: stats?.failedSyncs ?? null,

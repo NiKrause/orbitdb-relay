@@ -9,6 +9,16 @@
  *   node bench/model.mjs --placement 3            # each book on 3 relays
  *   node bench/model.mjs --coefficients my.json   # override any coefficient
  *   node bench/model.mjs --from-results a.jsonl,b.jsonl  # fit to measured runs
+ *   node bench/model.mjs --closing off            # a relay that holds every book open
+ *
+ * Closing (orbitdb-relay 0.12.2, on in the Aleph image since #128): a relay
+ * closes a book nobody connected follows. A book is followed while its owner
+ * or one of its contacts has the app open, since an app holds its own book
+ * and its contacts' books open. With people online at random that is
+ * 1 - (1 - online)^(contacts + 1) of the books: 99.5 % with 10 % online and
+ * 50 contacts, 40 % with 1 % online. Closing lowers open files and the
+ * subscriptions a relay names, not reliably its resident memory, which does
+ * not go back after a peak: size for the busiest hour (`--online`).
  *
  * Placement:
  *
@@ -33,9 +43,12 @@ import { parseArgs } from 'node:util'
 /** Every coefficient with where it comes from. Override with --coefficients <json>. */
 export const COEFFICIENTS = {
   relayBaseMiB: { value: 200, source: 'deContact docs/relays.md, "What one relay carries": 185-201 MB with no book (orbitdb-relay 0.11.2)' },
-  perBookMiB: { value: 1, source: 'deContact docs/relays.md: about 1 MB per book held (100-1,000 books, 20 contacts each)' },
+  perOpenBookMiB: { value: 0.4, source: 'bench/run-local.mjs books (S2), 2026-12-18, 0.12.3, one core, books of 41 entries of 1.5 KB: 184 MiB with 1,000 books closed after a restart, 578 MiB with 990 of them open again and their 42 followers connected (0.40 MiB a book); without closing 376 MiB with 100 books open, 437 MiB with 300 (0.31 MiB a book). deContact docs/relays.md measured about 1 MB a book with 0.11.2. While books arrive the relay peaks higher (high-water mark 455 MiB with 1,000 books arriving 96 at a time)' },
+  perClosedBookMiB: { value: 0.015, source: 'S2, 2026-12-18: 184 MiB with 1,000 closed books after a restart against 165-179 MiB with none. A running relay does not hand memory back: after closing 990 books it stayed at 644 MiB, so a relay is sized for its busiest hour' },
+  restartReopenPerSecond: { value: 0.39, source: 'S2, 2026-12-18: after a restart, 1,000 followed books: half open after 1,277 s, 90 % after 2,299 s, one by one through the sync queue (orbitdb-relay #130). Books closed by a running relay reopen at about 40 a second (90 % of 1,000 in 24 s)' },
+  runningReopenPerSecond: { value: 40, source: 'S2, 2026-12-18: books a running relay closed itself, 1,000 followed again at once: half open after 12 s, 90 % after 24 s (eight at a time beside the sync queue). What a restart would take if #130 is fixed that way' },
   perBookDiskKiB: { value: 125, source: 'deContact docs/relays.md: about 125 KB per book without photos (950 KB with a photo on every card)' },
-  perBookOpenFiles: { value: 8, source: 'deContact docs/relays.md: two LevelDB stores of four files' },
+  perBookOpenFiles: { value: 8, source: 'deContact docs/relays.md: two LevelDB stores of four files; S2 2026-12-18: 8,060 open files with 990 books open, 44 with every book closed' },
   openFilesLimit: { value: 65536, source: 'the guide\'s Compose file; Aleph VMs not measured' },
   perConnectedAppMiB: { value: 1.25, source: 'bench/run-local.mjs connections, 2026-12-15, one core, three runs (one on 0.12.0) fitted with --from-results: relay RSS 206-213 MiB with 25, 247-273 with 50, 367-375 with 100, 394-427 with 150, 408-430 with 200 apps connected to it alone. Each app brought a book of one entry, so this holds the book too: an upper bound for the connection' },
   perConnectedAppCpuPercent: { value: 0.145, source: 'the same runs, one core of 4 (container, 2.3 GHz class): 3.5 % with 25, 5-8 % with 50, 12-15 % with 100, 21-24 % with 150, 25-30 % with 200 apps at rest; 75-92 % while books came in' },
@@ -59,25 +72,34 @@ const HOURS_PER_MONTH = 730
  * The load of one relay.
  * @param {object} input { people, contacts, online, placement ('all' | k), relays, circuits }
  */
-export function relayLoad({ people, contacts, online, placement, relays, circuits }, c = values(COEFFICIENTS)) {
+export function relayLoad({ people, contacts, online, placement, relays, circuits, closing = true }, c = values(COEFFICIENTS)) {
   const share = placement === 'all' ? 1 : Math.min(1, placement / relays)
   const books = people * share
+  const openBooks = books * openShare({ online, contacts, closing })
   const openApps = people * online * share
   const appMiB = circuits ? c.perOpenAppWithCircuitsMiB : c.perConnectedAppMiB
   // Every open app holds its own book and its contacts' books open, and the
   // relay keeps the subscriptions of each connected app.
   const subscriptionsMiB = (openApps * (contacts + 1) * c.topicEntryBytes) / 2 ** 20
-  const memoryMiB = c.relayBaseMiB + books * c.perBookMiB + openApps * appMiB + subscriptionsMiB
+  const memoryMiB =
+    c.relayBaseMiB + openBooks * c.perOpenBookMiB + (books - openBooks) * c.perClosedBookMiB + openApps * appMiB + subscriptionsMiB
   return {
     books: Math.round(books),
+    openBooks: Math.round(openBooks),
     openApps: Math.round(openApps),
     memoryMiB: Math.round(memoryMiB),
     diskGiB: (books * c.perBookDiskKiB) / 2 ** 20,
-    openFiles: Math.round(books * c.perBookOpenFiles),
+    openFiles: Math.round(openBooks * c.perBookOpenFiles),
     cpuPercent: circuits ? 0 : openApps * c.perConnectedAppCpuPercent,
-    // after a restart, every open app subscribes again at once
-    resyncMinutes: (Math.min(books, openApps * (contacts + 1)) / c.syncsPerSecond) / 60,
+    // after a restart every book is closed; the followed ones are asked for at once
+    resyncMinutes: openBooks / c.restartReopenPerSecond / 60,
+    resyncMinutesFixed: openBooks / c.runningReopenPerSecond / 60,
   }
+}
+
+/** The share of a relay's books it holds open: the followed ones with closing, else all. */
+export function openShare({ online, contacts, closing = true }) {
+  return closing ? 1 - (1 - online) ** (contacts + 1) : 1
 }
 
 /** The smallest compute-unit size (1, 2, 4, 6, 8, 12) that carries a load, or null. */
@@ -85,7 +107,7 @@ export function sizeFor(load, c = values(COEFFICIENTS)) {
   for (const cu of [1, 2, 4, 6, 8, 12]) {
     const memoryOk = load.memoryMiB <= cu * c.cuMemoryMiB * c.memoryHeadroom
     const diskOk = load.diskGiB <= cu * c.cuDiskGiB * 0.8 && load.cpuPercent <= cu * c.cpuBudgetPercent
-    if (memoryOk && diskOk && load.openFiles <= c.openFilesLimit) return cu
+    if (memoryOk && diskOk && load.openFiles <= c.openFilesLimit && load.openBooks <= c.appBooksPerRelay) return cu
   }
   return null
 }
@@ -94,19 +116,22 @@ export function sizeFor(load, c = values(COEFFICIENTS)) {
  * Placement k: the fewest relays of `cu` units that carry everything, from
  * what one relay of that size can hold. Null where not even one book fits.
  */
-export function relaysNeeded({ people, contacts, online, placement, circuits }, cu, c = values(COEFFICIENTS)) {
+export function relaysNeeded({ people, contacts, online, placement, circuits, closing = true }, cu, c = values(COEFFICIENTS)) {
   const appMiB = circuits ? c.perOpenAppWithCircuitsMiB : c.perConnectedAppMiB
-  const perBookMiB = c.perBookMiB + online * (appMiB + ((contacts + 1) * c.topicEntryBytes) / 2 ** 20)
+  const open = openShare({ online, contacts, closing })
+  const perBookMiB =
+    open * c.perOpenBookMiB + (1 - open) * c.perClosedBookMiB + online * (appMiB + ((contacts + 1) * c.topicEntryBytes) / 2 ** 20)
   const byMemory = (cu * c.cuMemoryMiB * c.memoryHeadroom - c.relayBaseMiB) / perBookMiB
   const byDisk = (cu * c.cuDiskGiB * 0.8 * 2 ** 20) / c.perBookDiskKiB
-  const byFiles = c.openFilesLimit / c.perBookOpenFiles
+  const byFiles = c.openFilesLimit / c.perBookOpenFiles / open
+  // an app hears of at most appBooksPerRelay of the books a relay holds open
+  const byBound = c.appBooksPerRelay / open
   // CPU: the open apps on a relay are the books on it times the share online
   const byCpu = online > 0 && !circuits ? (cu * c.cpuBudgetPercent) / c.perConnectedAppCpuPercent / online : Infinity
-  const booksPerRelay = Math.floor(Math.min(byMemory, byDisk, byFiles, byCpu))
+  const booksPerRelay = Math.floor(Math.min(byMemory, byDisk, byFiles, byBound, byCpu))
   if (booksPerRelay < 1) return null
   return Math.max(placement, Math.ceil((people * placement) / booksPerRelay))
 }
-
 
 /** Placement k: the size with the fewest credits a month, and its relay count. */
 export function cheapest(input, c = values(COEFFICIENTS)) {
@@ -141,15 +166,15 @@ export function discoveryLoad({ people, online, relays }, c = values(COEFFICIENT
 }
 
 /** Where a bound of gossipsub or of the app is crossed. */
-export function bounds({ people, contacts, placement, relays }, c = values(COEFFICIENTS)) {
+export function bounds({ people, contacts, online, placement, relays, closing = true }, c = values(COEFFICIENTS)) {
   const notes = []
   const booksPerAppTopicBytes = Math.floor(c.gossipsubTopicBytesPerPeer / c.topicEntryBytes)
   if (contacts + 1 > booksPerAppTopicBytes) {
     notes.push(`an app with ${contacts + 1} books open is past the ${booksPerAppTopicBytes} subscriptions a relay keeps of one peer`)
   }
-  const booksOnRelay = placement === 'all' ? people : (people * placement) / relays
-  if (booksOnRelay > c.appBooksPerRelay) {
-    notes.push(`a relay with ${Math.round(booksOnRelay)} books names more than the ${c.appBooksPerRelay} an app hears of`)
+  const openOnRelay = (placement === 'all' ? people : (people * placement) / relays) * openShare({ online, contacts, closing })
+  if (openOnRelay > c.appBooksPerRelay) {
+    notes.push(`a relay with ${Math.round(openOnRelay)} books open names more than the ${c.appBooksPerRelay} an app hears of`)
   }
   return notes
 }
@@ -202,6 +227,7 @@ function main() {
       online: { type: 'string', default: '0.1' },
       placement: { type: 'string', default: 'all,3' },
       circuits: { type: 'boolean', default: false },
+      closing: { type: 'string', default: 'on' },
       coefficients: { type: 'string' },
       json: { type: 'boolean', default: false },
       'discovery-budget': { type: 'string', default: '20' },
@@ -217,7 +243,8 @@ function main() {
   --online <share>        share of people with the app open at once (0.1)
   --placement <all,k>     all: every book on every relay (deContact today); k: each book on k relays (all,3)
   --circuits              open apps dial each other through the relay
-  --coefficients <json>   override coefficients: { "perBookMiB": 1.2, ... }
+  --closing <on|off>      the relay closes books nobody connected follows (on, as the Aleph image)
+  --coefficients <json>   override coefficients: { "perOpenBookMiB": 1.2, ... }
   --from-results <jsonl>  fit the cost per connected app to bench/run-local.mjs connections runs (comma-separated)
   --discovery-budget <n>  discovery records a second an app should take at most (20)
   --json                  rows and coefficients as JSON`)
@@ -244,7 +271,7 @@ function main() {
     const placement = placementText === 'all' ? 'all' : Number(placementText)
     for (const contacts of args.contacts.split(',').map(Number)) {
       for (const people of args.people.split(',').map(Number)) {
-        const input = { people, contacts, online, placement, circuits: args.circuits }
+        const input = { people, contacts, online, placement, circuits: args.circuits, closing: args.closing !== 'off' }
         let relays = 1
         let cu = null
         if (placement === 'all') {
@@ -280,15 +307,27 @@ function main() {
   if (args.circuits) {
     console.log('Linear in the open apps, as measured with 25 and 50; an app that dials every other one it hears of makes the circuits grow with their square.')
   }
+  console.log(
+    args.closing === 'off'
+      ? 'Closing off: a relay holds every book open.'
+      : `Closing on: a relay holds open the books followed, ${fmt(100 * openShare({ online, contacts: 50 }), 1)} % with 50 contacts, ${fmt(100 * openShare({ online, contacts: 200 }), 1)} % with 200.`,
+  )
   console.log('Placement "all": every relay holds everything (one relay shown; more add redundancy, not capacity).')
   console.log('Placement k: each book on k relays; the relay size with the fewest credits a month.\n')
-  console.log('| Placement | Contacts | People | Relays × CU | Books per relay | Open apps per relay | Memory per relay | Open files | Resync after restart | Credits a month | Discovery msgs/s per app | Bounds crossed |')
+  console.log('| Placement | Contacts | People | Relays × CU | Books per relay (open) | Open apps per relay | Memory per relay | Open files | Reopen after restart | Credits a month | Discovery msgs/s per app | Bounds crossed |')
   console.log('|---|---|---|---|---|---|---|---|---|---|---|---|')
   for (const r of rows) {
     const size = r.cu == null ? 'none fits (> 12 CU)' : `${fmt(r.relays)} × ${r.cu}`
     console.log(
-      `| ${r.placement} | ${r.contacts} | ${fmt(r.people)} | ${size} | ${fmt(r.books)} | ${fmt(r.openApps)} | ${fmt(r.memoryMiB)} MiB | ${fmt(r.openFiles)} | ${fmt(r.resyncMinutes, 1)} min | ${r.creditsPerMonth == null ? '–' : fmt(r.creditsPerMonth / 1e6, 1) + ' M'} | ${fmt(r.discoveryMessagesPerSecond)} (${fmt(r.discoveryKiBPerSecond)} KiB/s) | ${r.bounds.join('; ') || '–'} |`,
+      `| ${r.placement} | ${r.contacts} | ${fmt(r.people)} | ${size} | ${fmt(r.books)} (${fmt(r.openBooks)}) | ${fmt(r.openApps)} | ${fmt(r.memoryMiB)} MiB | ${fmt(r.openFiles)} | ${fmt(r.resyncMinutes, 0)} min (${fmt(r.resyncMinutesFixed, 1)} with #130 fixed) | ${r.creditsPerMonth == null ? '–' : fmt(r.creditsPerMonth / 1e6, 1) + ' M'} | ${fmt(r.discoveryMessagesPerSecond)} (${fmt(r.discoveryKiBPerSecond)} KiB/s) | ${r.bounds.join('; ') || '–'} |`,
     )
+  }
+  console.log('\nBooks followed (held open with closing on), by people online at once and contacts:\n')
+  const shares = [0.01, 0.02, 0.05, 0.1, 0.2]
+  console.log(`| Contacts | ${shares.map((o) => `${o * 100} % online`).join(' | ')} |`)
+  console.log(`|---|${shares.map(() => '---').join('|')}|`)
+  for (const contacts of [10, 20, 50, 200]) {
+    console.log(`| ${contacts} | ${shares.map((o) => `${fmt(100 * openShare({ online: o, contacts }), 1)} %`).join(' | ')} |`)
   }
   const budget = Number(args['discovery-budget'])
   const ceiling = discoveryCeiling(budget, 3, c)
