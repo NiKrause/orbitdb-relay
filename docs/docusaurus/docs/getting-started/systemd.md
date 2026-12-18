@@ -43,8 +43,8 @@ The [AutoTLS example](https://github.com/libp2p/js-libp2p-example-auto-tls) expe
 1. A **publicly dialable** socket (or `appendAnnounce` when you know your public IP/ports).
 2. **TCP and/or WebSocket** listeners with **Noise** + **Yamux**.
 3. **Identify** (and usually **identify push**) plus **keychain** for persistent ACME/account keys.
-4. **`autoTLS()`** — on servers, **`autoConfirmAddress: true`** matches the example's "auto-confirm"
-   path so addresses are trusted without waiting on extra AutoNAT rounds.
+4. **`autoTLS()`** — on a node with a public address, **`autoConfirmAddress: true`** matches the
+   example's "auto-confirm" path so addresses are trusted without waiting on extra AutoNAT rounds.
 
 `orbitdb-relay` already wires **TCP**, **WebSockets**, **WebRTC**, **noise**, **yamux**,
 **identify** / **identifyPush**, **keychain**, **autoNAT**, **amino DHT** (`/ipfs/kad/1.0.0`), and
@@ -72,7 +72,7 @@ apt-get install -y nodejs
 
 ## Quick install (script)
 
-As **root** on the server, after copying this repository (or at least `deploy/`):
+As **root** on the node, after copying this repository (or at least `deploy/`):
 
 ```bash
 bash deploy/install-on-server.sh
