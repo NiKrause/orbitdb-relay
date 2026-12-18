@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A restarted relay opens the databases on its disk as fast as the ones it closed itself** (#130). After a start every database is closed. A database the inventory records a sync of that was not empty, with its manifest in the local blockstore, is now opened from disk when an app follows it, eight at a time beside the sync queue, and its heads are published; until now it went through the sync queue, two at a time and about 2.5 s each. 1,000 followed databases took about 40 minutes after a restart (`bench/run-local.mjs --scenario books`); 40 now take a few seconds where they took 97 s (`mocha/reopen-after-restart.mjs`). With closing off as well. Such a database is also named by `/pinning/databases?address=` again as soon as it is open, from a snapshot of what is on disk.
 - `deploy/orbitdb-relay.env.example`, and so the Aleph image, sets `RELAY_HELD_OPEN_QUIET_MS=600000`: such a relay closes a database no connected app has followed or used for 10 minutes, and opens it again from disk when an app follows it. A relay set up from an older copy of the file is unchanged.
 
 ## v0.12.3

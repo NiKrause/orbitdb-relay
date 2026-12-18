@@ -747,6 +747,12 @@ export class DatabaseService {
     ) {
       return true;
     }
+    return await this.hasLocalManifest(dbAddress);
+  }
+
+  /** Whether the database's manifest is in the local blockstore, asked without the network. */
+  private async hasLocalManifest(dbAddress: string): Promise<boolean> {
+    if (!dbAddress?.startsWith(ORBITDB_PREFIX)) return false;
     const blockstore = this.localBlockstore;
     if (blockstore == null) return false;
     try {
@@ -823,6 +829,26 @@ export class DatabaseService {
   /** Whether the relay closed this database for want of a follower and has not opened it since. */
   wasClosedUnfollowed(dbAddress: string): boolean {
     return this.closedUnfollowed.has(dbAddress);
+  }
+
+  /**
+   * Whether this database can be opened straight from disk, without a sync:
+   * the relay closed it for want of a follower, or it is on disk from before
+   * this process started and not open. After a restart every database is in
+   * the second state; until #130 those went through the sync queue, two at a
+   * time, about 2.5 s each.
+   *
+   * On disk means the inventory has a record of a sync of it that was not
+   * empty: an entry count above 0, or none at all (a sync of an update burst
+   * does not count; one that found the database empty records 0).
+   * {@link reopenClosedDatabase} also wants its manifest in the local
+   * blockstore.
+   */
+  canReopenFromDisk(dbAddress: string): boolean {
+    if (this.closedUnfollowed.has(dbAddress)) return true;
+    if (this.pinnedOpenDatabases.has(dbAddress)) return false;
+    const record = this.inventory?.getDatabase(dbAddress);
+    return record != null && record.entryCount !== 0;
   }
 
   /** The databases closed for want of a follower and not opened since. */
@@ -1166,8 +1192,9 @@ export class DatabaseService {
   }
 
   /**
-   * Open again, from disk, a database closed for want of a follower, and hold
-   * it open: OrbitDB subscribes to its topic and exchanges heads with the
+   * Open again, from disk, a database closed for want of a follower or held
+   * on disk from before this process started ({@link canReopenFromDisk}),
+   * and hold it open: OrbitDB subscribes to its topic and exchanges heads with the
    * peers subscribed to it, and new entries are handled by the update
    * watcher. Its access-controller database, if it is an OrbitDB database,
    * is opened and held open first. Nothing is fetched or waited for beyond
@@ -1183,7 +1210,12 @@ export class DatabaseService {
   async reopenClosedDatabase(dbAddress: string): Promise<boolean> {
     if (this.isShuttingDown) return false;
     if (this.pinnedOpenDatabases.has(dbAddress)) return true;
-    if (!this.closedUnfollowed.has(dbAddress)) return false;
+    if (!this.canReopenFromDisk(dbAddress)) return false;
+    // From before this process started: only if opening needs nothing from
+    // the network, else a reopen slot would wait for it. A sync tries then.
+    if (!this.closedUnfollowed.has(dbAddress) && !(await this.hasLocalManifest(dbAddress))) {
+      return false;
+    }
     const accessController = await this.accessControllerDatabaseFor(dbAddress);
     if (accessController === undefined) return false;
     const busy = [dbAddress, ...(accessController ? [accessController] : [])];
@@ -1197,9 +1229,23 @@ export class DatabaseService {
       db = await this.retainOpenDatabase(dbAddress);
       if (this.isShuttingDown) return false;
       if (!this.pinnedOpenDatabases.has(dbAddress)) {
+        const held = db;
         this.holdOpen(dbAddress, db);
         this.watchDatabaseUpdates(dbAddress, db);
         db = null;
+        // Opened from disk after a restart: no sync has recorded it in this
+        // process, so `/pinning/databases?address=` would not name it. The
+        // local snapshot is what a sync of it would record.
+        if (!this.pinnedDatabasesByAddress.has(dbAddress)) {
+          try {
+            this.recordSyncProof(
+              dbAddress,
+              await this.snapshotLocalStateAfterSync(held, { updates: [], didReceiveUpdate: false }),
+            );
+          } catch {
+            // held open all the same; the next sync records it
+          }
+        }
       }
       if (aclDb && accessController && !this.pinnedOpenDatabases.has(accessController)) {
         this.holdOpen(accessController, aclDb);

@@ -106,6 +106,13 @@ that comes back with nothing new sends none, so reopening through the sync queue
 per database: 1,000 databases coming back at once would have taken about 40 minutes to be held
 open again. Hence the reopen beside the queue.
 
+**After a restart** every database is closed, whether these settings are on or not, and the
+relay opens a followed one the same way, beside the queue (#130). This applies to a database the
+inventory records a sync of that was not empty, and whose manifest is in the local blockstore;
+any other database is left to the sync queue. Before, 1,000 databases took about 40 minutes
+after a restart, against 24 s to have 90 % of them open again while running
+([Scaling](./scaling.md#coming-back)). The test is `mocha/reopen-after-restart.mjs`.
+
 As a second way in, each look also reopens a closed database that has a follower but is not open,
 for example because the subscription was missed or its reopen failed. One that does not open is
 tried again after a second, then two, four and so on, up to five minutes, for as long as it is

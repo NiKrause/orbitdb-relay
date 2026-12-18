@@ -794,12 +794,12 @@ export function setupOrbitdbReplicationHandlers(
 
   const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
     if (!topic?.startsWith("/orbitdb/")) return;
-    // A database closed for want of a follower is opened from disk, as after
-    // a restart, and its heads are published once it is: its follower
-    // subscribed before it was open here.
+    // A database closed for want of a follower, or on disk from before a
+    // restart, is opened from disk and its heads are published once it is:
+    // its follower subscribed before it was open here. With closing off as
+    // well: after a restart every database is closed (#130).
     if (
-      heldOpen != null &&
-      databaseService.wasClosedUnfollowed(topic) &&
+      databaseService.canReopenFromDisk?.(topic) === true &&
       !databaseService.isHeldOpen(topic)
     ) {
       scheduleReopen(topic);
