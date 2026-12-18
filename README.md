@@ -25,7 +25,7 @@ It covers, among others:
 
 - **Overview** — what orbitdb-relay is and when you need it.
 - **Getting Started** — Quickstart (CLI), Docker Compose, systemd.
-- **Concepts** — Architecture, Sync & the #1255 workaround, Media pinning flow, Peer recovery, Threat model.
+- **Concepts** — Architecture, Sync & the #1255 workaround, Media pinning flow, Peer recovery, Peer relays, Closing databases nobody follows, [Scaling: what one relay carries](docs/docusaurus/docs/concepts/scaling.md) (measured), Threat model.
 - **Guides** — Access controllers, Identity providers, Using as a library, libp2p integration.
 - **Reference** — HTTP API, CLI, Environment variables, Version compatibility, Ports.
 

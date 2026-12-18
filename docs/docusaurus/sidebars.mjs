@@ -20,6 +20,7 @@ const sidebars = {
         'concepts/peer-recovery',
         'concepts/peer-relays',
         'concepts/closing-unfollowed-databases',
+        'concepts/scaling',
         'concepts/threat-model'
       ]
     },
