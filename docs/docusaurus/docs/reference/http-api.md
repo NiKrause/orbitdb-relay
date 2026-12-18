@@ -268,6 +268,14 @@ measurement:
 | `relay_storage_snapshot_timestamp_seconds` | — | when the snapshot was taken; alert on `time() - this` |
 | `relay_storage_measure_duration_seconds` | — | what the last measurement cost |
 
+Held-open databases (see [Closing databases nobody follows](../concepts/closing-unfollowed-databases.md)):
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `relay_held_open_databases` | — | databases held open now, read on the scrape (`relay_pins_total{class="heldOpen"}` is the same number from the cached snapshot) |
+| `relay_held_open_closed_total` | `reason` (`quiet`, `cap`) | databases closed because nobody connected follows them; appears with the first close |
+| `relay_held_open_reopened_total` | — | databases opened again after such a close; appears with the first reopen |
+
 Host gauges, read from the kernel on each scrape (the machine, not the relay process — that is
 `process_resident_memory_bytes`):
 
@@ -345,6 +353,7 @@ curl -sS "$BASE/pinning/stats"
     "disk": { "path": "/data/relay", "totalBytes": 42139451392, "freeBytes": 19283968000, "availableBytes": 17398595584, "usedBytes": 22855483392 },
     "pins": { "heliaPinned": 4213, "heliaError": null }
   },
+  "heldOpen": { "open": 2, "closedNow": 0, "closedQuiet": 0, "closedCap": 0, "reopened": 0 },
   "peerRelays": { "connected": 3, "named": 1, "max": 8, "candidates": 12, "sighted": 5, "backedOff": 2, "recognised": 4, "listReadAt": "2026-04-03T11:50:00.000Z" },
   "syncQueue": {
     "waiting": 0,
@@ -357,6 +366,12 @@ curl -sS "$BASE/pinning/stats"
   "timestamp": "2026-04-03T12:00:00.000Z"
 }
 ```
+
+**`heldOpen`** is about the databases the relay closes because nobody connected follows them
+(`RELAY_HELD_OPEN_QUIET_MS`, `RELAY_HELD_OPEN_MAX`; see
+[Closing databases nobody follows](../concepts/closing-unfollowed-databases.md)): `open` now,
+`closedNow` closed and on disk, `closedQuiet` / `closedCap` closes since the relay started, and
+`reopened`. With neither variable set only `open` is ever above zero.
 
 **`peerRelays`** counts the other relays this relay is connected to (`connected`, `named`, `max`,
 `candidates`, `sighted`, `backedOff`, `recognised`, `listReadAt`). Counts only: no addresses, no peer ids and

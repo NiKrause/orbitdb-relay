@@ -91,8 +91,19 @@ databases and what raising them costs is in
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` | gossipsub's (`5000`) | `decodeRpcLimits.maxSubscriptions`: subscriptions one pubsub message may carry. A message with more is not read at all. |
+| `RELAY_PUBSUB_MAX_SUBSCRIPTIONS` | gossipsub's (`5000`) | `decodeRpcLimits.maxSubscriptions`: subscriptions one pubsub message may carry. A message with more is not read at all. With `RELAY_HELD_OPEN_*` set, a peer whose subscriptions were not read keeps every database open while it is connected. |
 | `RELAY_PUBSUB_MAX_TOPIC_BYTES_PER_PEER` | gossipsub's (`1048576`) | `maxTopicBytesPerPeer`: memory for the topics of one connected peer, 1,083 bytes for each OrbitDB database, so 968 databases by default. Needs gossipsub 17 or later; with gossipsub 16, which this package installs, there is no such bound and the variable has no effect. |
+
+## Held-open databases
+
+Read in `src/config/held-open-env.ts`. Both are off until set: with neither, the relay never closes
+a database it holds open. What "follows" means, what stays on disk and how a database is opened
+again is in [Closing databases nobody follows](../concepts/closing-unfollowed-databases.md).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RELAY_HELD_OPEN_QUIET_MS` | *(unset: off)* | Close a held-open database once nobody connected has followed it, and it has not been used, for this many milliseconds. Closed is not deleted: entries, inventory record and media pins stay, and the database is opened again when a connected app follows it. Digits only, above zero; `0` or empty is off, any other value is reported on stderr and off. |
+| `RELAY_HELD_OPEN_MAX` | *(unset: off)* | Hold at most this many databases open. Above it, the least recently used database that nobody connected follows is closed first. A followed database is never closed, so the number can be exceeded. Digits only, above zero; `0` or empty is off, any other value is reported on stderr and off. |
 
 ## Storage
 

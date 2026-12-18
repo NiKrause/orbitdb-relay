@@ -102,3 +102,7 @@ export {
   guardUnhandledRejections,
   unhandledRejectionModeFromEnv,
 } from './services/unhandled-rejection-guard.js'
+export type { HeldOpenLimits } from './config/held-open-env.js'
+export { HELD_OPEN_MAX_ENV, HELD_OPEN_QUIET_ENV, heldOpenLimitsFromEnv } from './config/held-open-env.js'
+export type { CloseChoice, CloseReason, HeldOpenCandidate } from './services/unfollowed-databases.js'
+export { chooseDatabasesToClose } from './services/unfollowed-databases.js'

@@ -208,6 +208,20 @@ database and per identity, and a global high-water mark that stops new work.
 
 Closes #11 Phase 2. Values come from S4.
 
+**Done ahead of the rest of S5 (2026-12-14): the bound on held-open databases.**
+`RELAY_HELD_OPEN_QUIET_MS` and `RELAY_HELD_OPEN_MAX`, both off until set
+(`src/config/held-open-env.ts`, `src/services/unfollowed-databases.ts`,
+`DatabaseService.closeUnfollowedDatabase`). It is the LRU/TTL named above, with
+one difference from a hard cap: a database a connected app follows is never
+closed, so the cap can be exceeded. It bounds what the relay holds *open*, not
+what it holds: a closed database keeps its blocks, inventory record and media
+pins, and nothing is unpinned or deleted, so it does not depend on the lease of
+S7. It does not need the admission policy either, because it only closes.
+Still open in S5: admission (`ReplicationPolicy.authorize`), the caps on
+admitted databases and on bytes, and the global high-water mark. The values for
+the two settings come from the app's load test, as the other values come from
+S4. Operator page: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`.
+
 ### S6 — Client-driven media pinning
 
 Replace field inspection with an explicit, authenticated pin request carrying an

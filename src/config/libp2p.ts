@@ -21,6 +21,7 @@ import { http } from '@libp2p/http'
 import { keychain } from '@libp2p/keychain'
 import { prometheusMetrics } from '@libp2p/prometheus-metrics'
 import type { PrivateKey } from '@libp2p/interface'
+import { RELAY_VERSION } from '../version.js'
 import type { Datastore } from 'interface-datastore'
 
 import {
@@ -32,10 +33,14 @@ import {
 } from './circuit-relay-env.js'
 import { IPFS_PUBLIC_BOOTSTRAP_LIST } from './ipfs-bootstrap-peers.js'
 import { gossipsubBoundsFromEnv, pubsubDiscoveryTopicsFromEnv } from './peer-relays-env.js'
+import { trackUnreadableSubscriptions } from '../services/unreadable-subscriptions.js'
+import { heldOpenLimitsEnabled, heldOpenLimitsFromEnv } from './held-open-env.js'
 
 /**
  * gossipsub with the bounds the operator set (`RELAY_PUBSUB_MAX_*`). With
- * none set this is `gossipsub(options)` and its own defaults.
+ * none set, gossipsub's own defaults. When held-open databases may be closed
+ * (`RELAY_HELD_OPEN_*`), the relay also notes the peers whose subscriptions
+ * gossipsub refused to read (`src/services/unreadable-subscriptions.ts`).
  *
  * `decodeRpcLimits` is replaced whole when passed as an option, and its
  * defaults are not exported, so the one limit is set on the service instead.
@@ -46,9 +51,14 @@ function gossipsubWithBounds(options: Record<string, unknown>) {
     ...options,
     ...(maxTopicBytesPerPeer != null ? { maxTopicBytesPerPeer } : {}),
   } as any)
-  if (maxSubscriptions == null && maxTopicBytesPerPeer == null) return factory
   return (components: any) => {
     const service: any = factory(components)
+    // Before any peer connects: an RPC with subscriptions gossipsub cannot
+    // read must not make that peer's databases look unfollowed. Only when
+    // databases may be closed; otherwise nothing reads it.
+    if (heldOpenLimitsEnabled(heldOpenLimitsFromEnv(process.env, () => {}))) {
+      trackUnreadableSubscriptions(service)
+    }
     if (maxSubscriptions != null) {
       service.decodeRpcLimits = { ...service.decodeRpcLimits, maxSubscriptions }
     }
@@ -112,6 +122,14 @@ function readRelayListenEnv() {
 
 type ExtraServiceFactories = Record<string, (components: any) => unknown>
 
+/**
+ * What the relay says it is when a peer identifies it (libp2p identify's `agentVersion`):
+ * `orbitdb-relay/<version> node/<version>`. libp2p's own would be `js-libp2p/<version> node/…`,
+ * which tells an app nothing about the relay it reached. An app reads it from its peer store
+ * (metadata `AgentVersion`) after identify, to show which version a relay runs.
+ */
+export const relayUserAgent = (): string => `orbitdb-relay/${RELAY_VERSION} node/${process.versions.node}`
+
 export const createLibp2pConfig = (
   privateKey: PrivateKey,
   datastore: Datastore,
@@ -122,6 +140,7 @@ export const createLibp2pConfig = (
   return {
     privateKey,
     datastore,
+    nodeInfo: { userAgent: relayUserAgent() },
     metrics: prometheusMetrics(),
     addresses: {
       listen: [

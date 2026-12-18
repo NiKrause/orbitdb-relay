@@ -1,5 +1,48 @@
 # Changes
 
+## Unreleased
+
+- `deploy/orbitdb-relay.env.example`, and so the Aleph image, sets `RELAY_HELD_OPEN_QUIET_MS=600000`: such a relay closes a database no connected app has followed or used for 10 minutes, and opens it again from disk when an app follows it. A relay set up from an older copy of the file is unchanged.
+
+## v0.12.3
+
+Fixes to closing a database nobody connected follows (0.12.2), and much faster reopening (#125). Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set. Who enabled it on 0.12.2 should update.
+
+### Closing a database nobody connected follows: what 0.12.2 got wrong, and faster reopening
+Still off unless `RELAY_HELD_OPEN_QUIET_MS` or `RELAY_HELD_OPEN_MAX` is set; a relay without them behaves as 0.12.1.
+- A connected peer whose subscriptions the relay could not read (one message with more than gossipsub reads, `RELAY_PUBSUB_MAX_SUBSCRIPTIONS`) keeps every database open until it disconnects: what it follows is not known, and that is not taken for "not followed". In 0.12.2 such a peer's databases could be closed while it still followed them, and an entry it then wrote did not reach the relay. The tracker runs only when closing is on.
+- A database whose access controller is an OrbitDB database is closed together with that database and every other open database that reads it, or not at all; the group counts as that many databases for the cap. In 0.12.2 such databases were never closed once two of them were open.
+- An open of a database, or of one that reads the same access-controller database, reads the manifest first and waits for a running close of either to end; if the manifest cannot be read, it holds back every close until it is done.
+- At a close, the messages on the topic that OrbitDB's Sync had queued but not started (which stopping it drops) are applied from the relay's own copy of the last minute's messages (at most 32 messages and 256 KiB per database).
+- A closed database that is followed again is opened from disk and held open straight away (up to eight at a time, beside the sync queue; a sync from the queue if that fails), and its heads are published. Through the queue alone this took about 2.5 s a database, so 1,000 returning books took about 40 minutes; now 19 s in the load test. While it does not open, it is tried again after 1 s, 2 s, ... up to 5 min.
+- A value of either setting that is not digits only (`10m`, `1e3`, `0.5`) is reported on stderr and leaves the setting off; the `heldOpen` option of an embedder throws a `TypeError` for a field that is not a whole number.
+- `/pinning/stats` `heldOpen` has `peersWithUnreadableSubscriptions`.
+- Load test: `bench/held-open-load.mjs`. The concept page has the measured figures: open files go down from 8,082 to 43 for 1,000 closed databases; resident memory does not reliably go down.
+
+## v0.12.2
+
+The relay can close a database that no connected app follows, after a quiet time (`RELAY_HELD_OPEN_QUIET_MS`) and above a cap (`RELAY_HELD_OPEN_MAX`). Off unless set: with neither variable a relay behaves as 0.12.1. A closed database stays on disk and is opened again when an app follows it.
+
+### The relay can close a database nobody connected follows
+- Off unless set. `RELAY_HELD_OPEN_QUIET_MS` closes a held-open database once nobody connected has followed it, and it has not been used, for that long. `RELAY_HELD_OPEN_MAX` holds at most that many databases open; above it the least recently used one that may be closed goes first. With neither set, nothing is closed and no timer runs.
+- Closed is not deleted: entries, inventory record and media pins stay on disk, the relay leaves the database's topic, and the database is opened again when a connected app subscribes to the topic or dials its heads protocol. This is the state every database is in after a restart. Until now a relay held open every database it ever received an entry for.
+- "Follows" means a connected peer that is not another relay is subscribed to the database's topic. A followed database is never closed, so the cap can be exceeded. A peer relay's subscription does not count, or two connected relays holding the same database would keep each other from ever closing it; a peer relay that subscribes still gets a database the relay holds on disk, as before.
+- Nothing on its way is dropped at a close: not while a heads exchange, a join, a sync or a `/pinning/has-entry` scan is running or the database was used in the last 300 ms; followers are asked for again right before the close; OrbitDB's Sync is stopped first and the exchanges it had taken are finished; an open of the same database waits for the close to end. A database is not closed while its access-controller database is shared with another open database; the access-controller database goes with the one database that reads it.
+- A closed database that is followed again is opened by the sync its follower's subscription queues, with its heads published afterwards; each look also queues that sync for a closed database that has a follower and is not open.
+- `/pinning/stats` has `heldOpen` (`open`, `closedNow`, `closedQuiet`, `closedCap`, `reopened`); `/metrics` has `relay_held_open_databases`, `relay_held_open_closed_total{reason}` and `relay_held_open_reopened_total`.
+- `POST /pinning/has-entry` for a database that is not open but held on disk (closed this way, or not opened since a restart) reads the entry from the local blockstore without opening the database: `source: "blockstore (database closed)"`, `hasEntry` true only if the entry is there and its log id is the database's address. Before, it answered `null`, `database-not-open`; that answer remains for a database the relay does not hold.
+- Tests: `mocha/unfollowed-databases.mjs`, `mocha/unfollowed-databases-relay.mjs`. Docs: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`.
+
+## v0.12.1
+
+The relay names itself and its version when a peer identifies it (#121), so an app can show which version a relay runs.
+
+### The relay names its version when identified
+- libp2p identify's `agentVersion` is now `orbitdb-relay/<version> node/<version>` (`relayUserAgent` in `src/config/libp2p.ts`), where it was libp2p's own `js-libp2p/<version> node/<version>`. An app that connects to a relay has it in its peer store after identify (metadata `AgentVersion`) and can show which version the relay runs.
+
+### Tests
+- `mocha/relay-user-agent.mjs`: the relay's libp2p config carries the agent version; an app that dials a node with it reads it from the `peer:identify` event and from its peer store.
+
 ## v0.12.0
 
 Relays find each other on the pubsub discovery topic and dial AutoTLS addresses (#117, stage 1); many apps arriving at once no longer cost the relay books (#118, #119); `@helia/bitswap` 4.0.20.

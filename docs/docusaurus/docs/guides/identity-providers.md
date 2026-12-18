@@ -15,7 +15,7 @@ passkey-backed identities. It uses the same stack as
 | **`publickey`** | `@orbitdb/core` | The default OrbitDB identity provider. |
 | **`did`** | `@orbitdb/identity-provider-did` | DID-based identities (for example Ed25519 `did:key`). |
 | **`webauthn`** | worker WebAuthn + keystore | Verifies passkey-backed identities (for example Ed25519 `did:key` via the keystore). |
-| **`webauthn-varsig`** | hardware varsig identities | Verification uses the **embedded public key only**; no passkey lives on the server. |
+| **`webauthn-varsig`** | hardware varsig identities | Verification uses the **embedded public key only**; no passkey lives on the relay. |
 
 ## How verification works on the relay
 
@@ -26,7 +26,7 @@ by its identity `type`:
 - `did` identities are verified through the DID provider.
 - `webauthn` identities are verified via the worker WebAuthn provider's `verifyIdentity`.
 - `webauthn-varsig` identities are verified using the public key embedded in the identity — the
-  hardware authenticator is never contacted from the server.
+  hardware authenticator is never contacted from the relay.
 - A worker Ed25519 path (`src/identity/worker-ed25519.ts`) verifies `did:key` Ed25519 signatures
   directly.
 
