@@ -353,8 +353,8 @@ curl -sS "$BASE/pinning/stats"
     "disk": { "path": "/data/relay", "totalBytes": 42139451392, "freeBytes": 19283968000, "availableBytes": 17398595584, "usedBytes": 22855483392 },
     "pins": { "heliaPinned": 4213, "heliaError": null }
   },
-  "peerRelays": { "connected": 3, "named": 1, "max": 8, "candidates": 12, "sighted": 5, "backedOff": 2, "recognised": 4, "listReadAt": "2026-04-03T11:50:00.000Z" },
   "heldOpen": { "open": 2, "closedNow": 0, "closedQuiet": 0, "closedCap": 0, "reopened": 0 },
+  "peerRelays": { "connected": 3, "named": 1, "max": 8, "candidates": 12, "sighted": 5, "backedOff": 2, "recognised": 4, "listReadAt": "2026-04-03T11:50:00.000Z" },
   "syncQueue": {
     "waiting": 0,
     "active": 1,
