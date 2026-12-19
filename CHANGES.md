@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.4
+
+A relay no longer closes the access-controller database of a database it holds open when it lets go of another database that shares it (#132). The Aleph image now closes databases nobody follows after 10 minutes (#128).
 
 - `deploy/orbitdb-relay.env.example`, and so the Aleph image, sets `RELAY_HELD_OPEN_QUIET_MS=600000`: such a relay closes a database no connected app has followed or used for 10 minutes, and opens it again from disk when an app follows it. A relay set up from an older copy of the file is unchanged.
 
@@ -8,6 +10,10 @@
 - OrbitDB closes the database of an `orbitdb` or `orbitdb-deferred` access controller together with each database that reads it, and every reader shares one instance of it. When two databases shared one and the relay closed one of them at the end of a sync that found nothing, or after an on-demand heads exchange (`releaseOpenDatabase`), the controller database closed under the other one, which stayed open. From then on that database's controller received no grants: an entry from a writer allowed after the close was refused.
 - The relay now leaves such a controller database open (`closeReleasedDatabase`). A released database whose controller database another open database reads, is held open itself or is used by a running sync is closed without it; a released database that is itself the controller database of another open one is not closed, and goes with that one. The `orbitdb-deferred` controller has a `release()` that detaches its listeners from the shared database without closing it.
 - Test: `mocha/shared-access-controller-release.mjs` (fails without the fix: the relay refuses the allowed writer's entry).
+
+### Docs and tests
+- `mocha/heads-framing-peers.mjs`: an app arriving with two heads delivers both to a relay that holds the database open. `mocha/shared-access-controller.mjs`: two databases that read one access-controller database both open on a fresh relay (#127). Both cover failures fixed in earlier releases.
+- The docs say relay or node where they said server (#129).
 
 ## v0.12.3
 
