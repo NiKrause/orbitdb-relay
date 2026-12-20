@@ -24,7 +24,7 @@ describe('relay verifyIdentityFallback routing (simple-todo mode matrix)', funct
   }
 
   function makeSpiedFallback() {
-    const spy = { did: 0, webauthn: 0, varsig: 0, workerEd25519: 0 }
+    const spy = { did: 0, webauthn: 0, varsig: 0, nostr: 0, workerEd25519: 0 }
     const deps = {
       verifyDidIdentity: async () => {
         spy.did++
@@ -36,6 +36,10 @@ describe('relay verifyIdentityFallback routing (simple-todo mode matrix)', funct
       },
       verifyVarsigIdentity: async () => {
         spy.varsig++
+        return true
+      },
+      verifyNostrIdentity: async () => {
+        spy.nostr++
         return true
       },
       verifyWorkerEd25519Identity: async () => {
@@ -98,6 +102,7 @@ describe('relay verifyIdentityFallback routing (simple-todo mode matrix)', funct
       assert.equal(spy.webauthn, expectWebauthn, row.id)
       assert.equal(spy.varsig, expectVarsig, row.id)
       assert.equal(spy.did, 0)
+      assert.equal(spy.nostr, 0)
       assert.equal(spy.workerEd25519, 0)
     })
   }
@@ -106,13 +111,20 @@ describe('relay verifyIdentityFallback routing (simple-todo mode matrix)', funct
     const { fallback, spy } = makeSpiedFallback()
     assert.equal(await fallback({ type: 'did', id: 'did:key:test' }), true)
     assert.equal(spy.did, 1)
-    assert.equal(spy.webauthn + spy.varsig + spy.workerEd25519, 0)
+    assert.equal(spy.webauthn + spy.varsig + spy.nostr + spy.workerEd25519, 0)
   })
 
   it('routes worker-ed25519 to verifyWorkerEd25519Identity', async () => {
     const { fallback, spy } = makeSpiedFallback()
     assert.equal(await fallback({ type: 'worker-ed25519', id: 'x' }), true)
     assert.equal(spy.workerEd25519, 1)
-    assert.equal(spy.did + spy.webauthn + spy.varsig, 0)
+    assert.equal(spy.did + spy.webauthn + spy.varsig + spy.nostr, 0)
+  })
+
+  it('routes nostr identities to verifyNostrIdentity', async () => {
+    const { fallback, spy } = makeSpiedFallback()
+    assert.equal(await fallback({ type: 'nostr', id: 'did:nostr:test' }), true)
+    assert.equal(spy.nostr, 1)
+    assert.equal(spy.did + spy.webauthn + spy.varsig + spy.workerEd25519, 0)
   })
 })

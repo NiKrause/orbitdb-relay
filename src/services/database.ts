@@ -30,8 +30,8 @@
  *     ({@link DelegatedTodoAccessController}, the rules of simple-todo's delegated
  *     lists) controllers.
  *   - Identity-provider registration: `publickey` (built into @orbitdb/core),
- *     `did`, `webauthn` and `webauthn-varsig`, plus a relay-side identity
- *     verification fallback for mixed writer modes.
+ *     `did`, `webauthn`, `webauthn-varsig` and `nostr`, plus a relay-side
+ *     identity verification fallback for mixed writer modes.
  *   - Pinning HTTP handlers ({@link DatabaseService.createPinningHttpHandlers})
  *     backing `/pinning/*`, and an IPFS gateway that streams UnixFS/raw content
  *     for a CID only when it is locally pinned
@@ -84,6 +84,10 @@ import {
   withoutStaleIdentityCache,
 } from "@le-space/orbitdb-identity-provider-webauthn-did";
 import OrbitDBIdentityProviderDID from "@orbitdb/identity-provider-did";
+import {
+  OrbitDBNostrIdentityProviderFunction,
+  configureNostrIdentity,
+} from "@le-space/orbitdb-identity-provider-nostr";
 import * as KeyDIDResolver from "key-did-resolver";
 import { unixfs } from "@helia/unixfs";
 import { CID } from "multiformats/cid";
@@ -2433,7 +2437,8 @@ export class DatabaseService {
    *
    * Registers the identity providers the todo app uses — `did` (with a
    * key-DID resolver), `webauthn` (worker WebAuthn + keystore) and
-   * `webauthn-varsig` (hardware varsig) — on top of the `publickey` provider
+   * `webauthn-varsig` (hardware varsig) — and `nostr` (a key in a NIP-07
+   * browser extension, which pad offers) on top of the `publickey` provider
    * built into @orbitdb/core, and the access controllers `ipfs`
    * ({@link IPFSAccessController}), `todo-delegation`
    * ({@link DelegatedTodoAccessController}) and `orbitdb-deferred`
@@ -2462,6 +2467,13 @@ export class DatabaseService {
       type: "webauthn-varsig",
       verifyIdentity: verifyVarsigIdentity,
     } as any);
+    // A key in a NIP-07 browser extension (type: nostr). Its statement names
+    // the app it was signed for, and an app accepts only its own; the relay
+    // keeps what any app writes, and every app checks again. The setting is
+    // per process and read at each verification: an embedder that wants fewer
+    // apps calls `configureNostrIdentity({ apps })` after the relay started.
+    useIdentityProvider(OrbitDBNostrIdentityProviderFunction as any);
+    configureNostrIdentity({ anyApp: true });
     useAccessController(IPFSAccessController as any);
     useAccessController(DelegatedTodoAccessController as any);
     useAccessController(DeferredOrbitDBAccessController as any);

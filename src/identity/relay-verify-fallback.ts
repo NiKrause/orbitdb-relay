@@ -3,6 +3,7 @@ import {
   verifyVarsigIdentity
 } from '@le-space/orbitdb-identity-provider-webauthn-did'
 import OrbitDBIdentityProviderDID from '@orbitdb/identity-provider-did'
+import { verifyNostrIdentity } from '@le-space/orbitdb-identity-provider-nostr'
 
 import { verifyWorkerEd25519Identity } from './worker-ed25519.js'
 
@@ -13,12 +14,13 @@ export type RelayVerifyIdentityDeps = {
   verifyDidIdentity: (identity: any) => Promise<boolean>
   verifyWebauthnIdentity: (identity: any) => Promise<boolean>
   verifyVarsigIdentity: (identity: any) => Promise<boolean>
+  verifyNostrIdentity: (identity: any) => Promise<boolean>
   verifyWorkerEd25519Identity: (identity: any) => Promise<boolean>
 }
 
 /**
  * Same routing as the OrbitDB `identities.verifyIdentityFallback` used by the relay, so mixed
- * writer modes (did, worker WebAuthn, hardware varsig, worker-ed25519) verify without throwing on
+ * writer modes (did, worker WebAuthn, hardware varsig, nostr, worker-ed25519) verify without throwing on
  * unsupported primary `verifyIdentity` shapes.
  */
 export function createRelayVerifyIdentityFallback(
@@ -48,6 +50,13 @@ export function createRelayVerifyIdentityFallback(
         return false
       }
     }
+    if (t === 'nostr') {
+      try {
+        return await deps.verifyNostrIdentity(identity)
+      } catch {
+        return false
+      }
+    }
     try {
       return await deps.verifyWorkerEd25519Identity(identity)
     } catch {
@@ -62,6 +71,7 @@ export function defaultRelayVerifyIdentityDeps(): RelayVerifyIdentityDeps {
     verifyWebauthnIdentity: async (identity: any) =>
       await (OrbitDBWebAuthnIdentityProviderFunction as any).verifyIdentity(identity),
     verifyVarsigIdentity: async (identity: any) => await verifyVarsigIdentity(identity),
+    verifyNostrIdentity: async (identity: any) => await verifyNostrIdentity(identity),
     verifyWorkerEd25519Identity: verifyWorkerEd25519Identity,
   }
 }
