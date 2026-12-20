@@ -19,6 +19,7 @@ const sidebars = {
         'concepts/media-pinning',
         'concepts/peer-recovery',
         'concepts/peer-relays',
+        'concepts/closing-unfollowed-databases',
         'concepts/threat-model'
       ]
     },

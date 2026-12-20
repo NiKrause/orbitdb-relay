@@ -53,6 +53,9 @@ importers:
       '@le-space/orbitdb-access-controller-decontact':
         specifier: ^0.1.1
         version: 0.1.1(@orbitdb/core@4.0.4)
+      '@le-space/orbitdb-identity-provider-nostr':
+        specifier: ^0.1.1
+        version: 0.1.1
       '@le-space/orbitdb-identity-provider-webauthn-did':
         specifier: ^0.14.0
         version: 0.14.0(@orbitdb/core@4.0.4)
@@ -630,6 +633,10 @@ packages:
     engines: {node: '>=22'}
     peerDependencies:
       '@orbitdb/core': ^4.0.0
+
+  '@le-space/orbitdb-identity-provider-nostr@0.1.1':
+    resolution: {integrity: sha512-9wFFCJhGyWUpQg13TNpPJsZt+bRM7TRLTIuIb5BSoq+aRs7phEUn9wawd57Kp+PxES4bWXZYx9AwDGc9z3abLw==}
+    engines: {node: '>=22'}
 
   '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0':
     resolution: {integrity: sha512-UE7/Yl+MNca1EZ1p0j5YTjQwMs/L4FcdQgLK3v2+CqWzs9ictDKBCG7wX2zqd9ZkPG01Ek7LJBM6JXYgo6Qy3Q==}
@@ -4168,6 +4175,10 @@ snapshots:
       '@libp2p/crypto': 5.1.22
       '@orbitdb/core': 4.0.4
       multiformats: 14.0.7
+
+  '@le-space/orbitdb-identity-provider-nostr@0.1.1':
+    dependencies:
+      '@noble/curves': 2.0.1
 
   '@le-space/orbitdb-identity-provider-webauthn-did@0.14.0(@orbitdb/core@4.0.4)':
     dependencies:

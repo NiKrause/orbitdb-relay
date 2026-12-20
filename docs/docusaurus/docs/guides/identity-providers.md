@@ -1,7 +1,7 @@
 ---
 id: identity-providers
 title: Identity providers
-description: The OrbitDB identity providers orbitdb-relay registers so it can verify entries from passkey-backed peers.
+description: The OrbitDB identity providers orbitdb-relay registers so it can verify entries from passkey- and Nostr-backed peers.
 ---
 
 # Identity providers
@@ -15,7 +15,8 @@ passkey-backed identities. It uses the same stack as
 | **`publickey`** | `@orbitdb/core` | The default OrbitDB identity provider. |
 | **`did`** | `@orbitdb/identity-provider-did` | DID-based identities (for example Ed25519 `did:key`). |
 | **`webauthn`** | worker WebAuthn + keystore | Verifies passkey-backed identities (for example Ed25519 `did:key` via the keystore). |
-| **`webauthn-varsig`** | hardware varsig identities | Verification uses the **embedded public key only**; no passkey lives on the server. |
+| **`webauthn-varsig`** | hardware varsig identities | Verification uses the **embedded public key only**; no passkey lives on the relay. |
+| **`nostr`** | `@le-space/orbitdb-identity-provider-nostr` | A key in a NIP-07 browser extension (Alby, nos2x, …). Verifies the statement the extension signed; no Nostr key lives on the relay. |
 
 ## How verification works on the relay
 
@@ -26,7 +27,8 @@ by its identity `type`:
 - `did` identities are verified through the DID provider.
 - `webauthn` identities are verified via the worker WebAuthn provider's `verifyIdentity`.
 - `webauthn-varsig` identities are verified using the public key embedded in the identity — the
-  hardware authenticator is never contacted from the server.
+  hardware authenticator is never contacted from the relay.
+- `nostr` identities are verified with the Nostr provider's `verifyNostrIdentity`.
 - A worker Ed25519 path (`src/identity/worker-ed25519.ts`) verifies `did:key` Ed25519 signatures
   directly.
 
@@ -60,6 +62,19 @@ again instead of refusing it.
 
 `mocha/webauthn-identity-proofs.mjs` covers both formats with a software passkey: through the
 relay's identities, through the `todo-delegation` controller, and through replication to a relay.
+
+## Nostr identities
+
+A `nostr` identity's id is `did:nostr:<hex>`, the Nostr public key. The browser holds an OrbitDB
+key of its own, and the extension signs one Nostr event (kind 26701) that lets that key write on
+behalf of the Nostr key. The event names the app it was signed for, in an `app` tag. An app accepts
+only its own name, so a statement another site obtained does not let that site write there. The
+relay calls `configureNostrIdentity({ anyApp: true })`: it keeps what any app writes, and every app
+checks again. The setting holds for the whole process and is read at each verification, so an
+embedder that wants fewer apps calls `configureNostrIdentity({ apps })` after the relay started.
+
+`mocha/nostr-identity.mjs` covers it with a software signer: a Nostr writer's entry reaches the
+relay and is kept, and an entry under a forged statement reaches it and is refused.
 
 ## Relationship to access controllers
 

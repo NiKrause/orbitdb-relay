@@ -21,10 +21,19 @@ import {
   getOrbitdbTopicSyncMaxCooldownMs,
   getOrbitdbTopicSyncTimeoutMs,
 } from "../config/orbitdb-sync-env.js";
+import {
+  checkHeldOpenOption,
+  heldOpenLimitsEnabled,
+  heldOpenLimitsFromEnv,
+  heldOpenSweepMs,
+  type HeldOpenLimits,
+} from "../config/held-open-env.js";
+import { chooseDatabasesToClose } from "./unfollowed-databases.js";
+import { trackUnreadableSubscriptions } from "./unreadable-subscriptions.js";
 import { StorageInventory } from "./storage-inventory.js";
 import { StorageUsageTracker, storageDirectoriesFor } from "./storage-usage.js";
 import type { PinningHttpHandlers } from "./metrics.js";
-import { setStorageMetricsProvider } from "./metrics.js";
+import { setHeldOpenProvider, setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
 import { listenBeforeWantIsSent } from "./bitswap-want-race.js";
 import {
@@ -64,6 +73,12 @@ export type OrbitdbReplicationServiceInit = {
    * service every peer is treated alike, as before.
    */
   peerRelayServiceName?: string;
+  /**
+   * Close held-open databases nobody connected follows: after a quiet time,
+   * and above a cap. Default: `RELAY_HELD_OPEN_QUIET_MS` and
+   * `RELAY_HELD_OPEN_MAX`; with neither set nothing is closed.
+   */
+  heldOpen?: Partial<HeldOpenLimits>;
 };
 
 export interface OrbitdbReplicationServiceApi {
@@ -76,6 +91,15 @@ export interface OrbitdbReplicationServiceApi {
   stop(): Promise<void>;
   afterStart?(): Promise<void>;
   beforeStop?(): Promise<void>;
+}
+
+/** `value` without the keys that are `undefined`, so they do not hide a default. */
+function definedOnly<T extends object>(value: T | undefined): Partial<T> {
+  const out: Partial<T> = {};
+  for (const [key, entry] of Object.entries(value ?? {})) {
+    if (entry !== undefined) (out as any)[key] = entry;
+  }
+  return out;
 }
 
 function createHeliaWithLibp2p(
@@ -462,6 +486,12 @@ export type OrbitdbSyncQueueStats = {
 type OrbitdbReplicationHandlers = {
   cleanup: () => Promise<void>;
   getQueueStats: () => OrbitdbSyncQueueStats;
+  /**
+   * One look at the held-open databases: close the ones to close, and queue a
+   * sync for a closed one that is followed again. Runs on a timer when a limit
+   * is set; does nothing when none is.
+   */
+  sweepHeldOpen: () => Promise<void>;
 };
 
 /**
@@ -474,9 +504,16 @@ type OrbitdbReplicationHandlers = {
 export function setupOrbitdbReplicationHandlers(
   libp2p: Libp2pFacade,
   databaseService: DatabaseService,
-  options: { peerRelays?: PeerRelayClassifier | null } = {},
+  options: {
+    peerRelays?: PeerRelayClassifier | null;
+    heldOpen?: HeldOpenLimits | null;
+  } = {},
 ): OrbitdbReplicationHandlers {
   const peerRelays = options.peerRelays ?? null;
+  const heldOpen = heldOpenLimitsEnabled(options.heldOpen)
+    ? options.heldOpen!
+    : null;
+  databaseService.closingEnabled = heldOpen != null;
   const syncQueue = new PQueue({ concurrency: 2 });
   const subscribedOrbitdbTopics = new Set<string>();
   /** Topics whose heads are published once their sync has the database open. */
@@ -710,8 +747,68 @@ export function setupOrbitdbReplicationHandlers(
    * open: for a database opened for a peer relay, see
    * {@link DatabaseService.announceHeads}.
    */
+  /**
+   * Reopens of databases closed for want of a follower, outside the sync
+   * queue: the relay holds their entries on disk, so it opens them, holds
+   * them open and publishes their heads, without the sync's wait for an
+   * update that a database with nothing new never sends (about 5 s of one of
+   * two slots each, so 1,000 returning databases took most of an hour).
+   */
+  const reopenQueue = new PQueue({ concurrency: 8 });
+  const reopenPending = new Set<string>();
+  const scheduleReopen = (topic: string): boolean => {
+    if (reopenPending.has(topic)) return true;
+    reopenPending.add(topic);
+    void reopenQueue
+      .add(async () => {
+        try {
+          if (isShuttingDown) return;
+          const held = await databaseService.reopenClosedDatabase(topic);
+          if (held) {
+            await databaseService.announceHeads(topic);
+            if (
+              heldOpen != null &&
+              heldOpen.max > 0 &&
+              databaseService.pinnedOpenDatabases.size > heldOpen.max
+            ) {
+              sweepHeldOpenSoon();
+            }
+          } else if (!isShuttingDown && !databaseService.isHeldOpen(topic)) {
+            // Not opened this way: the sync queue tries, as for any topic.
+            queueTopicSync(topic, true);
+          }
+        } catch (error: any) {
+          syncLog(
+            "Reopening a closed database failed; queueing a sync:",
+            topic,
+            error?.message || String(error),
+          );
+          if (!isShuttingDown) queueTopicSync(topic, true);
+        } finally {
+          reopenPending.delete(topic);
+        }
+      })
+      .catch(() => {});
+    return true;
+  };
+
   const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
     if (!topic?.startsWith("/orbitdb/")) return;
+    // A database closed for want of a follower is opened from disk, as after
+    // a restart, and its heads are published once it is: its follower
+    // subscribed before it was open here.
+    if (
+      heldOpen != null &&
+      databaseService.wasClosedUnfollowed(topic) &&
+      !databaseService.isHeldOpen(topic)
+    ) {
+      scheduleReopen(topic);
+      return;
+    }
+    queueTopicSync(topic, announceHeads);
+  };
+
+  const queueTopicSync = (topic: string, announceHeads = false) => {
     // Noted before the check below: a sync an app's subscription queued for
     // the same topic then publishes the heads for the peer relay as well.
     if (announceHeads) announceAfterSync.add(topic);
@@ -737,6 +834,13 @@ export function setupOrbitdbReplicationHandlers(
             syncRetryBackoff.delete(topic);
           } else {
             noteSyncSetback(topic);
+          }
+          if (
+            heldOpen != null &&
+            heldOpen.max > 0 &&
+            databaseService.pinnedOpenDatabases.size > heldOpen.max
+          ) {
+            sweepHeldOpenSoon();
           }
         } finally {
           activeSyncStartedAt.delete(topic);
@@ -802,6 +906,8 @@ export function setupOrbitdbReplicationHandlers(
       );
     }
     if (msg.topic?.startsWith("/orbitdb/")) {
+      // Kept for a close that would otherwise drop it with Sync's queue.
+      if (heldOpen != null) databaseService.noteTopicMessage(msg.topic, msg.data);
       if (peerRelays?.isKnownPeerRelay(msg.from) === true) {
         servePeerRelayTopic(msg.topic);
         return;
@@ -820,6 +926,9 @@ export function setupOrbitdbReplicationHandlers(
     for (const subscription of subscriptions) {
       if (subscription.subscribe !== false && peerId != null) {
         databaseService.rememberDatabasePeer(subscription.topic, peerId);
+        // A peer that subscribes is dialled for its heads by OrbitDB: the
+        // database is in use, whoever the peer is.
+        if (heldOpen != null) databaseService.touchHeldOpen(subscription.topic);
       }
       if (fromPeerRelay) {
         if (subscription.subscribe !== false) {
@@ -831,6 +940,174 @@ export function setupOrbitdbReplicationHandlers(
       scheduleOrbitdbTopicSync(subscription.topic);
     }
   };
+
+  /**
+   * Whether somebody connected is known to follow a database: a connected
+   * peer that is not another relay is subscribed to its topic. gossipsub keeps the
+   * subscribers of every topic, of the ones this relay has left as well, and
+   * drops a peer from them when it disconnects.
+   *
+   * Another relay's subscription does not count: two connected relays that
+   * hold the same database open would keep each other from ever closing it. A
+   * peer not yet known to be a relay counts as an app until it is.
+   *
+   * A pubsub that cannot name a topic's subscribers follows everything, so
+   * nothing is closed.
+   */
+  const hasKnownFollower = (topic: string): boolean => {
+    if (typeof pubsub?.getSubscribers !== "function") return true;
+    for (const peer of pubsub.getSubscribers(topic) ?? []) {
+      if (peerRelays?.isKnownPeerRelay(peer) === true) continue;
+      return true;
+    }
+    return false;
+  };
+
+  /**
+   * Connected peers, not known relays, whose subscriptions gossipsub refused
+   * to read (`src/services/unreadable-subscriptions.ts`). What they follow is
+   * not known, so while one is connected every database counts as followed
+   * and nothing is closed: "not known" must never read as "not followed".
+   */
+  const unreadable =
+    heldOpen != null
+      ? trackUnreadableSubscriptions(pubsub)
+      : { peers: () => [], refused: 0 };
+  const peersWithUnknownFollows = (): number =>
+    unreadable
+      .peers()
+      .filter((peer) => peerRelays?.isKnownPeerRelay(peer) !== true).length;
+  let lastUnknownFollowsLogAt = 0;
+
+  /**
+   * Whether a database may count as not followed, for a close. Followed when
+   * a known follower is subscribed ({@link hasKnownFollower}), and also while
+   * a peer whose subscriptions could not be read is connected.
+   */
+  const isFollowed = (topic: string): boolean => {
+    if (hasKnownFollower(topic)) return true;
+    return peersWithUnknownFollows() > 0;
+  };
+  databaseService.peersWithUnreadableSubscriptions =
+    heldOpen != null ? peersWithUnknownFollows : null;
+
+  let sweepInFlight: Promise<void> | null = null;
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
+  let sweepSoon: ReturnType<typeof setTimeout> | undefined;
+
+  const sweepHeldOpen = async (): Promise<void> => {
+    if (heldOpen == null || isShuttingDown) return;
+    // One look at a time; a second caller gets the one that is running.
+    sweepInFlight ??= lookAtHeldOpen(heldOpen).finally(() => {
+      sweepInFlight = null;
+    });
+    await sweepInFlight;
+  };
+
+  /**
+   * When a closed database that is followed may be queued again for its
+   * reopen, after one that did not open it: doubling from a second to five
+   * minutes. Cleared once it is held open again.
+   */
+  const reopenBackoff = new Map<string, { nextAt: number; delayMs: number }>();
+  const REOPEN_BACKOFF_MIN_MS = 1000;
+  const REOPEN_BACKOFF_MAX_MS = 300_000;
+
+  const lookAtHeldOpen = async (heldOpen: HeldOpenLimits): Promise<void> => {
+    try {
+      databaseService.forgetOldTopicMessages();
+      const unknown = peersWithUnknownFollows();
+      if (unknown > 0 && Date.now() - lastUnknownFollowsLogAt >= 60_000) {
+        lastUnknownFollowsLogAt = Date.now();
+        syncLog(
+          "Closing no database: connected peers sent subscriptions this relay could not read, so what they follow is not known:",
+          inspect(
+            { peers: unknown, refusedSince: unreadable.refused },
+            { depth: null, colors: false, compact: false },
+          ),
+        );
+      }
+      const choices = chooseDatabasesToClose(
+        databaseService.heldOpenCandidates(isFollowed),
+        { now: Date.now(), quietMs: heldOpen.quietMs, max: heldOpen.max },
+      );
+      for (const { address, reason } of choices) {
+        if (isShuttingDown) return;
+        // An earlier close may have taken an access-controller database with
+        // it, so the count is read again for each.
+        if (
+          reason === "cap" &&
+          databaseService.pinnedOpenDatabases.size <= heldOpen.max
+        ) {
+          continue;
+        }
+        await databaseService.closeUnfollowedDatabase(
+          address,
+          reason,
+          isFollowed,
+        );
+      }
+      // A closed database that is followed is opened by the sync its
+      // follower's subscription queued. This catches one whose sync did not
+      // run: the topic was in its cooldown, or the subscription was missed.
+      //
+      // Only a follower the relay knows of counts here: a peer whose
+      // subscriptions could not be read keeps databases open, but does not
+      // make the relay open every closed one.
+      const now = Date.now();
+      for (const address of reopenBackoff.keys()) {
+        if (!databaseService.wasClosedUnfollowed(address)) {
+          reopenBackoff.delete(address);
+        }
+      }
+      for (const address of databaseService.closedUnfollowedAddresses()) {
+        if (isShuttingDown) return;
+        if (!hasKnownFollower(address)) continue;
+        const backoff = reopenBackoff.get(address);
+        if (backoff != null && now < backoff.nextAt) continue;
+        if (queuedOrbitdbSyncTopics.has(address)) continue;
+        const delayMs =
+          backoff == null
+            ? REOPEN_BACKOFF_MIN_MS
+            : Math.min(REOPEN_BACKOFF_MAX_MS, backoff.delayMs * 2);
+        // Noted before the sync runs; a sync that opens it clears it at the
+        // next look.
+        reopenBackoff.set(address, { nextAt: now + delayMs, delayMs });
+        scheduleOrbitdbTopicSync(address);
+      }
+    } catch (error: any) {
+      syncLog(
+        "Looking for held-open databases to close failed:",
+        error?.message || String(error),
+      );
+    }
+  };
+
+  /** Look soon, not at the next tick of the timer: the cap was passed. */
+  const sweepHeldOpenSoon = () => {
+    if (heldOpen == null || sweepSoon !== undefined || isShuttingDown) return;
+    sweepSoon = setTimeout(() => {
+      sweepSoon = undefined;
+      void sweepHeldOpen();
+    }, 1000);
+    sweepSoon.unref?.();
+  };
+
+  if (heldOpen != null) {
+    sweepTimer = setInterval(() => void sweepHeldOpen(), heldOpenSweepMs(heldOpen));
+    sweepTimer.unref?.();
+    syncLog(
+      "Closing held-open databases nobody connected follows:",
+      inspect(
+        {
+          quietMs: heldOpen.quietMs || "off",
+          max: heldOpen.max || "off",
+          sweepMs: heldOpenSweepMs(heldOpen),
+        },
+        { depth: null, colors: false, compact: false },
+      ),
+    );
+  }
 
   const subscriptionChangeHandler = (event: any) => {
     if (isShuttingDown) return;
@@ -883,8 +1160,11 @@ export function setupOrbitdbReplicationHandlers(
 
   return {
     getQueueStats,
+    sweepHeldOpen,
     cleanup: async () => {
       isShuttingDown = true;
+      if (sweepTimer !== undefined) clearInterval(sweepTimer);
+      if (sweepSoon !== undefined) clearTimeout(sweepSoon);
       pubsub.removeEventListener("message", pubsubMessageHandler);
       pubsub.removeEventListener(
         "subscription-change",
@@ -902,7 +1182,14 @@ export function setupOrbitdbReplicationHandlers(
       // Cleared tasks never reach their `finally`, so drop their markers here.
       queuedOrbitdbSyncTopics.clear();
       activeSyncStartedAt.clear();
-      await Promise.all([syncQueue.onIdle(), fastLaneQueue.onIdle()]);
+      reopenQueue.clear();
+      await Promise.all([
+        syncQueue.onIdle(),
+        fastLaneQueue.onIdle(),
+        reopenQueue.onIdle(),
+        // A close that has begun is finished before OrbitDB is stopped.
+        sweepInFlight,
+      ]);
     },
   };
 }
@@ -983,6 +1270,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
   private storageUsage: StorageUsageTracker | null;
   private cleanupSyncHandlers: (() => Promise<void>) | null;
   private syncQueueStats: (() => OrbitdbSyncQueueStats) | null;
+  private sweepHeldOpen: (() => Promise<void>) | null;
   private cleanupRegistrarHooks: (() => void) | null;
   private started: boolean;
 
@@ -996,6 +1284,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     this.storageUsage = null;
     this.cleanupSyncHandlers = null;
     this.syncQueueStats = null;
+    this.sweepHeldOpen = null;
     this.cleanupRegistrarHooks = null;
     this.started = false;
   }
@@ -1057,8 +1346,15 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       const replicationHandlers = setupOrbitdbReplicationHandlers(
         libp2p,
         databaseService,
-        { peerRelays: this.findPeerRelayService() },
+        {
+          peerRelays: this.findPeerRelayService(),
+          heldOpen: {
+            ...heldOpenLimitsFromEnv(),
+            ...checkHeldOpenOption(definedOnly(this.init.heldOpen)),
+          },
+        },
       );
+      setHeldOpenProvider(() => databaseService.pinnedOpenDatabases.size);
 
       // After `initialize`, so the first measurement sees OrbitDB's directory
       // and a live Helia pin set rather than an empty one.
@@ -1083,6 +1379,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       this.storageUsage = storageUsage;
       this.cleanupSyncHandlers = replicationHandlers.cleanup;
       this.syncQueueStats = replicationHandlers.getQueueStats;
+      this.sweepHeldOpen = replicationHandlers.sweepHeldOpen;
       this.cleanupRegistrarHooks = cleanupRegistrarHooks;
       this.started = true;
     } catch (error) {
@@ -1121,6 +1418,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     this.started = false;
     this.cleanupSyncHandlers = null;
     this.syncQueueStats = null;
+    this.sweepHeldOpen = null;
     this.cleanupRegistrarHooks = null;
     this.databaseService = null;
     this.inventory = null;
@@ -1152,6 +1450,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     // directory walk still running would otherwise lstat files LevelDB is
     // removing as it closes.
     setStorageMetricsProvider(null);
+    setHeldOpenProvider(null);
     try {
       await storageUsage?.stop();
     } catch {
@@ -1200,6 +1499,14 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
   async syncAllOrbitDBRecords(dbAddress: string): Promise<void> {
     await this.requireDatabaseService().syncAllOrbitDBRecords(dbAddress);
+  }
+
+  /**
+   * Look at the held-open databases now instead of at the next tick of the
+   * timer. Does nothing when neither limit is set.
+   */
+  async sweepHeldOpenDatabases(): Promise<void> {
+    await this.sweepHeldOpen?.();
   }
 
   /** The node's peer relay service, if it has one. */

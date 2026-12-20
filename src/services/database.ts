@@ -30,8 +30,8 @@
  *     ({@link DelegatedTodoAccessController}, the rules of simple-todo's delegated
  *     lists) controllers.
  *   - Identity-provider registration: `publickey` (built into @orbitdb/core),
- *     `did`, `webauthn` and `webauthn-varsig`, plus a relay-side identity
- *     verification fallback for mixed writer modes.
+ *     `did`, `webauthn`, `webauthn-varsig` and `nostr`, plus a relay-side
+ *     identity verification fallback for mixed writer modes.
  *   - Pinning HTTP handlers ({@link DatabaseService.createPinningHttpHandlers})
  *     backing `/pinning/*`, and an IPFS gateway that streams UnixFS/raw content
  *     for a CID only when it is locally pinned
@@ -72,6 +72,7 @@
  */
 import {
   createOrbitDB,
+  Entry,
   Identities,
   parseAddress,
   useAccessController,
@@ -83,6 +84,10 @@ import {
   withoutStaleIdentityCache,
 } from "@le-space/orbitdb-identity-provider-webauthn-did";
 import OrbitDBIdentityProviderDID from "@orbitdb/identity-provider-did";
+import {
+  OrbitDBNostrIdentityProviderFunction,
+  configureNostrIdentity,
+} from "@le-space/orbitdb-identity-provider-nostr";
 import * as KeyDIDResolver from "key-did-resolver";
 import { unixfs } from "@helia/unixfs";
 import { CID } from "multiformats/cid";
@@ -100,6 +105,8 @@ import {
   type PinningHttpHandlers,
   type StreamPinnedCidResult,
 } from "./metrics.js";
+import { incHeldOpenClosed, incHeldOpenReopened } from "./metrics.js";
+import type { CloseReason, HeldOpenCandidate } from "./unfollowed-databases.js";
 import { syncLog, logSyncStats } from "../utils/logger.js";
 import { loggingConfig } from "../config/logging.js";
 import type { StorageInventory } from "./storage-inventory.js";
@@ -147,6 +154,12 @@ const HEADS_IN_FLIGHT_MAX_WAIT_MS = 15_000;
  * subscribers dial it.
  */
 const HEADS_IN_FLIGHT_QUIET_MS = 300;
+/** How long a message on a held-open database's topic is kept for its close. */
+const RECENT_TOPIC_MESSAGES_MS = 60_000;
+/** At most this many of them per database, */
+const RECENT_TOPIC_MESSAGES_MAX = 32;
+/** and at most this many bytes. */
+const RECENT_TOPIC_MESSAGES_MAX_BYTES = 256 * 1024;
 
 /** Joins a database's log has running, as counted by {@link DatabaseService.trackJoins}. */
 type JoinActivity = { inFlight: number; lastActivityAt: number };
@@ -301,11 +314,77 @@ export class DatabaseService {
   /** Pending batch timer of each watched database, by address. */
   updateTimers: Map<string, any>;
   /** The `update` listener on each watched database, by address. */
-  eventHandlers: Map<string, { db: any; onUpdate: (entry: any) => void }>;
+  eventHandlers: Map<
+    string,
+    {
+      db: any;
+      onUpdate: (entry: any) => void;
+      /** The updates not handled yet; they are the caller's from then on. */
+      takePending: () => any[];
+    }
+  >;
   syncInFlight: Map<string, InFlightRecord<void>>;
   openInFlight: Map<string, InFlightRecord<any>>;
   databaseUseCounts: Map<string, number>;
   pinnedOpenDatabases: Map<string, any>;
+  /**
+   * When each held-open database was last used: held open, an entry arrived,
+   * a sync or a heads exchange worked on it, a peer subscribed to it, or it
+   * was last seen followed. What "least recently used" and the quiet time of
+   * {@link DatabaseService.closeUnfollowedDatabase} are measured from.
+   */
+  heldOpenLastUsedAt: Map<string, number>;
+  /**
+   * Databases something is working on right now, with how many are at it: a
+   * sync (the database and its access-controller database), an on-demand
+   * heads exchange, a `/pinning/has-entry` scan. Not closed meanwhile.
+   */
+  private readonly busyDatabases = new Map<string, number>();
+  /**
+   * Databases being closed by {@link DatabaseService.closeUnfollowedDatabase},
+   * with the promise of the close. OrbitDB hands out the closing instance
+   * until the close has finished, so an open waits for it.
+   */
+  private readonly closingDatabases = new Map<string, Promise<void>>();
+  /**
+   * Databases closed for want of a follower and not opened since. They are on
+   * disk; this is the list the relay reopens from when one is followed again.
+   */
+  private readonly closedUnfollowed = new Set<string>();
+  /**
+   * Whether held-open databases may be closed (a limit is set). Set by the
+   * replication handlers; off, nothing below costs anything.
+   */
+  closingEnabled = false;
+  /**
+   * How many connected peers sent subscriptions the relay could not read;
+   * while there are any, nothing is closed. Set by the replication handlers.
+   */
+  peersWithUnreadableSubscriptions: (() => number) | null = null;
+  /**
+   * Every database open through {@link DatabaseService.openDatabase}, until
+   * its close: what {@link DatabaseService.groupOf} reads besides the held-open
+   * ones.
+   */
+  private readonly openInstances = new Map<string, any>();
+  /**
+   * Opens that wait or run, with the access-controller database each may be
+   * handed (`undefined`: not known). A close does not begin on a group one of
+   * them may touch.
+   */
+  private readonly pendingOpens = new Set<{
+    address: string;
+    accessController: string | null | undefined;
+  }>();
+  /** The access-controller database each database reads, from its manifest. */
+  private readonly accessControllerByDatabase = new Map<string, string | null>();
+  /** Lately arrived messages per held-open database, for its close. */
+  private readonly recentTopicMessages = new Map<
+    string,
+    Array<{ at: number; data: Uint8Array }>
+  >();
+  /** How often a database was closed for want of a follower, and reopened. */
+  heldOpenCounters: { closedQuiet: number; closedCap: number; reopened: number };
   pinQueue: PQueue;
   queuedImageCids: Set<string>;
   pinnedImageCids: Set<string>;
@@ -336,7 +415,10 @@ export class DatabaseService {
    * The blockstore on disk, when the embedder hands it over. `holdsOnDisk`
    * asks it rather than `ipfs.blockstore`, which may go to the network.
    */
-  localBlockstore: { has: (cid: any) => boolean | Promise<boolean> } | null;
+  localBlockstore: {
+    has: (cid: any) => boolean | Promise<boolean>;
+    get?: (cid: any) => unknown;
+  } | null;
   knownDatabasesByAddress: Set<string>;
   /**
    * Called with the address of every database `openDatabase` opened, once
@@ -367,6 +449,8 @@ export class DatabaseService {
     this.openInFlight = new Map();
     this.databaseUseCounts = new Map();
     this.pinnedOpenDatabases = new Map();
+    this.heldOpenLastUsedAt = new Map();
+    this.heldOpenCounters = { closedQuiet: 0, closedCap: 0, reopened: 0 };
     this.pinQueue = new PQueue({ concurrency: 4 });
     this.queuedImageCids = new Set();
     this.pinnedImageCids = new Set();
@@ -698,6 +782,574 @@ export class DatabaseService {
   }
 
   /**
+   * Keep a database open: OrbitDB replicates it and answers its heads
+   * protocol, and the relay stays subscribed to its topic. The one place a
+   * database enters {@link DatabaseService.pinnedOpenDatabases}.
+   *
+   * @param dbAddress - The database's address.
+   * @param db - The open database; the caller's reference becomes the one the
+   * held-open database keeps.
+   */
+  private holdOpen(dbAddress: string, db: any): void {
+    this.pinnedOpenDatabases.set(dbAddress, db);
+    this.heldOpenLastUsedAt.set(dbAddress, Date.now());
+    if (this.closedUnfollowed.delete(dbAddress)) {
+      this.heldOpenCounters.reopened++;
+      incHeldOpenReopened();
+      syncLog("Opened a database again that was closed for want of a follower:", {
+        dbAddress,
+        dbName: this.orbitDbNameByAddress.get(dbAddress) ?? null,
+      });
+    }
+  }
+
+  /** Note that a held-open database was used just now. */
+  touchHeldOpen(dbAddress: string): void {
+    if (this.pinnedOpenDatabases.has(dbAddress)) {
+      this.heldOpenLastUsedAt.set(dbAddress, Date.now());
+    }
+  }
+
+  private markBusy(dbAddress: string): void {
+    this.busyDatabases.set(
+      dbAddress,
+      (this.busyDatabases.get(dbAddress) ?? 0) + 1,
+    );
+  }
+
+  private unmarkBusy(dbAddress: string): void {
+    const count = (this.busyDatabases.get(dbAddress) ?? 0) - 1;
+    if (count > 0) this.busyDatabases.set(dbAddress, count);
+    else this.busyDatabases.delete(dbAddress);
+    this.touchHeldOpen(dbAddress);
+  }
+
+  /** Whether the relay closed this database for want of a follower and has not opened it since. */
+  wasClosedUnfollowed(dbAddress: string): boolean {
+    return this.closedUnfollowed.has(dbAddress);
+  }
+
+  /** The databases closed for want of a follower and not opened since. */
+  closedUnfollowedAddresses(): string[] {
+    return Array.from(this.closedUnfollowed);
+  }
+
+  /**
+   * The OrbitDB database a database's access controller reads, if it has
+   * one. OrbitDB closes that database together with the database that uses
+   * it.
+   */
+  private accessControllerDatabaseOf(db: any): string | null {
+    const address = db?.access?.address;
+    return this.normalizeOrbitdbAccessAddress(
+      typeof address === "string" ? address : null,
+    );
+  }
+
+  /**
+   * Every database OrbitDB has open that the relay knows of, by address: the
+   * ones held open, and the ones open for a moment (a sync, an on-demand heads
+   * exchange). An access-controller database OrbitDB opened by itself is in
+   * neither until the relay holds it open.
+   */
+  private openDatabasesByAddress(): Map<string, any> {
+    const open = new Map<string, any>(this.openInstances);
+    for (const [address, db] of this.pinnedOpenDatabases) open.set(address, db);
+    return open;
+  }
+
+  /**
+   * The databases that go together when one of them is closed. OrbitDB opens
+   * an access-controller database once and hands the same instance to every
+   * database that reads it, and closing any one of those closes it
+   * (`access.close`). So an access-controller database and every open
+   * database that reads it are one group: closed together or not at all. A
+   * database without an OrbitDB access-controller database is a group by
+   * itself.
+   *
+   * @returns The group's key (the access-controller database's address, or
+   * the database's own), its readers and the access-controller database,
+   * with the instance of each that is open (null when OrbitDB has it open
+   * but the relay does not know the instance).
+   */
+  private groupOf(
+    dbAddress: string,
+    open: Map<string, any> = this.openDatabasesByAddress(),
+  ): {
+    key: string;
+    readers: Array<{ address: string; db: any }>;
+    accessController: { address: string; db: any } | null;
+  } {
+    const own = open.get(dbAddress);
+    const readsOwn = (db: any) => this.accessControllerDatabaseOf(db) === dbAddress;
+    // Is this database the access-controller database of an open one?
+    const isController = Array.from(open.values()).some(readsOwn);
+    const key = isController
+      ? dbAddress
+      : (this.accessControllerDatabaseOf(own) ?? dbAddress);
+    if (key === dbAddress && !isController) {
+      return { key, readers: [{ address: dbAddress, db: own ?? null }], accessController: null };
+    }
+    const readers: Array<{ address: string; db: any }> = [];
+    for (const [address, db] of open) {
+      if (address !== key && this.accessControllerDatabaseOf(db) === key) {
+        readers.push({ address, db });
+      }
+    }
+    return {
+      key,
+      readers,
+      accessController: { address: key, db: open.get(key) ?? null },
+    };
+  }
+
+  /**
+   * What closing a held-open database closes: its group
+   * ({@link DatabaseService.groupOf}), readers first, the access-controller
+   * database last. Null when the group may not be closed now:
+   *   - one of its databases is open but not held open: something is using
+   *     it for a moment (a sync, an on-demand heads exchange);
+   *   - a sync, an on-demand heads exchange or an entry scan is working on one
+   *     of them;
+   *   - an open is waiting or running that may be handed one of them: OrbitDB
+   *     opens an access-controller database inside `open()`, where the relay
+   *     cannot make it wait ({@link DatabaseService.openDatabase}).
+   *
+   * @param dbAddress - A held-open database.
+   * @param open - {@link DatabaseService.openDatabasesByAddress}, when the
+   * caller already has it.
+   */
+  private closeGroupOf(
+    dbAddress: string,
+    open: Map<string, any> = this.openDatabasesByAddress(),
+  ): Array<{ address: string; db: any; isAccessController: boolean }> | null {
+    if (!this.pinnedOpenDatabases.has(dbAddress)) return null;
+    const { readers, accessController } = this.groupOf(dbAddress, open);
+    const group = [
+      ...readers.map((reader) => ({ ...reader, isAccessController: false })),
+      ...(accessController
+        ? [{ ...accessController, isAccessController: true }]
+        : []),
+    ];
+    for (const { address, db } of group) {
+      const held = this.pinnedOpenDatabases.get(address);
+      if (db != null && held !== db) return null;
+      if (this.busyDatabases.has(address) || this.syncInFlight.has(address)) {
+        return null;
+      }
+    }
+    // An open of one of them, or of a database that may be handed one, is
+    // noted from before OrbitDB is asked until it has finished. (A database
+    // being closed is not held open any more, so it is not in a group.)
+    for (const intent of this.pendingOpens) {
+      if (
+        intent.accessController === undefined ||
+        group.some(
+          ({ address }) =>
+            address === intent.address || address === intent.accessController,
+        )
+      ) {
+        return null;
+      }
+    }
+    return group;
+  }
+
+  /**
+   * What the relay knows about the databases it holds open, for
+   * `chooseDatabasesToClose`: one candidate per group
+   * ({@link DatabaseService.groupOf}), since a group is closed as a whole. A
+   * group is followed when one of its databases is, and counts as used now
+   * then; otherwise it was last used when its most recently used database
+   * was.
+   *
+   * @param isFollowed - Whether a connected peer that is not another relay is
+   * subscribed to the topic of this address.
+   */
+  heldOpenCandidates(
+    isFollowed: (dbAddress: string) => boolean,
+  ): HeldOpenCandidate[] {
+    const now = Date.now();
+    const open = this.openDatabasesByAddress();
+    const seen = new Set<string>();
+    const candidates: HeldOpenCandidate[] = [];
+    for (const dbAddress of this.pinnedOpenDatabases.keys()) {
+      const { key, readers, accessController } = this.groupOf(dbAddress, open);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const members = (accessController ? [...readers, accessController] : readers)
+        .map(({ address }) => address)
+        .filter((address) => this.pinnedOpenDatabases.has(address));
+      const followed = members.some((address) => isFollowed(address));
+      if (followed) {
+        for (const address of members) this.heldOpenLastUsedAt.set(address, now);
+      }
+      candidates.push({
+        address: dbAddress,
+        lastUsedAt: Math.max(
+          ...members.map((address) => this.heldOpenLastUsedAt.get(address) ?? now),
+        ),
+        followed,
+        closable: this.closeGroupOf(dbAddress, open) != null,
+        size: members.length,
+      });
+    }
+    return candidates;
+  }
+
+  /**
+   * Close a held-open database that nobody connected follows.
+   *
+   * Closed is not deleted. The entries, the inventory record and the media
+   * pins stay on disk; the relay leaves the database's topic and stops
+   * answering its heads protocol by itself. It is opened again by a sync when
+   * a connected peer subscribes to the topic, or by the on-demand heads
+   * handler when a peer dials its heads protocol: the state every database is
+   * in after a restart.
+   *
+   * Nothing that is on its way is dropped:
+   *   1. Not closed while heads are in flight
+   *      ({@link DatabaseService.hasHeadsInFlight}), while something is
+   *      working on it ({@link DatabaseService.closeGroupOf}), within
+   *      {@link HEADS_IN_FLIGHT_QUIET_MS} of its last use (a peer that just
+   *      subscribed is being dialled for its heads), or once it is followed.
+   *      All of that is checked again after the wait, and from that check to
+   *      the point where the database counts as closing nothing else runs.
+   *   2. From then on {@link DatabaseService.isHeldOpen} is false, so a peer
+   *      that subscribes now gets a sync queued, and
+   *      {@link DatabaseService.openDatabase} waits for the close before it
+   *      opens the database again.
+   *   3. OrbitDB's Sync is stopped first: no new heads exchange and no new
+   *      message reaches this instance. Exchanges it had already taken are
+   *      waited for, and their entries are joined and stored.
+   *   4. Entries the update watcher has not handled yet get their media
+   *      pinned and the proof recorded.
+   *   5. Then the database is closed.
+   *
+   * @param dbAddress - A held-open database.
+   * @param reason - Why: its quiet time has passed, or the cap was reached.
+   * @param isFollowed - As for {@link DatabaseService.heldOpenCandidates};
+   * asked again right before the close.
+   * @returns True when the database was closed.
+   */
+  async closeUnfollowedDatabase(
+    dbAddress: string,
+    reason: CloseReason,
+    isFollowed: (dbAddress: string) => boolean,
+  ): Promise<boolean> {
+    if (!this.pinnedOpenDatabases.has(dbAddress) || this.isShuttingDown) {
+      return false;
+    }
+
+    const closableGroup = () => {
+      if (this.isShuttingDown) return null;
+      const group = this.closeGroupOf(dbAddress);
+      if (group == null) return null;
+      if (group.some(({ address }) => isFollowed(address))) return null;
+      return group;
+    };
+    /** The same databases, each still the same instance. */
+    const sameGroup = (
+      a: Array<{ address: string; db: any }>,
+      b: Array<{ address: string; db: any }>,
+    ) =>
+      a.length === b.length &&
+      a.every(
+        (member, index) =>
+          member.address === b[index].address && member.db === b[index].db,
+      );
+
+    const before = closableGroup();
+    if (before == null) return false;
+    for (const member of before) {
+      if (member.db && this.hasHeadsInFlight(member.address, member.db)) {
+        await this.waitForHeadsInFlight(member.address, member.db);
+      }
+    }
+
+    // Decided here. No await between this check and the closing marker below.
+    const group = closableGroup();
+    if (group == null || !sameGroup(before, group)) return false;
+    if (
+      group.some(
+        (member) =>
+          member.db && this.hasHeadsInFlight(member.address, member.db),
+      )
+    ) {
+      return false;
+    }
+    const lastUsedAt = Math.max(
+      ...group.map(({ address }) => this.heldOpenLastUsedAt.get(address) ?? 0),
+    );
+    if (Date.now() - lastUsedAt < HEADS_IN_FLIGHT_QUIET_MS) return false;
+
+    let closed!: () => void;
+    const closing = new Promise<void>((resolve) => {
+      closed = resolve;
+    });
+    for (const { address, db: member } of group) {
+      this.pinnedOpenDatabases.delete(address);
+      this.heldOpenLastUsedAt.delete(address);
+      this.databaseUseCounts.delete(address);
+      this.closingDatabases.set(address, closing);
+      // Known as closed from now on, so a sync queued for a peer that
+      // subscribes during the close publishes the heads when it is done.
+      // Only what the relay held open itself is counted.
+      if (member != null) this.closedUnfollowed.add(address);
+    }
+
+    const open = group.filter((member) => member.db != null);
+    try {
+      // All stopped before anything else is awaited: each one's handler is
+      // gone before the event loop takes another stream.
+      await Promise.all(
+        open.map(async ({ db: member }) => {
+          try {
+            await member?.sync?.stop?.();
+          } catch {
+            // closing anyway
+          }
+        }),
+      );
+      for (const member of open) {
+        // Stopping Sync dropped the messages it had not started on.
+        await this.applyMessagesLeftAtClose(member.address, member.db);
+        await this.waitForHeadsInFlight(member.address, member.db);
+        await this.handleUpdatesLeftAtClose(member.address, member.db);
+      }
+      // Readers first. Each one's access controller would close the shared
+      // access-controller database (`access.close`); only the last one does.
+      const accessController = group.find((member) => member.isAccessController);
+      const readers = open.filter((member) => !member.isAccessController);
+      for (const [index, reader] of readers.entries()) {
+        const access = reader.db?.access;
+        if (
+          accessController != null &&
+          index < readers.length - 1 &&
+          typeof access?.close === "function"
+        ) {
+          access.close = async () => {};
+        }
+        await this.closeDatabaseSilently(reader.db);
+      }
+      const last = readers.at(-1)?.db;
+      if (
+        accessController?.db != null &&
+        typeof last?.access?.close !== "function"
+      ) {
+        await this.closeDatabaseSilently(accessController.db);
+      }
+    } finally {
+      for (const { address, db: member } of group) {
+        this.unwatchDatabaseUpdates(address);
+        this.recentTopicMessages.delete(address);
+        this.closingDatabases.delete(address);
+        if (member == null) continue;
+        if (reason === "cap") this.heldOpenCounters.closedCap++;
+        else this.heldOpenCounters.closedQuiet++;
+        incHeldOpenClosed(reason);
+      }
+      closed();
+    }
+    syncLog(
+      "Closed a database nobody connected follows; it stays on disk:",
+      inspect(
+        {
+          dbAddress,
+          dbName: this.orbitDbNameByAddress.get(dbAddress) ?? null,
+          reason,
+          closedWith: group
+            .map(({ address }) => address)
+            .filter((address) => address !== dbAddress),
+          heldOpen: this.pinnedOpenDatabases.size,
+        },
+        { depth: null, colors: false, compact: false },
+      ),
+    );
+    return true;
+  }
+
+  /**
+   * Open again, from disk, a database closed for want of a follower, and hold
+   * it open: OrbitDB subscribes to its topic and exchanges heads with the
+   * peers subscribed to it, and new entries are handled by the update
+   * watcher. Its access-controller database, if it is an OrbitDB database,
+   * is opened and held open first. Nothing is fetched or waited for beyond
+   * the opens: the relay had the entries when it closed the database.
+   *
+   * The opens go through {@link DatabaseService.openDatabase}, so they wait
+   * for a close of either that is running.
+   *
+   * @returns True when the database is held open now (also when something
+   * else held it open meanwhile); false when it was not closed this way, or
+   * could not be opened, and a sync should try.
+   */
+  async reopenClosedDatabase(dbAddress: string): Promise<boolean> {
+    if (this.isShuttingDown) return false;
+    if (this.pinnedOpenDatabases.has(dbAddress)) return true;
+    if (!this.closedUnfollowed.has(dbAddress)) return false;
+    const accessController = await this.accessControllerDatabaseFor(dbAddress);
+    if (accessController === undefined) return false;
+    const busy = [dbAddress, ...(accessController ? [accessController] : [])];
+    for (const address of busy) this.markBusy(address);
+    let aclDb: any = null;
+    let db: any = null;
+    try {
+      if (accessController) {
+        aclDb = await this.retainOpenDatabase(accessController);
+      }
+      db = await this.retainOpenDatabase(dbAddress);
+      if (this.isShuttingDown) return false;
+      if (!this.pinnedOpenDatabases.has(dbAddress)) {
+        this.holdOpen(dbAddress, db);
+        this.watchDatabaseUpdates(dbAddress, db);
+        db = null;
+      }
+      if (aclDb && accessController && !this.pinnedOpenDatabases.has(accessController)) {
+        this.holdOpen(accessController, aclDb);
+        this.watchDatabaseUpdates(accessController, aclDb);
+        aclDb = null;
+      }
+      return true;
+    } catch (error: any) {
+      syncLog(
+        "Could not open a closed database again from disk:",
+        dbAddress,
+        error?.message || String(error),
+      );
+      return false;
+    } finally {
+      // References not handed to the held-open database go back; one to the
+      // instance something else holds open only lowers the count.
+      for (const [address, instance] of [
+        [dbAddress, db],
+        [accessController, aclDb],
+      ] as Array<[string | null, any]>) {
+        if (instance == null || address == null) continue;
+        if (this.pinnedOpenDatabases.get(address) === instance) {
+          const count = (this.databaseUseCounts.get(address) ?? 1) - 1;
+          if (count > 0) this.databaseUseCounts.set(address, count);
+          else this.databaseUseCounts.delete(address);
+        } else {
+          await this.releaseOpenDatabase(address, instance);
+        }
+      }
+      for (const address of busy) this.unmarkBusy(address);
+    }
+  }
+
+  /**
+   * Note a message that arrived on the topic of a held-open database. OrbitDB's
+   * Sync queues each message behind the work it has already taken (a heads
+   * exchange can take seconds), and stopping Sync drops the ones it has not
+   * started on. A close applies them again from here
+   * ({@link DatabaseService.applyMessagesLeftAtClose}). Kept for
+   * {@link RECENT_TOPIC_MESSAGES_MS}, at most {@link RECENT_TOPIC_MESSAGES_MAX}
+   * and {@link RECENT_TOPIC_MESSAGES_MAX_BYTES} per database, and only while
+   * closing is switched on.
+   */
+  noteTopicMessage(dbAddress: string, data: Uint8Array | null | undefined): void {
+    if (!this.closingEnabled || !(data instanceof Uint8Array)) return;
+    if (!this.pinnedOpenDatabases.has(dbAddress)) return;
+    this.touchHeldOpen(dbAddress);
+    const now = Date.now();
+    const kept = (this.recentTopicMessages.get(dbAddress) ?? []).filter(
+      (message) => now - message.at < RECENT_TOPIC_MESSAGES_MS,
+    );
+    kept.push({ at: now, data });
+    let bytes = kept.reduce((sum, message) => sum + message.data.byteLength, 0);
+    while (
+      kept.length > 0 &&
+      (kept.length > RECENT_TOPIC_MESSAGES_MAX ||
+        bytes > RECENT_TOPIC_MESSAGES_MAX_BYTES)
+    ) {
+      bytes -= kept.shift()!.data.byteLength;
+    }
+    if (kept.length > 0) this.recentTopicMessages.set(dbAddress, kept);
+    else this.recentTopicMessages.delete(dbAddress);
+  }
+
+  /** Forget kept topic messages older than {@link RECENT_TOPIC_MESSAGES_MS}. */
+  forgetOldTopicMessages(): void {
+    const now = Date.now();
+    for (const [dbAddress, kept] of this.recentTopicMessages) {
+      const recent = kept.filter((message) => now - message.at < RECENT_TOPIC_MESSAGES_MS);
+      if (recent.length === 0) this.recentTopicMessages.delete(dbAddress);
+      else if (recent.length < kept.length) this.recentTopicMessages.set(dbAddress, recent);
+    }
+  }
+
+  /**
+   * Join the entries of the messages that arrived lately on a database's
+   * topic, after its Sync was stopped and before it is closed. An entry the
+   * log has is skipped by the log; a new one is joined (the access controller
+   * decides, as for any entry) and announced as an update, as OrbitDB does.
+   */
+  private async applyMessagesLeftAtClose(dbAddress: string, db: any): Promise<void> {
+    const messages = this.recentTopicMessages.get(dbAddress) ?? [];
+    this.recentTopicMessages.delete(dbAddress);
+    const log = db?.log;
+    if (messages.length === 0 || typeof log?.joinEntry !== "function") return;
+    for (const { data } of messages) {
+      try {
+        const entry = await Entry.decode(
+          data,
+          log.encryption?.replication?.decrypt,
+          log.encryption?.data?.decrypt,
+        );
+        if (entry == null || (await log.has?.(entry.hash)) === true) continue;
+        if (await log.joinEntry(entry)) db.events?.emit?.("update", entry);
+      } catch (error: any) {
+        syncLog(
+          "Could not apply a message that arrived before a close:",
+          dbAddress,
+          error?.message || String(error),
+        );
+      }
+    }
+  }
+
+
+  /**
+   * Handle the entries of a database's update watcher that arrived too late
+   * for its batch timer, before the database is closed: media pinned, proof
+   * recorded. The database is still open and nothing more arrives.
+   */
+  private async handleUpdatesLeftAtClose(
+    dbAddress: string,
+    db: any,
+  ): Promise<void> {
+    const watcher = this.eventHandlers.get(dbAddress);
+    if (watcher == null || watcher.db !== db) return;
+    const updates = watcher.takePending();
+    if (updates.length === 0) return;
+    try {
+      const records = updates.map((entry) => ({
+        value: entry?.payload?.value ?? entry?.value ?? entry,
+      }));
+      this.rememberKnownDatabaseAddressesFromRecords(records);
+      const extracted = this.extractImageCids(records);
+      if (extracted.length > 0) {
+        this.logDiscoveredMediaCids(dbAddress, extracted, "updates");
+        this.enqueueImageCidsForPinning(extracted, dbAddress);
+      }
+      this.recordSyncProof(
+        dbAddress,
+        await this.snapshotLocalStateAfterSync(db, {
+          updates,
+          didReceiveUpdate: true,
+        }),
+      );
+    } catch (error: any) {
+      syncLog(
+        "Failed to handle the last updates of a database before closing it:",
+        dbAddress,
+        error?.message || String(error),
+      );
+    }
+  }
+
+  /**
    * Store a snapshot as the database's replication proof. One without a
    * positive entry count — an update burst, or an empty scan — does not
    * replace an earlier positive proof; it only refreshes its timestamp.
@@ -793,6 +1445,7 @@ export class DatabaseService {
 
     const onUpdate = (entry: any) => {
       if (entry) pending.push(entry);
+      this.touchHeldOpen(dbAddress);
       if (this.updateTimers.has(dbAddress)) return;
       const timer = setTimeout(() => {
         flush().catch((error: any) => {
@@ -808,7 +1461,15 @@ export class DatabaseService {
     };
 
     db.events.on("update", onUpdate);
-    this.eventHandlers.set(dbAddress, { db, onUpdate });
+    this.eventHandlers.set(dbAddress, {
+      db,
+      onUpdate,
+      takePending: () => {
+        const updates = pending;
+        pending = [];
+        return updates;
+      },
+    });
   }
 
   /** Detach {@link DatabaseService.watchDatabaseUpdates} from an address. */
@@ -894,7 +1555,14 @@ export class DatabaseService {
 
     await this.ensurePeerConnection(context?.connection?.remotePeer);
 
-    const db = await this.retainOpenDatabase(dbAddress);
+    this.markBusy(dbAddress);
+    let db: any;
+    try {
+      db = await this.retainOpenDatabase(dbAddress);
+    } catch (error) {
+      this.unmarkBusy(dbAddress);
+      throw error;
+    }
     const updates: any[] = [];
     const onUpdate = (entry: any) => {
       if (entry) updates.push(entry);
@@ -921,8 +1589,12 @@ export class DatabaseService {
       }
     } finally {
       db?.events?.off?.("update", onUpdate);
-      if (!heldOpen) {
-        await this.releaseOpenDatabase(dbAddress, db, context.stream);
+      try {
+        if (!heldOpen) {
+          await this.releaseOpenDatabase(dbAddress, db, context.stream);
+        }
+      } finally {
+        this.unmarkBusy(dbAddress);
       }
     }
   }
@@ -977,7 +1649,7 @@ export class DatabaseService {
       }
     }
     this.recordSyncProof(dbAddress, snapshot);
-    this.pinnedOpenDatabases.set(dbAddress, db);
+    this.holdOpen(dbAddress, db);
     this.watchDatabaseUpdates(dbAddress, db);
     syncLog(
       "Holding database open after an on-demand heads exchange:",
@@ -1067,6 +1739,17 @@ export class DatabaseService {
         // conflating them is what made the old `totalPinned` unusable as a
         // storage figure.
         pins: this.pinCounts(),
+        // Databases closed for want of a follower, and opened again. Counted
+        // since this process started; `closedNow` are on disk and closed.
+        heldOpen: {
+          open: this.pinnedOpenDatabases.size,
+          closedNow: this.closedUnfollowed.size,
+          ...this.heldOpenCounters,
+          // Connected peers whose subscriptions could not be read: nothing
+          // is closed while there are any.
+          peersWithUnreadableSubscriptions:
+            this.peersWithUnreadableSubscriptions?.() ?? 0,
+        },
         inventory: this.inventory?.summary() ?? null,
         // Null until the first measurement completes; `stale` and `ageMs` say
         // how old the figures are rather than making the caller wait for new
@@ -1181,6 +1864,18 @@ export class DatabaseService {
   ): Promise<PinningHasEntryResult> {
     const db = this.pinnedOpenDatabases.get(dbAddress);
     if (!db) {
+      // Closed because nobody followed it, or not opened since a restart.
+      if (await this.holdsOnDisk(dbAddress)) {
+        const onDisk = await this.hasEntryInLocalBlockstore(dbAddress, entryHash);
+        if (onDisk != null) {
+          return {
+            ok: true,
+            hasEntry: onDisk,
+            entryCount: null,
+            source: "blockstore (database closed)",
+          };
+        }
+      }
       return {
         ok: true,
         hasEntry: null,
@@ -1192,6 +1887,54 @@ export class DatabaseService {
     const matches = (row: any): boolean =>
       row != null && typeof row === "object" && row.hash === entryHash;
 
+    this.markBusy(dbAddress);
+    try {
+      return await this.scanForEntry(db, matches);
+    } finally {
+      this.unmarkBusy(dbAddress);
+    }
+  }
+
+  /**
+   * Whether an entry of a database that is not open is on the relay's disk,
+   * read from the local blockstore without opening the database or asking
+   * the network. The entry counts only if it belongs to this database: its
+   * log id is the database's address.
+   *
+   * This says "the relay holds this entry", not "this entry is in the open
+   * database's current state", which is what the scan of an open database
+   * answers.
+   *
+   * @returns true or false, or null when the blockstore cannot say (none
+   * attached, or the hash is not a CID).
+   */
+  private async hasEntryInLocalBlockstore(
+    dbAddress: string,
+    entryHash: string,
+  ): Promise<boolean | null> {
+    const blockstore = this.localBlockstore;
+    if (blockstore == null || typeof blockstore.get !== "function") return null;
+    let cid: CID;
+    try {
+      cid = CID.parse(entryHash, base58btc);
+    } catch {
+      return null;
+    }
+    try {
+      if ((await blockstore.has(cid)) !== true) return false;
+      const bytes = await collectUint8Array(await blockstore.get(cid));
+      const { value } = await Block.decode({ bytes, codec: dagCbor, hasher: sha256 });
+      return (value as { id?: unknown } | null)?.id === dbAddress;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The scan of {@link DatabaseService.hasLocalOrbitDBEntry}, on an open database. */
+  private async scanForEntry(
+    db: any,
+    matches: (row: any) => boolean,
+  ): Promise<PinningHasEntryResult> {
     if (typeof db.all === "function") {
       try {
         const all = await db.all();
@@ -1449,6 +2192,9 @@ export class DatabaseService {
         manifest?.accessController || null,
       );
       this.rememberKnownDatabaseAddress(aclDbAddress);
+      // Neither is closed for want of a follower while this sync works on it.
+      const busy = [dbAddress, ...(aclDbAddress ? [aclDbAddress] : [])];
+      for (const address of busy) this.markBusy(address);
 
       try {
         aclDb = await this.preOpenAccessController(dbAddress, { manifest });
@@ -1614,13 +2360,13 @@ export class DatabaseService {
           // the native heads protocol registration and identify-push
           // notifications. Do not promote an early empty discovery pass: it
           // must be allowed to close and reopen once writer heads are present.
-          this.pinnedOpenDatabases.set(dbAddress, db);
+          this.holdOpen(dbAddress, db);
           // Usually attached when the sync opened it; again here in case a
           // concurrent sync, which used this database only as its access
           // controller, detached it in the meantime.
           this.watchDatabaseUpdates(dbAddress, db);
           if (aclDb && aclDbAddress) {
-            this.pinnedOpenDatabases.set(aclDbAddress, aclDb);
+            this.holdOpen(aclDbAddress, aclDb);
             this.watchDatabaseUpdates(aclDbAddress, aclDb);
           }
           if (receivedUpdate) {
@@ -1658,6 +2404,7 @@ export class DatabaseService {
         ) {
           await this.releaseOpenDatabase(aclDbAddress, aclDb);
         }
+        for (const address of busy) this.unmarkBusy(address);
       }
 
       return {
@@ -1690,7 +2437,8 @@ export class DatabaseService {
    *
    * Registers the identity providers the todo app uses — `did` (with a
    * key-DID resolver), `webauthn` (worker WebAuthn + keystore) and
-   * `webauthn-varsig` (hardware varsig) — on top of the `publickey` provider
+   * `webauthn-varsig` (hardware varsig) — and `nostr` (a key in a NIP-07
+   * browser extension, which pad offers) on top of the `publickey` provider
    * built into @orbitdb/core, and the access controllers `ipfs`
    * ({@link IPFSAccessController}), `todo-delegation`
    * ({@link DelegatedTodoAccessController}) and `orbitdb-deferred`
@@ -1719,6 +2467,13 @@ export class DatabaseService {
       type: "webauthn-varsig",
       verifyIdentity: verifyVarsigIdentity,
     } as any);
+    // A key in a NIP-07 browser extension (type: nostr). Its statement names
+    // the app it was signed for, and an app accepts only its own; the relay
+    // keeps what any app writes, and every app checks again. The setting is
+    // per process and read at each verification: an embedder that wants fewer
+    // apps calls `configureNostrIdentity({ apps })` after the relay started.
+    useIdentityProvider(OrbitDBNostrIdentityProviderFunction as any);
+    configureNostrIdentity({ anyApp: true });
     useAccessController(IPFSAccessController as any);
     useAccessController(DelegatedTodoAccessController as any);
     useAccessController(DeferredOrbitDBAccessController as any);
@@ -2922,6 +3677,74 @@ export class DatabaseService {
       return await existing.promise;
     }
 
+    if (this.closingEnabled) {
+      return await this.openDatabaseAfterCloses(dbAddress);
+    }
+    return await this.openDatabaseNow(dbAddress);
+  }
+
+  /**
+   * {@link DatabaseService.openDatabase} while databases may be closed for
+   * want of a follower. A database being closed is still the instance OrbitDB
+   * hands out until its close has finished, and so is its access-controller
+   * database, which OrbitDB opens by itself inside `open()` (where the relay
+   * cannot make it wait). Opening either now would give the caller a database
+   * that closes under it, or one whose access controller does.
+   *
+   * So the open first learns which access-controller database it may be
+   * handed (from the manifest, before OrbitDB is asked), notes that, so that
+   * no close of either begins from then on, and waits for the closes of
+   * either that are running. One whose manifest cannot be read waits for
+   * every close running, and holds back every close until it is done.
+   */
+  private async openDatabaseAfterCloses(dbAddress: string): Promise<any> {
+    const accessController = await this.accessControllerDatabaseFor(dbAddress);
+    const intent = { address: dbAddress, accessController };
+    this.pendingOpens.add(intent);
+    try {
+      const running = Array.from(this.closingDatabases)
+        .filter(
+          ([address]) =>
+            accessController === undefined ||
+            address === dbAddress ||
+            address === accessController,
+        )
+        .map(([, closing]) => closing);
+      if (running.length > 0) await Promise.all(running);
+      // Another caller may have begun the same open meanwhile.
+      const existing = this.openInFlight.get(dbAddress);
+      if (existing) return await existing.promise;
+      return await this.openDatabaseNow(dbAddress);
+    } finally {
+      this.pendingOpens.delete(intent);
+    }
+  }
+
+  /**
+   * The access-controller database a database reads, read from its manifest
+   * (the network may be asked, within the manifest timeout). Null for one
+   * whose access controller is not an OrbitDB database; `undefined` when the
+   * manifest cannot be read.
+   */
+  private async accessControllerDatabaseFor(
+    dbAddress: string,
+  ): Promise<string | null | undefined> {
+    if (this.accessControllerByDatabase.has(dbAddress)) {
+      return this.accessControllerByDatabase.get(dbAddress);
+    }
+    const manifest = await this.loadManifest(dbAddress, { quiet: true });
+    if (manifest == null) return undefined;
+    const accessController = this.normalizeOrbitdbAccessAddress(
+      typeof manifest.accessController === "string"
+        ? manifest.accessController
+        : null,
+    );
+    this.accessControllerByDatabase.set(dbAddress, accessController);
+    return accessController;
+  }
+
+  /** Ask OrbitDB to open a database; the body of {@link DatabaseService.openDatabase}. */
+  private async openDatabaseNow(dbAddress: string): Promise<any> {
     const openPromise = this.orbitdb.open(dbAddress);
     this.openInFlight.set(dbAddress, {
       promise: openPromise,
@@ -2931,6 +3754,7 @@ export class DatabaseService {
       const db = await openPromise;
       this.installNonFatalDatabaseErrorHandlers(db, dbAddress);
       this.trackJoins(db);
+      this.noteOpenInstance(dbAddress, db);
       try {
         this.onDatabaseOpened?.(dbAddress);
       } catch (error: any) {
@@ -2946,6 +3770,25 @@ export class DatabaseService {
         this.openInFlight.delete(dbAddress);
       }
     }
+  }
+
+  /**
+   * Remember an instance OrbitDB opened until it closes, and which
+   * access-controller database it reads.
+   */
+  private noteOpenInstance(dbAddress: string, db: any): void {
+    if (db == null) return;
+    this.accessControllerByDatabase.set(
+      dbAddress,
+      this.accessControllerDatabaseOf(db),
+    );
+    if (this.openInstances.get(dbAddress) === db) return;
+    this.openInstances.set(dbAddress, db);
+    db.events?.once?.("close", () => {
+      if (this.openInstances.get(dbAddress) === db) {
+        this.openInstances.delete(dbAddress);
+      }
+    });
   }
 
   /**
@@ -3041,6 +3884,12 @@ export class DatabaseService {
    * be joined against a closed log and lost. If the database is retained again
    * during that wait, the new holder closes it when it is done.
    *
+   * OrbitDB closes the database of an `orbitdb` or `orbitdb-deferred` access
+   * controller with the database that reads it, and every reader shares that
+   * one instance. The close goes through
+   * {@link DatabaseService.closeReleasedDatabase}, which does not close a
+   * controller database another open database still reads.
+   *
    * @param dbAddress - The address being released.
    * @param db - The database instance to close if this was the last reference.
    * @param ignoreStream - The releasing caller's own heads stream, which is not
@@ -3063,11 +3912,89 @@ export class DatabaseService {
           return;
         }
       }
-      await this.closeDatabaseSilently(db);
+      await this.closeReleasedDatabase(dbAddress, db);
       return;
     }
 
     this.databaseUseCounts.set(dbAddress, current - 1);
+  }
+
+  /**
+   * Close a database its last holder released, without closing an
+   * access-controller database that another open database still reads.
+   *
+   * OrbitDB hands every reader of an access-controller database the same
+   * instance and closes it with each of them (`access.close`), which the
+   * per-address use counts do not see. "Another open database" is any
+   * {@link DatabaseService.openDatabasesByAddress} has besides this one: held
+   * open, or open for a moment by a sync or an on-demand heads exchange.
+   *
+   *   - It is itself the access-controller database of another open
+   *     database: left open. That database's access controller reads this
+   *     very instance, and OrbitDB closes it when that database closes.
+   *   - Its access-controller database is read by another open database, is
+   *     held open itself, or is retained by a sync: the database is closed,
+   *     but not its access controller's database
+   *     ({@link DatabaseService.closeWithoutAccessController}). Whoever still
+   *     uses it closes it.
+   *   - Otherwise both are closed, as OrbitDB does.
+   *
+   * The close path for unfollowed databases closes a whole group
+   * ({@link DatabaseService.closeGroupOf}); this is the rule for the older
+   * one (the end of a sync that found nothing, and the on-demand heads
+   * handler).
+   *
+   * @param dbAddress - The released database.
+   * @param db - Its instance.
+   */
+  private async closeReleasedDatabase(dbAddress: string, db: any): Promise<void> {
+    const others = Array.from(this.openDatabasesByAddress())
+      .filter(([address, other]) => address !== dbAddress && other !== db)
+      .map(([, other]) => other);
+    const readByAnother = (address: string) =>
+      others.some((other) => this.accessControllerDatabaseOf(other) === address);
+    if (readByAnother(dbAddress)) return;
+    const acl = this.accessControllerDatabaseOf(db);
+    if (
+      acl != null &&
+      acl !== dbAddress &&
+      (readByAnother(acl) ||
+        this.pinnedOpenDatabases.has(acl) ||
+        this.databaseUseCounts.has(acl))
+    ) {
+      await this.closeWithoutAccessController(db);
+      return;
+    }
+    await this.closeDatabaseSilently(db);
+  }
+
+  /**
+   * Close a database and leave its access controller's database open.
+   *
+   * OrbitDB's `Database.close()` ends with `access.close()`; that call is
+   * replaced on this database's own access controller, which is closed with
+   * it and used by nothing else, by its `release()` when it has one (the
+   * `orbitdb-deferred` controller detaches its listeners from the shared
+   * database) and by nothing otherwise. A controller that cannot be changed
+   * leaves the database open rather than close what another one reads.
+   *
+   * @param db - The database to close.
+   */
+  private async closeWithoutAccessController(db: any): Promise<void> {
+    const access = db?.access;
+    if (access != null && typeof access.close === "function") {
+      const release =
+        typeof access.release === "function"
+          ? () => access.release()
+          : async () => {};
+      try {
+        access.close = release;
+      } catch {
+        // frozen: assignment throws in strict mode
+      }
+      if (access.close !== release) return;
+    }
+    await this.closeDatabaseSilently(db);
   }
 
   /**
@@ -3600,6 +4527,8 @@ export class DatabaseService {
       this.unwatchDatabaseUpdates(dbAddress);
     }
     this.pinnedOpenDatabases.clear();
+    this.heldOpenLastUsedAt.clear();
+    this.recentTopicMessages.clear();
     this.databaseUseCounts.clear();
 
     try {
