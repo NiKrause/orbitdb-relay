@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+### Aleph image: the relay is on IPv6, on its own address
+- The image is built and deployed with relay-button 0.13.3 (pinned to the commit of its tag; before: 0.13.0). The relay in it listens on IPv6 and announces the VM's IPv6 address on its own ports, the AutoTLS WebSocket among them, and its registration lists that address beside the others. Before, the image kept the relay off IPv6 (`RELAY_DISABLE_IPV6=1`), and a browser without IPv4 could reach it only through the 2n6.me name. A relay that runs already is unchanged until it is deployed again.
+- Whether inbound IPv6 reaches the relay's ports depends on the node. `aleph-deploy.yml` takes `vm_announce_public_ipv6` (default on); switch it off for a node that drops it. A deploy cannot tell: GitHub runners have no IPv6, and the probe reports those addresses as not checked.
+- A deploy waits until the 2n6.me gateway reports the VM's route as active before it probes the proxy address, and probes again what did not answer. Before, a run could be red although the relay answered on every other path.
+
 ## v0.12.4
 
 A relay no longer closes the access-controller database of a database it holds open when it lets go of another database that shares it (#132). The Aleph image now closes databases nobody follows after 10 minutes (#128).
