@@ -419,3 +419,219 @@ describe('orbitdb topic sync queue', function () {
     )
   })
 })
+
+describe('a failed topic sync tried again', function () {
+  this.timeout(30000)
+
+  const TOPIC = '/orbitdb/zdpuPrivateProjectWhoseControllerBlockWasLate'
+  const APP = '12D3KooWFakeAppStillSubscribed'
+  const RELAY = '12D3KooWFakePeerRelay'
+
+  /** A pubsub that names who is subscribed to a topic, as gossipsub does. */
+  class SubscribersPubsub extends FakePubsub {
+    constructor() {
+      super()
+      this.subscribers = new Map()
+    }
+
+    getSubscribers(topic) {
+      return [...(this.subscribers.get(topic) ?? [])]
+    }
+
+    join(topic, peer) {
+      if (!this.subscribers.has(topic)) this.subscribers.set(topic, new Set())
+      this.subscribers.get(topic).add(peer)
+    }
+
+    leave(topic, peer) {
+      this.subscribers.get(topic)?.delete(peer)
+    }
+  }
+
+  /**
+   * A database service whose sync of a topic fails the first `failures` times,
+   * as `DatabaseService.syncAllOrbitDBRecords` reports it: `false`.
+   */
+  const createFailingDatabaseService = ({ failures = Infinity, holdsOnDisk = true } = {}) => {
+    const service = createFakeDatabaseService()
+    service.state.failures = failures
+    service.syncAllOrbitDBRecords = async (topic) => {
+      service.state.syncStarts.push(topic)
+      if (service.state.syncStarts.filter((t) => t === topic).length <= service.state.failures) return false
+      service.state.syncedTopics.push(topic)
+      return true
+    }
+    service.holdsOnDisk = async () => holdsOnDisk
+    return service
+  }
+
+  const starts = (service) => service.state.syncStarts.filter((topic) => topic === TOPIC).length
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  let handlers
+  let previousEnv
+  let setupOrbitdbReplicationHandlers
+
+  before(async () => {
+    ;({ setupOrbitdbReplicationHandlers } = await import(
+      '../dist/services/orbitdb-replication-service.js'
+    ))
+    previousEnv = {
+      RELAY_ORBITDB_SYNC_RETRY_MS: process.env.RELAY_ORBITDB_SYNC_RETRY_MS,
+      RELAY_ORBITDB_SYNC_RETRIES: process.env.RELAY_ORBITDB_SYNC_RETRIES,
+      RELAY_ORBITDB_SYNC_TIMEOUT_MS: process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS,
+      RELAY_ORBITDB_SYNC_COOLDOWN_MS: process.env.RELAY_ORBITDB_SYNC_COOLDOWN_MS,
+      RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS: process.env.RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS,
+    }
+  })
+
+  beforeEach(() => {
+    process.env.RELAY_ORBITDB_SYNC_RETRY_MS = '50'
+    process.env.RELAY_ORBITDB_SYNC_RETRIES = '5'
+    process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS = '10000'
+    process.env.RELAY_ORBITDB_SYNC_COOLDOWN_MS = '60000'
+    process.env.RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS = '60000'
+  })
+
+  afterEach(async () => {
+    await handlers?.cleanup()
+    handlers = undefined
+  })
+
+  after(() => {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+
+  it('runs it again while an app is subscribed, with no new message', async () => {
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, APP)
+    const databaseService = createFailingDatabaseService({ failures: 2 })
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => databaseService.state.syncedTopics.includes(TOPIC), 3000, 'the third sync to hold it')
+    assert.equal(starts(databaseService), 3)
+    assert.equal(handlers.getQueueStats().retryingTopics, 0)
+    // Held: nothing is tried again.
+    await pause(300)
+    assert.equal(starts(databaseService), 3)
+  })
+
+  it('waits longer before each attempt', async () => {
+    process.env.RELAY_ORBITDB_SYNC_RETRY_MS = '100'
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, APP)
+    const databaseService = createFailingDatabaseService({ failures: 3 })
+    const startedAt = []
+    const sync = databaseService.syncAllOrbitDBRecords
+    databaseService.syncAllOrbitDBRecords = async (topic) => {
+      startedAt.push(Date.now())
+      return await sync(topic)
+    }
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => databaseService.state.syncedTopics.includes(TOPIC), 5000, 'the fourth sync to hold it')
+    const gaps = startedAt.slice(1).map((at, i) => at - startedAt[i])
+    // 100, 200, 400 ms, each give or take the timers.
+    assert.ok(gaps[0] >= 90, `first gap ${gaps[0]} ms`)
+    assert.ok(gaps[1] >= 190, `second gap ${gaps[1]} ms`)
+    assert.ok(gaps[2] >= 390, `third gap ${gaps[2]} ms`)
+  })
+
+  it('stops once no app is subscribed', async () => {
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, APP)
+    const databaseService = createFailingDatabaseService()
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => starts(databaseService) === 1, 3000, 'the first sync')
+    pubsub.leave(TOPIC, APP)
+    await pause(600)
+    assert.equal(starts(databaseService), 1, 'tried again for nobody')
+    assert.equal(handlers.getQueueStats().retryingTopics, 0)
+  })
+
+  it('gives up after RELAY_ORBITDB_SYNC_RETRIES attempts', async () => {
+    process.env.RELAY_ORBITDB_SYNC_RETRY_MS = '20'
+    process.env.RELAY_ORBITDB_SYNC_RETRIES = '3'
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, APP)
+    const databaseService = createFailingDatabaseService()
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => starts(databaseService) === 4, 3000, 'the first sync and three more')
+    await pause(500)
+    assert.equal(starts(databaseService), 4)
+    assert.equal(handlers.getQueueStats().retryingTopics, 0)
+
+    // A new subscription still syncs it, as before.
+    pubsub.announce(TOPIC)
+    await waitFor(() => starts(databaseService) === 5, 3000, 'the sync of the new subscription')
+  })
+
+  it('does not count a peer relay as an app', async () => {
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, RELAY)
+    const databaseService = createFailingDatabaseService()
+    const peerRelays = {
+      isPeerRelay: () => false,
+      isKnownPeerRelay: (peer) => String(peer) === RELAY,
+    }
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, { peerRelays })
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => starts(databaseService) === 1, 3000, 'the first sync')
+    await pause(500)
+    assert.equal(starts(databaseService), 1, 'tried again for another relay')
+  })
+
+  it('does not try again a database whose manifest the relay does not hold', async () => {
+    // Nothing shows such a database exists: a subscription alone could make
+    // the relay spend a slot on it again and again.
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, APP)
+    const databaseService = createFailingDatabaseService({ holdsOnDisk: false })
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => starts(databaseService) === 1, 3000, 'the first sync')
+    await pause(500)
+    assert.equal(starts(databaseService), 1)
+  })
+
+  it('does not try again for a pubsub that cannot name subscribers', async () => {
+    const pubsub = new FakePubsub()
+    const databaseService = createFailingDatabaseService()
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => starts(databaseService) === 1, 3000, 'the first sync')
+    await pause(500)
+    assert.equal(starts(databaseService), 1)
+  })
+
+  it('leaves a sync that timed out to its cooldown', async () => {
+    process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS = '100'
+    const pubsub = new SubscribersPubsub()
+    pubsub.join(TOPIC, APP)
+    const databaseService = createFailingDatabaseService()
+    databaseService.state.hangingTopics.add(TOPIC)
+    databaseService.syncAllOrbitDBRecords = async (topic) => {
+      databaseService.state.syncStarts.push(topic)
+      await new Promise(() => {})
+    }
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.announce(TOPIC)
+    await waitFor(() => handlers.getQueueStats().timedOutSyncs === 1, 3000, 'the sync to time out')
+    await pause(500)
+    assert.equal(starts(databaseService), 1)
+    assert.equal(handlers.getQueueStats().cooldownTopics, 1)
+  })
+})

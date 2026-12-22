@@ -454,6 +454,9 @@ describe('a relay that closes the databases nobody connected follows', function 
     it('closes them together once nobody follows them', async () => {
       await leave(app, relay)
       await waitFor(async () => (await relay.usage()).heldOpen === 0, 60000)
+      // A close takes the group out of `heldOpen` when it begins and counts
+      // it when it has finished, after heads still in flight.
+      await waitFor(async () => (await relay.usage()).stats.closedQuiet >= 2, 30000).catch(() => false)
       const closed = await relay.usage()
       // Both books, and their access-controller database when the relay held
       // it open itself (otherwise OrbitDB had it open and closed it with them).

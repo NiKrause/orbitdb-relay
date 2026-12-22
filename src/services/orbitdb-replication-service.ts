@@ -18,6 +18,8 @@ import {
   getOrbitdbFastLaneRetryMs,
   getOrbitdbSubscribeTimeoutMs,
   getOrbitdbTopicSyncCooldownMs,
+  getOrbitdbTopicSyncRetries,
+  getOrbitdbTopicSyncRetryMs,
   getOrbitdbTopicSyncMaxCooldownMs,
   getOrbitdbTopicSyncTimeoutMs,
 } from "../config/orbitdb-sync-env.js";
@@ -477,8 +479,13 @@ export type OrbitdbSyncQueueStats = {
   activeTopics: Array<{ topic: string; runningMs: number }>;
   /** Topics queued or running, i.e. deduped against re-announcement. */
   queuedTopics: number;
-  /** Topics currently held back after a sync timed out or failed. */
+  /** Topics currently held back after a sync timed out (or its task threw). */
   cooldownTopics: number;
+  /**
+   * Topics whose sync failed and is to run again, because an app is still
+   * subscribed (`RELAY_ORBITDB_SYNC_RETRY_MS`, `RELAY_ORBITDB_SYNC_RETRIES`).
+   */
+  retryingTopics: number;
   /** Syncs whose slot was reclaimed because they exceeded the timeout. */
   timedOutSyncs: number;
 };
@@ -541,6 +548,16 @@ export function setupOrbitdbReplicationHandlers(
   const syncTimeoutMs = getOrbitdbTopicSyncTimeoutMs();
   const syncCooldownMs = getOrbitdbTopicSyncCooldownMs();
   const syncMaxCooldownMs = getOrbitdbTopicSyncMaxCooldownMs();
+  const syncRetryMs = getOrbitdbTopicSyncRetryMs();
+  const syncRetries = getOrbitdbTopicSyncRetries();
+  /**
+   * Topics whose sync failed: how many times it has been run again since, and
+   * the timer of the next run. See {@link retryFailedSync}.
+   */
+  const failedSyncRetries = new Map<
+    string,
+    { attempt: number; timer?: ReturnType<typeof setTimeout> }
+  >();
   /**
    * The fast lane: a queue of its own for fetching a new topic's manifest
    * chain, so finding a database never waits behind full syncs (#66). Its
@@ -693,15 +710,21 @@ export function setupOrbitdbReplicationHandlers(
    * handler calls the database service directly and never touches this queue,
    * so from the outside the node looked healthy.
    *
-   * @returns true when the sync finished inside the timeout.
+   * @returns `completed` when the sync finished inside the timeout, `failed`
+   * when it finished and the database service reported the pass failed
+   * (`syncAllOrbitDBRecords` answered false; it logs the error and does not
+   * throw it), `timed-out` when the timeout came first.
    */
-  const runTopicSyncWithTimeout = async (topic: string): Promise<boolean> => {
+  const runTopicSyncWithTimeout = async (
+    topic: string,
+  ): Promise<"completed" | "failed" | "timed-out"> => {
     const work = (async () => {
       await ensureOrbitdbTopicSubscribed(topic);
-      await databaseService.syncAllOrbitDBRecords(topic);
+      const synced = await databaseService.syncAllOrbitDBRecords(topic);
       if (announceAfterSync.delete(topic)) {
         await databaseService.announceHeads(topic);
       }
+      return (synced as unknown) !== false;
     })();
     // The detached run outlives the race on timeout; keep its rejection handled.
     work.catch(() => {});
@@ -714,10 +737,10 @@ export function setupOrbitdbReplicationHandlers(
 
     try {
       const outcome = await Promise.race([
-        work.then(() => "completed" as const),
+        work.then((synced) => (synced ? "completed" : "failed") as "completed" | "failed"),
         expiry,
       ]);
-      if (outcome === "completed") return true;
+      if (outcome !== "timed-out") return outcome;
 
       timedOutSyncs++;
       syncLog(
@@ -727,7 +750,7 @@ export function setupOrbitdbReplicationHandlers(
           { depth: null, colors: false, compact: false },
         ),
       );
-      return false;
+      return "timed-out";
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -740,6 +763,118 @@ export function setupOrbitdbReplicationHandlers(
       syncMaxCooldownMs,
     );
     syncRetryBackoff.set(topic, { notBefore: Date.now() + delayMs, delayMs });
+  };
+
+  /**
+   * Whether an app is subscribed to the topic: a connected peer that is not
+   * known to be another relay. Unlike {@link hasKnownFollower}, a pubsub that
+   * cannot name a topic's subscribers has none here: this decides whether to
+   * spend a sync slot again, not whether to close a database.
+   */
+  const hasSubscribedApp = (topic: string): boolean => {
+    if (typeof pubsub?.getSubscribers !== "function") return false;
+    for (const peer of pubsub.getSubscribers(topic) ?? []) {
+      if (peerRelays?.isKnownPeerRelay(peer) === true) continue;
+      return true;
+    }
+    return false;
+  };
+
+  /** Forget a topic's failed syncs: it synced, timed out, or the relay holds it. */
+  const forgetFailedSync = (topic: string) => {
+    const retry = failedSyncRetries.get(topic);
+    if (retry?.timer !== undefined) clearTimeout(retry.timer);
+    failedSyncRetries.delete(topic);
+  };
+
+  /**
+   * Run a sync that failed again, later, while an app is subscribed to its
+   * topic.
+   *
+   * A sync used to run only on a message or a subscription on the topic. When
+   * it failed (in pad: the relay's want for the access controller's `/ipfs/`
+   * block ended after OrbitDB's 30 s with `LoadBlockFailedError`), an app
+   * that had written everything before the relay looked sent neither again,
+   * and the relay never held its database although the app stayed connected
+   * and subscribed.
+   *
+   * Bounded three ways:
+   *   - only while an app is subscribed ({@link hasSubscribedApp}), checked
+   *     at the failure and again when the timer fires;
+   *   - only for a database whose manifest the relay holds
+   *     (`holdsOnDisk`, no network): the database exists, and its author was
+   *     there to serve the manifest. A subscription alone does not make the
+   *     relay spend a slot on a topic again and again;
+   *   - at most `RELAY_ORBITDB_SYNC_RETRIES` times (5), the wait from
+   *     `RELAY_ORBITDB_SYNC_RETRY_MS` (5 s) doubling up to the cooldown
+   *     (60 s): 5, 10, 20, 40, 60 s. After that the topic waits for a
+   *     message or subscription, as before.
+   *
+   * A message or subscription in the meantime syncs the topic at once, as
+   * before; its outcome then counts as the next attempt. A sync that timed out
+   * keeps its cooldown and is not run again here.
+   */
+  const retryFailedSync = async (topic: string): Promise<void> => {
+    const previous = failedSyncRetries.get(topic);
+    if (previous?.timer !== undefined) clearTimeout(previous.timer);
+    const attempt = (previous?.attempt ?? 0) + 1;
+    let reason: string | null = null;
+    if (attempt > syncRetries) {
+      reason = syncRetries > 0 ? "tried often enough" : "retries are off";
+    } else if (!hasSubscribedApp(topic)) {
+      reason = "no app is subscribed";
+    } else if (
+      typeof databaseService.holdsOnDisk === "function" &&
+      !(await databaseService.holdsOnDisk(topic).catch(() => false))
+    ) {
+      reason = "its manifest is not held here";
+    }
+    if (isShuttingDown) return;
+    if (reason != null) {
+      failedSyncRetries.delete(topic);
+      syncLog(
+        "Sync failed; not running it again until the topic is seen again:",
+        inspect(
+          { topic, reason },
+          { depth: null, colors: false, compact: false },
+        ),
+      );
+      return;
+    }
+    const delayMs = Math.min(
+      syncRetryMs * 2 ** (attempt - 1),
+      Math.max(syncRetryMs, syncCooldownMs),
+    );
+    const retry: { attempt: number; timer?: ReturnType<typeof setTimeout> } = {
+      attempt,
+    };
+    retry.timer = setTimeout(() => {
+      if (failedSyncRetries.get(topic) !== retry) return;
+      retry.timer = undefined;
+      if (isShuttingDown) return;
+      if (databaseService.isHeldOpen(topic)) {
+        failedSyncRetries.delete(topic);
+        return;
+      }
+      if (!hasSubscribedApp(topic)) {
+        failedSyncRetries.delete(topic);
+        syncLog(
+          "Not running a failed sync again: no app is subscribed any more:",
+          topic,
+        );
+        return;
+      }
+      queueTopicSync(topic);
+    }, delayMs);
+    retry.timer.unref?.();
+    failedSyncRetries.set(topic, retry);
+    syncLog(
+      "Sync failed; running it again while an app is subscribed:",
+      inspect(
+        { topic, attempt, of: syncRetries, inMs: delayMs },
+        { depth: null, colors: false, compact: false },
+      ),
+    );
   };
 
   /**
@@ -830,9 +965,17 @@ export function setupOrbitdbReplicationHandlers(
       .add(async () => {
         activeSyncStartedAt.set(topic, Date.now());
         try {
-          if (await runTopicSyncWithTimeout(topic)) {
+          const outcome = await runTopicSyncWithTimeout(topic);
+          if (outcome === "completed") {
             syncRetryBackoff.delete(topic);
+            forgetFailedSync(topic);
+          } else if (outcome === "failed") {
+            // No cooldown, as before: a message or subscription syncs it at
+            // once. Run again later while an app is subscribed.
+            syncRetryBackoff.delete(topic);
+            void retryFailedSync(topic).catch(() => {});
           } else {
+            forgetFailedSync(topic);
             noteSyncSetback(topic);
           }
           if (
@@ -852,6 +995,7 @@ export function setupOrbitdbReplicationHandlers(
         }
       })
       .catch((error: any) => {
+        forgetFailedSync(topic);
         noteSyncSetback(topic);
         syncLog(
           "Queued OrbitDB topic sync failed:",
@@ -1142,6 +1286,10 @@ export function setupOrbitdbReplicationHandlers(
     for (const backoff of syncRetryBackoff.values()) {
       if (now < backoff.notBefore) cooldownTopics++;
     }
+    let retryingTopics = 0;
+    for (const retry of failedSyncRetries.values()) {
+      if (retry.timer !== undefined) retryingTopics++;
+    }
     const activeTopics = Array.from(activeSyncStartedAt.entries())
       .map(([topic, startedAt]) => ({ topic, runningMs: now - startedAt }))
       .sort((a, b) => b.runningMs - a.runningMs);
@@ -1151,6 +1299,7 @@ export function setupOrbitdbReplicationHandlers(
       activeTopics,
       queuedTopics: queuedOrbitdbSyncTopics.size,
       cooldownTopics,
+      retryingTopics,
       timedOutSyncs,
     };
   };
@@ -1163,6 +1312,7 @@ export function setupOrbitdbReplicationHandlers(
     sweepHeldOpen,
     cleanup: async () => {
       isShuttingDown = true;
+      for (const topic of [...failedSyncRetries.keys()]) forgetFailedSync(topic);
       if (sweepTimer !== undefined) clearInterval(sweepTimer);
       if (sweepSoon !== undefined) clearTimeout(sweepSoon);
       pubsub.removeEventListener("message", pubsubMessageHandler);

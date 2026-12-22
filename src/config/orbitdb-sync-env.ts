@@ -14,15 +14,31 @@
 export const DEFAULT_ORBITDB_TOPIC_SYNC_TIMEOUT_MS = 120000
 
 /**
- * How long a topic is held out of the queue after a sync timed out or failed.
- * Without it, a permanently broken database would be re-queued the instant its
- * slot is released and would still monopolise the queue — the same jam, only
- * with a timer in it.
+ * How long a topic is held out of the queue after a sync timed out (or its
+ * queued task threw). Without it, a permanently broken database would be
+ * re-queued the instant its slot is released and would still monopolise the
+ * queue — the same jam, only with a timer in it. A sync that finished and
+ * failed gets no cooldown; it is run again while an app is subscribed
+ * (`DEFAULT_ORBITDB_TOPIC_SYNC_RETRY_MS` below).
  */
 export const DEFAULT_ORBITDB_TOPIC_SYNC_COOLDOWN_MS = 60000
 
 /** Ceiling for the doubling cooldown, so a hopeless topic is still retried now and then. */
 export const DEFAULT_ORBITDB_TOPIC_SYNC_MAX_COOLDOWN_MS = 15 * 60 * 1000
+
+/**
+ * How soon a sync that failed is run again while an app is still subscribed
+ * to its topic. The wait doubles with each attempt, up to the cooldown above.
+ *
+ * Without it a failed sync waited for the next message or subscription on the
+ * topic, and an app that had written everything before the relay looked sent
+ * neither: pad's private projects stayed off the relay although the browser
+ * stayed connected and subscribed for minutes.
+ */
+export const DEFAULT_ORBITDB_TOPIC_SYNC_RETRY_MS = 5000
+
+/** How many times a failed sync is run again before it waits for the topic again. */
+export const DEFAULT_ORBITDB_TOPIC_SYNC_RETRIES = 5
 
 /**
  * How long `pubsub.subscribe()` may take before a queued topic sync gives up on
@@ -49,6 +65,15 @@ export function getOrbitdbTopicSyncCooldownMs(): number {
 
 export function getOrbitdbTopicSyncMaxCooldownMs(): number {
   return envInt('RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS', DEFAULT_ORBITDB_TOPIC_SYNC_MAX_COOLDOWN_MS)
+}
+
+export function getOrbitdbTopicSyncRetryMs(): number {
+  return envInt('RELAY_ORBITDB_SYNC_RETRY_MS', DEFAULT_ORBITDB_TOPIC_SYNC_RETRY_MS)
+}
+
+/** `0` switches the retries off. */
+export function getOrbitdbTopicSyncRetries(): number {
+  return envInt('RELAY_ORBITDB_SYNC_RETRIES', DEFAULT_ORBITDB_TOPIC_SYNC_RETRIES)
 }
 
 export function getOrbitdbSubscribeTimeoutMs(): number {

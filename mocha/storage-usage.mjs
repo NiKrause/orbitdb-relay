@@ -348,8 +348,10 @@ describe('Storage usage', function () {
       new metrics.MetricsServer().trackSync('documents', 'failure')
 
       const text = await render()
-      assert.match(text, /orbitdb_sync_total\{type="documents",status="failure"\} [2-9]\d*/,
-        'the count from before the clear is kept, not restarted')
+      // The counter is global to the process: in a full run, the failed syncs
+      // of earlier files count too, so it can be 10 or more.
+      const failures = Number(text.match(/orbitdb_sync_total\{type="documents",status="failure"\} (\d+)/)?.[1])
+      assert.ok(failures >= 2, `the count from before the clear is kept, not restarted (got ${failures})`)
       assert.match(text, /# TYPE orbitdb_sync_duration_seconds histogram/)
       assert.match(text, /# TYPE relay_inbound_rejected_missing_orbitdb_heads_total counter/)
       // The lazily registered gauges come back too.
