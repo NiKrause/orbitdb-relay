@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Security: a `did` identity passed with any id
+- `@orbitdb/identity-provider-did` 1.0.2 returned `true` before its JWS check had finished, and never compared the key that signed with the identity's id. A writer of type `did` could therefore claim any id, the owner of a private database, a `did:nostr` or another `did:key` included, and the relay accepted, pinned and served its entries.
+- The relay pins `@orbitdb/identity-provider-did` to `1.0.3-c9d7d4b.0`, which waits for the check and requires the signer to be the id (upstream orbitdb/orbitdb-identity-provider-did#6), and registers `did` with a guard of its own, `verifyDidIdentity`: only `did:key` ids, and an error is a refusal. The verification fallback uses the same guard.
+- Test: `mocha/did-identity.mjs` (fails without the fix: the relay accepts each forged identity).
+
 ### Aleph image: the relay is on IPv6, on its own address
 - The image is built and deployed with relay-button 0.13.3 (pinned to the commit of its tag; before: 0.13.0). The relay in it listens on IPv6 and announces the VM's IPv6 address on its own ports, the AutoTLS WebSocket among them, and its registration lists that address beside the others. Before, the image kept the relay off IPv6 (`RELAY_DISABLE_IPV6=1`), and a browser without IPv4 could reach it only through the 2n6.me name. A relay that runs already is unchanged until it is deployed again.
 - Whether inbound IPv6 reaches the relay's ports depends on the node. `aleph-deploy.yml` takes `vm_announce_public_ipv6` (default on); switch it off for a node that drops it. A deploy cannot tell: GitHub runners have no IPv6, and the probe reports those addresses as not checked.

@@ -94,7 +94,7 @@
     "@multiformats/multiaddr": "^13.0.3",
     "@multiformats/multiaddr-matcher": "^1.7.0",
     "@orbitdb/core": "4.0.4",
-    "@orbitdb/identity-provider-did": "^1.0.2",
+    "@orbitdb/identity-provider-did": "1.0.3-c9d7d4b.0",
     "blockstore-level": "^4.0.1",
     "datastore-level": "^13.0.1",
     "dotenv": "^16.5.0",
