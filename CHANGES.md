@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.5
+
+A writer of type `did` passes only when the `did:key` its id names signed it; until now any id passed, and the relay kept entries under ids their writers did not hold (#137). The Aleph image runs the relay on IPv6, on its own address (#136).
 
 ### Security: a `did` identity passed with any id
 - `@orbitdb/identity-provider-did` 1.0.2 returned `true` before its JWS check had finished, and never compared the key that signed with the identity's id. A writer of type `did` could therefore claim any id, the owner of a private database, a `did:nostr` or another `did:key` included, and the relay accepted, pinned and served its entries.
