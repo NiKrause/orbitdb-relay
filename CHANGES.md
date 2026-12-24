@@ -34,6 +34,20 @@ A sync that failed is run again while an app is still subscribed to its topic, t
 - `mocha/unfollowed-databases-relay.mjs` ("closes them together once nobody follows them") read `stats.closedQuiet` as soon as `heldOpen` was 0. A close takes its group out of `heldOpen` when it begins and counts it when it has finished, after heads still in flight. The test now waits for the count too (`closed 0` in two runs of this branch, and the close finished a few seconds later).
 - `mocha/peer-relay-replication.mjs` ("the first relay restarted…") read relay M's entries as soon as Carol had the changes. Carol's heads exchanges with M wait for M's open of the card and run the moment it is open, so she can have the changes a few hundred ms before M's sync receives them as an update and holds the card. The test now waits up to 30 s for M, as it already did for relay O (`0 !== 3` in two runs of this branch; M held the card 300 to 500 ms later).
 
+## v0.12.5
+
+A writer of type `did` passes only when the `did:key` its id names signed it; until now any id passed, and the relay kept entries under ids their writers did not hold (#137). The Aleph image runs the relay on IPv6, on its own address (#136).
+
+### Security: a `did` identity passed with any id
+- `@orbitdb/identity-provider-did` 1.0.2 returned `true` before its JWS check had finished, and never compared the key that signed with the identity's id. A writer of type `did` could therefore claim any id, the owner of a private database, a `did:nostr` or another `did:key` included, and the relay accepted, pinned and served its entries.
+- The relay pins `@orbitdb/identity-provider-did` to `1.0.3-c9d7d4b.0`, which waits for the check and requires the signer to be the id (upstream orbitdb/orbitdb-identity-provider-did#6), and registers `did` with a guard of its own, `verifyDidIdentity`: only `did:key` ids, and an error is a refusal. The verification fallback uses the same guard.
+- Test: `mocha/did-identity.mjs` (fails without the fix: the relay accepts each forged identity).
+
+### Aleph image: the relay is on IPv6, on its own address
+- The image is built and deployed with relay-button 0.13.3 (pinned to the commit of its tag; before: 0.13.0). The relay in it listens on IPv6 and announces the VM's IPv6 address on its own ports, the AutoTLS WebSocket among them, and its registration lists that address beside the others. Before, the image kept the relay off IPv6 (`RELAY_DISABLE_IPV6=1`), and a browser without IPv4 could reach it only through the 2n6.me name. A relay that runs already is unchanged until it is deployed again.
+- Whether inbound IPv6 reaches the relay's ports depends on the node. `aleph-deploy.yml` takes `vm_announce_public_ipv6` (default on); switch it off for a node that drops it. A deploy cannot tell: GitHub runners have no IPv6, and the probe reports those addresses as not checked.
+- A deploy waits until the 2n6.me gateway reports the VM's route as active before it probes the proxy address, and probes again what did not answer. Before, a run could be red although the relay answered on every other path.
+
 ## v0.12.4
 
 A relay no longer closes the access-controller database of a database it holds open when it lets go of another database that shares it (#132). The Aleph image now closes databases nobody follows after 10 minutes (#128).

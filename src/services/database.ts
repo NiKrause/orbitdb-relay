@@ -123,6 +123,7 @@ import {
   createRelayVerifyIdentityFallback,
   defaultRelayVerifyIdentityDeps,
 } from "../identity/relay-verify-fallback.js";
+import { verifyDidIdentity } from "../identity/did-identity.js";
 import { inspectWorkerEd25519Identity } from "../identity/worker-ed25519.js";
 
 const DEFERRED_ACL_PREFIX = "/orbitdb-deferred/";
@@ -2505,8 +2506,8 @@ export class DatabaseService {
   /**
    * Bootstrap the OrbitDB stack on top of a running IPFS/Helia node.
    *
-   * Registers the identity providers the todo app uses — `did` (with a
-   * key-DID resolver), `webauthn` (worker WebAuthn + keystore) and
+   * Registers the identity providers the todo app uses — `did` (a `did:key`,
+   * checked by `verifyDidIdentity`), `webauthn` (worker WebAuthn + keystore) and
    * `webauthn-varsig` (hardware varsig) — and `nostr` (a key in a NIP-07
    * browser extension, which pad offers) on top of the `publickey` provider
    * built into @orbitdb/core, and the access controllers `ipfs`
@@ -2530,7 +2531,9 @@ export class DatabaseService {
    */
   async initialize(ipfs: any, directory?: string, accessControllers: AccessControllerModule[] = []) {
     OrbitDBIdentityProviderDID.setDIDResolver(KeyDIDResolver.getResolver());
-    useIdentityProvider(OrbitDBIdentityProviderDID as any);
+    // A `did:key` (type: did). The relay only verifies these identities, and
+    // does it through its own guard around the provider's check.
+    useIdentityProvider({ type: "did", verifyIdentity: verifyDidIdentity } as any);
     // Worker WebAuthn + keystore (type: webauthn); hardware varsig (type: webauthn-varsig)
     useIdentityProvider(OrbitDBWebAuthnIdentityProviderFunction as any);
     useIdentityProvider({

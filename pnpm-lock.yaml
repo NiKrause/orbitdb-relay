@@ -126,8 +126,8 @@ importers:
         specifier: 4.0.4
         version: 4.0.4
       '@orbitdb/identity-provider-did':
-        specifier: ^1.0.2
-        version: 1.0.2
+        specifier: 1.0.3-c9d7d4b.0
+        version: 1.0.3-c9d7d4b.0
       blockstore-level:
         specifier: ^4.0.1
         version: 4.0.1
@@ -973,9 +973,9 @@ packages:
     resolution: {integrity: sha512-VBaCe2VHQ0qniCzEd6PiHSy74eYWenLvVtvaQMejEnctPLPWUN3Y9mozQ9N2XGXf8o6a0w6/Ud6S/7ydJS5umA==}
     engines: {node: '>=22.0.0'}
 
-  '@orbitdb/identity-provider-did@1.0.2':
-    resolution: {integrity: sha512-EJERefUKOSzi0e1SpznGqHOJ0FR64jskfmEFoHLc9IE9tdw9eckrI0XMY+LkhpHpPKclTApgz2MAbYNVwfVJFg==}
-    engines: {node: '>=16.0.0'}
+  '@orbitdb/identity-provider-did@1.0.3-c9d7d4b.0':
+    resolution: {integrity: sha512-rIwYfjeQZrfNEN4Kq2RrVVWLopKpzCMGzwUuDi/Ij9FUEqgNTWx8p2U99YQFy/KNR8/NBfUZdjmoHQGPfWyKdA==}
+    engines: {node: '>=20.0.0'}
 
   '@peculiar/asn1-cms@2.6.1':
     resolution: {integrity: sha512-vdG4fBF6Lkirkcl53q6eOdn3XYKt+kJTG59edgRZORlg/3atWWEReRCx5rYE1ZzTTX6vLK5zDMjHh7vbrcXGtw==}
@@ -5083,7 +5083,7 @@ snapshots:
       timeout-abort-controller: 3.0.0
       uint8arrays: 6.1.1
 
-  '@orbitdb/identity-provider-did@1.0.2':
+  '@orbitdb/identity-provider-did@1.0.3-c9d7d4b.0':
     dependencies:
       dids: 4.0.4
       uint8arrays: 4.0.10

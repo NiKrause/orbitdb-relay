@@ -37,6 +37,10 @@ on:
         description: Optional target CRN hash for the deployment
         type: string
         default: ''
+      vm_announce_public_ipv6:
+        description: The relay listens on IPv6 and announces the VM's own IPv6 address. Switch off for a node that drops inbound IPv6 to the relay's ports
+        type: boolean
+        default: true
       vm_placement_strategy:
         description: Placement mode when no CRN hash is supplied
         type: choice
@@ -51,7 +55,7 @@ permissions:
 
 jobs:
   build-rootfs:
-    uses: NiKrause/relay-button/.github/workflows/aleph-rootfs-build-publish-deploy.yml@24ce29bc3ea7a130920cee5dc5cb4fa336841c43
+    uses: NiKrause/relay-button/.github/workflows/aleph-rootfs-build-publish-deploy.yml@c56b470f7def619793d55a1ceecab9dc8ab3e7b1
     with:
       profile: orbitdb-relay
       rootfs_contract_path: aleph/contract.json
@@ -60,13 +64,13 @@ jobs:
       # repository variable, not a secret. Empty keeps the defaults for every VM.
       attest_relay_builder_roothashes: ${{ vars.ATTEST_RELAY_BUILDER_ROOTHASHES || '' }}
       tooling_repository: NiKrause/relay-button
-      # relay-button v0.13.0 (tag; the commit of that tag). Over 32b59d9 (#270:
-      # the relay's HTTP API on loopback, no unfiltered listing or /ipfs/ through
-      # Caddy, RELAY_IPFS_GATEWAY=off) it adds #275: a registration also lists
-      # the relay's plain TCP and QUIC addresses for servers, and readers check
-      # before they choose. The reusable workflow itself, and its recording
-      # step, are unchanged.
-      tooling_ref: 24ce29bc3ea7a130920cee5dc5cb4fa336841c43
+      # relay-button v0.13.3 (tag; the commit of that tag), the same commit as
+      # the reusable workflow above. Over v0.13.0: the relay listens on IPv6 and
+      # announces the VM's own IPv6 address, which its registration then lists
+      # (#286 there); the deploy waits for the 2n6.me route before it probes the
+      # proxy address, and probes again (#279); a node that refuses the VM ends
+      # the wait on it (#280).
+      tooling_ref: c56b470f7def619793d55a1ceecab9dc8ab3e7b1
       rootfs_upload_driver: aleph-api-ipfs
       rootfs_require_processed_store: true
       publish: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || false }}
@@ -78,6 +82,7 @@ jobs:
       vm_name: orbitdb-relay
       vm_ssh_public_key: ${{ github.event_name == 'workflow_dispatch' && inputs.vm_ssh_public_key || '' }}
       vm_crn_hash: ${{ github.event_name == 'workflow_dispatch' && inputs.vm_crn_hash || '' }}
+      vm_announce_public_ipv6: ${{ github.event_name != 'workflow_dispatch' || inputs.vm_announce_public_ipv6 }}
       vm_placement_strategy: ${{ github.event_name == 'workflow_dispatch' && inputs.vm_placement_strategy || 'manual' }}
       vm_vcpus: '1'
       vm_memory_mib: '2048'
