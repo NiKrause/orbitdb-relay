@@ -16,7 +16,7 @@ A writer of type `did` passes only when the `did:key` its id names signed it; un
 
 ## v0.12.4
 
-A relay no longer closes the access-controller database of a database it holds open when it lets go of another database that shares it (#132). The Aleph image now closes databases nobody follows after 10 minutes (#128).
+The relay verifies and keeps entries written under a Nostr identity (#134). It no longer closes the access-controller database of a database it holds open when it lets go of another database that shares it (#132). The Aleph image now closes databases nobody follows after 10 minutes (#128).
 
 - The relay verifies and keeps entries written under a Nostr identity (type `nostr`, `@le-space/orbitdb-identity-provider-nostr` 0.1.1): a key in a NIP-07 browser extension vouches for the browser's OrbitDB key with one signed statement. Until now OrbitDB on the relay threw on that type, and a database with such entries did not sync there. The relay accepts a statement for any app (`configureNostrIdentity({ anyApp: true })`; an embedder that wants fewer calls `configureNostrIdentity({ apps })` after the relay started); each app accepts only its own.
 - `deploy/orbitdb-relay.env.example`, and so the Aleph image, sets `RELAY_HELD_OPEN_QUIET_MS=600000`: such a relay closes a database no connected app has followed or used for 10 minutes, and opens it again from disk when an app follows it. A relay set up from an older copy of the file is unchanged.
