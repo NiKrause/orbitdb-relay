@@ -205,6 +205,10 @@ describe('relays connected to each other', function () {
     assert.equal(await entriesOf(carol), 1)
     await carol.libp2p.dial(multiaddr(n.addr))
     await waitFor(async () => (await entriesOf(carol)) === 3, 240000)
+    // Carol's heads exchanges with M wait for M's open of the card and run
+    // the moment it is open, so she can have the changes a few hundred ms
+    // before M's sync has received them as an update and holds the card.
+    await waitFor(async () => (await n.state(address)).entries === 3, 30000).catch(() => false)
     assert.equal((await n.state(address)).entries, 3)
     // M exchanges heads with O as soon as it has opened the card, so Carol
     // can have the changes a few seconds before O holds the card open.

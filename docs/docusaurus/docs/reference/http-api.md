@@ -385,8 +385,10 @@ replication service is not running.
   topic sitting here for minutes is the database to investigate; before this existed,
   answering "which one is stuck?" meant reading the relay's journal on the host.
 - **`queuedTopics`:** topics queued or running — a topic already in here is not enqueued again.
-- **`cooldownTopics`:** topics held back after a sync timed out or failed (see
+- **`cooldownTopics`:** topics held back after a sync timed out (see
   `RELAY_ORBITDB_SYNC_COOLDOWN_MS`).
+- **`retryingTopics`:** topics whose sync failed and is to run again, because an app is still
+  subscribed (see `RELAY_ORBITDB_SYNC_RETRY_MS`, `RELAY_ORBITDB_SYNC_RETRIES`).
 - **`timedOutSyncs`:** syncs whose slot was reclaimed on timeout. A rising count means some
   database cannot be synced; a jammed queue would otherwise be indistinguishable from an idle one,
   since `syncOperations` is incremented *inside* the sync that never starts.

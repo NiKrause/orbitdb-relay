@@ -135,6 +135,24 @@ const RELAY_ERROR_HANDLER_INSTALLED = Symbol("relayErrorHandlerInstalled");
 const SYNC_IN_FLIGHT_STALE_MS = 45_000;
 const COALESCED_SYNC_WAIT_MS = 5_000;
 const OPEN_IN_FLIGHT_STALE_MS = 45_000;
+/**
+ * How long an open whose LevelDB was locked by another open of the same
+ * database waits for that open, at most, trying again after 50 ms, then
+ * doubling ({@link openLevelLockedAgain}).
+ */
+const LEVEL_LOCKED_WAIT_MS = 5_000;
+
+/**
+ * Whether `error` is OrbitDB's open failing because another open of the same
+ * database holds its LevelDB lock (`abstract-level`: `LEVEL_DATABASE_NOT_OPEN`
+ * caused by `LEVEL_LOCKED`).
+ */
+function isLevelLocked(error: any): boolean {
+  for (let cause = error, depth = 0; cause != null && depth < 5; cause = cause.cause, depth++) {
+    if (cause?.code === "LEVEL_LOCKED") return true;
+  }
+  return false;
+}
 const MANIFEST_LOAD_TIMEOUT_MS = 5_000;
 /**
  * How long a held-open database's `update` events are gathered before they are
@@ -1650,6 +1668,11 @@ export class DatabaseService {
       }
     }
     this.recordSyncProof(dbAddress, snapshot);
+    // Its access-controller database first, so that nobody sees the database
+    // held open without it.
+    await this.holdAccessControllerDatabaseOf(dbAddress, db);
+    if (this.isShuttingDown) return false;
+    if (this.pinnedOpenDatabases.has(dbAddress)) return false;
     this.holdOpen(dbAddress, db);
     this.watchDatabaseUpdates(dbAddress, db);
     syncLog(
@@ -1668,6 +1691,53 @@ export class DatabaseService {
       await this.republishHeadsToSubscribers(dbAddress, db, dbName);
     }
     return true;
+  }
+
+  /**
+   * Hold open the OrbitDB database a database's access controller reads, as a
+   * sync pass holds the one it pre-opened, unless it is held open already.
+   *
+   * The on-demand heads handler held only the database. When it got there
+   * before the sync of the same database (whose access-controller open had
+   * failed, or was still running), the relay held the database without its
+   * controller database: until a later sync pass, or for good when none came,
+   * since a failed sync is not run again for a database held open. Seen as
+   * `mocha/shared-access-controller-release.mjs` and
+   * `mocha/shared-access-controller.mjs` failing now and then with "the relay
+   * does not hold the controller database open". OrbitDB opened it with the
+   * database, so the open here hands out that instance.
+   *
+   * @param dbAddress - The database about to be held open.
+   * @param db - The database.
+   */
+  private async holdAccessControllerDatabaseOf(dbAddress: string, db: any): Promise<void> {
+    const aclAddress = this.accessControllerDatabaseOf(db);
+    if (!aclAddress || aclAddress === dbAddress) return;
+    if (this.pinnedOpenDatabases.has(aclAddress)) return;
+    this.markBusy(aclAddress);
+    try {
+      let aclDb: any;
+      try {
+        aclDb = await this.retainOpenDatabase(aclAddress);
+      } catch (error: any) {
+        syncLog(
+          "Could not hold the access-controller database open with its database:",
+          inspect(
+            { dbAddress, aclAddress, error: error?.message || String(error) },
+            { depth: null, colors: false, compact: false },
+          ),
+        );
+        return;
+      }
+      if (this.isShuttingDown || this.pinnedOpenDatabases.has(aclAddress)) {
+        await this.releaseOpenDatabase(aclAddress, aclDb);
+        return;
+      }
+      this.holdOpen(aclAddress, aclDb);
+      this.watchDatabaseUpdates(aclAddress, aclDb);
+    } finally {
+      this.unmarkBusy(aclAddress);
+    }
   }
 
   /**
@@ -3748,7 +3818,7 @@ export class DatabaseService {
 
   /** Ask OrbitDB to open a database; the body of {@link DatabaseService.openDatabase}. */
   private async openDatabaseNow(dbAddress: string): Promise<any> {
-    const openPromise = this.orbitdb.open(dbAddress);
+    const openPromise = this.openLevelLockedAgain(dbAddress);
     this.openInFlight.set(dbAddress, {
       promise: openPromise,
       startedAt: Date.now(),
@@ -3771,6 +3841,41 @@ export class DatabaseService {
     } finally {
       if (this.openInFlight.get(dbAddress)?.promise === openPromise) {
         this.openInFlight.delete(dbAddress);
+      }
+    }
+  }
+
+  /**
+   * `orbitdb.open`, tried again while another open of the same database holds
+   * its LevelDB lock.
+   *
+   * The relay shares its own opens of an address ({@link openDatabase}), but
+   * OrbitDB opens an `orbitdb` controller's database by itself inside `open()`
+   * of every database that reads it, and that open is not the relay's to
+   * share. OrbitDB (4.0.4) remembers a database only once its open has
+   * finished, so two opens of one address that overlap both create its
+   * storage, and the later one fails with `NotOpenError` (`LEVEL_LOCKED`).
+   * When the relay's open of an access-controller database lost so to
+   * OrbitDB's open of it for the on-demand heads handler, every sync waiting
+   * on the relay's open failed at once (pad CI run 50730027674, and the
+   * shared access-controller tests). Once the other open has finished, OrbitDB
+   * hands out its database, so the open waits for it: tried again after 50
+   * ms, doubling, for at most {@link LEVEL_LOCKED_WAIT_MS}.
+   */
+  private async openLevelLockedAgain(dbAddress: string): Promise<any> {
+    const giveUpAt = Date.now() + LEVEL_LOCKED_WAIT_MS;
+    for (let waitMs = 50; ; waitMs *= 2) {
+      try {
+        return await this.orbitdb.open(dbAddress);
+      } catch (error: any) {
+        if (!isLevelLocked(error) || this.isShuttingDown || Date.now() + waitMs > giveUpAt) {
+          throw error;
+        }
+        syncLog(
+          "Another open of the database holds its LevelDB lock; opening it again in a moment:",
+          inspect({ dbAddress, inMs: waitMs }, { depth: null, colors: false, compact: false }),
+        );
+        await delay(waitMs);
       }
     }
   }
@@ -4491,16 +4596,25 @@ export class DatabaseService {
   }
 
   /**
-   * Fire-and-forget sync of one database address (the public entry point used
-   * by pubsub-triggered replication). Thin wrapper over
-   * {@link DatabaseService.syncAllOrbitDBRecordsWithResult} that discards the
-   * structured result; no-op while shutting down.
+   * Sync of one database address (the public entry point used by
+   * pubsub-triggered replication). Thin wrapper over
+   * {@link DatabaseService.syncAllOrbitDBRecordsWithResult} that keeps only
+   * whether the pass failed; no-op while shutting down.
+   *
+   * The error itself is logged here and not thrown, so this answer is the only
+   * way the sync queue learns of it and can run the sync again while an app is
+   * subscribed (`retryFailedSync` in `orbitdb-replication-service.ts`).
    *
    * @param dbAddress - The database address to sync.
+   * @returns false when a pass ran and failed; true otherwise: it finished
+   * (with or without entries), it joined a pass already running, or the relay
+   * is shutting down.
    */
-  async syncAllOrbitDBRecords(dbAddress: string) {
-    if (this.isShuttingDown) return;
-    await this.syncAllOrbitDBRecordsWithResult(dbAddress);
+  async syncAllOrbitDBRecords(dbAddress: string): Promise<boolean> {
+    if (this.isShuttingDown) return true;
+    const result = await this.syncAllOrbitDBRecordsWithResult(dbAddress);
+    if (this.isShuttingDown) return true;
+    return result.success || result.coalesced === true;
   }
 
   /**
