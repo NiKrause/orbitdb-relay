@@ -1,8 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.6
 
-A sync that failed is run again while an app is still subscribed to its topic, the app answers that sync, and the failure pad's private projects ran into no longer happens. Two races that the faster answers brought up more often are fixed too: the relay's open of an access-controller database lost to OrbitDB's own open of it, and the on-demand heads exchange held a database without its access-controller database.
+A sync that failed is run again while an app is still subscribed to its topic, the app answers that sync, and the failure pad's private projects ran into no longer happens. Two races that the faster answers brought up more often are fixed too: the relay's open of an access-controller database lost to OrbitDB's own open of it, and the on-demand heads exchange held a database without its access-controller database (#139).
 
 ### Fixed: a failed sync waited for the next message on its topic
 - A sync ran only on a message or a subscription on the topic. When it failed, an app that had written everything before the relay looked sent neither again, and the relay never held its database, although the app stayed connected and subscribed. Seen in pad's browser suite (`e2e/private-project.spec.js`, `/pinning/has-entry` never true within 120 s): the relay's open of a private project's access-controller database failed with `LoadBlockFailedError` for the controller's `/ipfs/` block, and nothing tried again.
