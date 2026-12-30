@@ -183,7 +183,10 @@ export function releaseReservationsOnDisconnect(libp2p: any, serviceName = 'rela
   const onDisconnect = (event: any) => {
     const peer = event?.detail
     const reservations = libp2p?.services?.[serviceName]?.reservations
-    if (peer != null && typeof reservations?.delete === 'function') reservations.delete(peer)
+    if (peer == null || typeof reservations?.delete !== 'function') return
+    // Its timer too: the peer may be back under the same peer id before it ends.
+    reservations.get(peer)?.signal?.clear?.()
+    reservations.delete(peer)
   }
   libp2p.addEventListener('peer:disconnect', onDisconnect)
   return () => libp2p.removeEventListener('peer:disconnect', onDisconnect)

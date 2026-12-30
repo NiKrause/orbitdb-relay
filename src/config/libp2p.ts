@@ -13,6 +13,7 @@ import { bootstrap } from '@libp2p/bootstrap'
 import { tcp } from '@libp2p/tcp'
 import { announceFilter } from './announce-addresses.js'
 import { withoutOrbitdbHeadsAnnouncements } from '../services/identify-announcements.js'
+import { withReservationTimers } from '../services/reservation-timers.js'
 import { ping } from '@libp2p/ping'
 import { autoNAT } from '@libp2p/autonat'
 import { dcutr } from '@libp2p/dcutr'
@@ -199,15 +200,19 @@ export const createLibp2pConfig = (
           peerInfoMapper: removePrivateAddressesMapper,
         }),
       }),
-      relay: circuitRelayServer({
-        hopTimeout: getCircuitRelayHopTimeoutMs(),
-        reservations: {
-          maxReservations: getCircuitRelayMaxReservations(),
-          reservationTtl: getCircuitRelayReservationTtlMs(),
-          defaultDataLimit: getCircuitRelayDefaultDataLimitBytes(),
-          defaultDurationLimit: getCircuitRelayDefaultDurationLimitMs(),
-        },
-      }),
+      // The library ends a renewed reservation too early, and a reloaded
+      // browser's by the timer of the one before (services/reservation-timers.ts).
+      relay: withReservationTimers(
+        circuitRelayServer({
+          hopTimeout: getCircuitRelayHopTimeoutMs(),
+          reservations: {
+            maxReservations: getCircuitRelayMaxReservations(),
+            reservationTtl: getCircuitRelayReservationTtlMs(),
+            defaultDataLimit: getCircuitRelayDefaultDataLimitBytes(),
+            defaultDurationLimit: getCircuitRelayDefaultDurationLimitMs(),
+          },
+        }),
+      ),
       // One `/orbitdb/heads/<address>` per database is answered but not
       // announced: announcing it grew identify past the clients' 8 KiB limit,
       // pushed the whole list to every peer on each database open or close,

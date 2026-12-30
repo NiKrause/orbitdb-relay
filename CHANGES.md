@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### Fixed: a renewed relay reservation ended early, and a reloaded app's by the timer of the one before
+- The relay answered `NO_RESERVATION` for an app that was connected, held a reservation it had just renewed, and showed itself as reachable. Measured from outside on a relay with 0.12.4: an app that had been reloaded was reachable for about 5 minutes after each renewal and not for the next 10, over and over.
+- `@libp2p/circuit-relay-v2` (4.2.9 to 4.2.22) times reservations with `retimeable-signal` 1.0.1. From the second renewal on, the timer of the renewal before keeps running (achingbrain/retimeable-signal#27) and ends the reservation 20 minutes after that one. The timer also deletes whatever reservation the peer has by then: since 0.11.0 the relay releases a reservation when its peer disconnects (#47), but left its timer running, so an app that came back under the same peer id lost its new reservation to it, and each later one to the timer before.
+- Each reservation now has one timer of its own, which a renewal moves and which ends that reservation only (`withReservationTimers` in `src/services/reservation-timers.ts`). The release on disconnect stops it.
+- Tests: `mocha/reservation-timers.mjs` (fails without the fix).
+
 ## v0.12.6
 
 A sync that failed is run again while an app is still subscribed to its topic, the app answers that sync, and the failure pad's private projects ran into no longer happens. Two races that the faster answers brought up more often are fixed too: the relay's open of an access-controller database lost to OrbitDB's own open of it, and the on-demand heads exchange held a database without its access-controller database (#139).
