@@ -3,6 +3,7 @@ import https from 'https'
 import os from 'os'
 import client from 'prom-client'
 import { logger } from '@libp2p/logger'
+import type { OperatorJobs } from './operator-jobs.js'
 import { base36 } from 'multiformats/bases/base36'
 import { createPinningHttpRequestHandler } from '../http/pinning-http.js'
 import { httpListenHostFromEnv } from '../config/http-exposure-env.js'
@@ -31,6 +32,11 @@ import type { IdentifyPayloadSummary } from './identify-payload.js'
 export type PinningSyncResult = {
   ok: boolean
   error?: string
+  /**
+   * Set when the relay would not sync at all: its storage limit is reached,
+   * or the operator removed this database. Answered 507 and 410.
+   */
+  refused?: 'storage-full' | 'database-removed'
   /** Relay observed at least one OrbitDB `update` while syncing this address. */
   receivedUpdate?: boolean
   /** True when no live `update` arrived and media CIDs were taken from `db.all()` instead. */
@@ -107,6 +113,12 @@ export type PinningHttpHandlers = {
    * (`offline` / no network fetch). Optional `pathWithin` is a UnixFS path inside a directory CID.
    */
   streamPinnedCid?: (cidStr: string, pathWithin?: string) => Promise<StreamPinnedCidResult>
+  /**
+   * Operator removal and GC (S7), behind `/admin/*`. A function, because the
+   * handler set outlives a restart of the replication service underneath it;
+   * null while it is not running. The HTTP layer replies 501 when absent.
+   */
+  operatorJobs?: () => OperatorJobs | null
 }
 
 type MetricsServerOptions = {

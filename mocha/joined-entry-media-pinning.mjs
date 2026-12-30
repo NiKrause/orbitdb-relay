@@ -75,7 +75,9 @@ describe('media in entries a join brings in behind the head', function () {
 
       // ...and the media of the entry behind it is pinned and attributed.
       await waitFor(() => service.inventory.getMedia(imageCid)?.pinnedAt != null, 60000)
-      assert.equal(service.inventory.getMedia(imageCid).dbAddress, dbAddress)
+      const media = service.inventory.getMedia(imageCid)
+      assert.equal(media.dbAddress, dbAddress)
+      assert.ok(media.dbAddresses.includes(dbAddress), 'listed among its referrers')
       assert.ok(service.pinnedImageCids.has(imageCid), 'pinned by the relay itself')
     } finally {
       if (alice) await stopClient(alice)

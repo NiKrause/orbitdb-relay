@@ -2,11 +2,27 @@
 
 ## Unreleased
 
+The relay stops taking in new data when its disk is 90 % full, and an operator can remove one database and free its space, each step with a dry run, a job id and an audit record. Two steps of the storage plan: the global high-water mark of S5 and the operator part of S7.
+
+### Added: a storage limit, on at 90 %
+- When the disk holding the storage directory is 90 % used (as `df` counts it) or has fewer than `RELAY_STORAGE_MIN_FREE_BYTES` available, the relay accepts nothing new until usage is 2 points lower: no new database (syncs are refused, `POST /pinning/sync` answers `507 storage_full`), no new entry in a database it holds (OrbitDB's join is refused; the peer offers the head again later and the skipped entries come with it), no new media pin, and no new block by any other path (the Helia blockstore refuses blocks it does not have yet). What it holds is still served.
+- `RELAY_STORAGE_HIGH_WATER_PERCENT` (`90`, `0` off), `RELAY_STORAGE_MIN_FREE_BYTES` (off), `RELAY_STORAGE_ADMISSION_INTERVAL_MS` (`30000`, `statfs` only). `/pinning/stats` `storageAdmission`, `relay_storage_admission_frozen`, `relay_storage_admission_refused_total{kind}`.
+- **On a machine whose disk is already 90 % full every relay started there refuses everything new.** Set `RELAY_STORAGE_HIGH_WATER_PERCENT=0` there; the mocha suite does (`.mocharc.cjs`). Limits per database or per identity are not part of this.
+- Tests: `mocha/storage-admission.mjs` (a running relay frozen and thawed with fake disk figures), `mocha/operator-admin-http.mjs` (`507`).
+
+### Added: operator removal and GC
+- `POST /admin/databases/<address>/unpin`: the database is refused from then on (stored, survives a restart; `POST /admin/databases/<address>/readmit` lifts it), closed whether or not somebody follows it, and its entries, manifest and the media only it refers to are unpinned; its inventory record goes. A database another kept database uses as its access controller is not removed. Kept: an access-controller database or `/ipfs/` block another kept database uses, media the entries of any other kept database refer to, writer identity blocks.
+- `POST /admin/gc` deletes the blocks that lost their pin and that nothing kept uses (checked again under the blockstore's write lock), and the removed databases' OrbitDB directories. Helia's own `gc()` is not used: it would delete the access-controller and identity blocks the relay keeps unpinned.
+- Both are dry runs unless the body says `"dryRun": false`, answer `202` with a job, and run one at a time. `GET /admin/jobs/<id>`, `GET /admin/jobs`. Every job is written to an audit record in the datastore when asked for and when finished, with who asked (never the token). `operator-write`, behind the operator gate.
+- Shared media is found by reading the entries of every other kept database, not from the inventory: the relay learns media from OrbitDB's update events, and OrbitDB emits one only for the newest entry of a batch it joins, so the inventory does not know every database that refers to an image. The inventory now keeps all referrers it does see (`dbAddresses`), for the report.
+- Not here: deletion by a database's owner, lease expiry, entry trimming, client-driven media pins (S6).
+- Tests: `mocha/operator-jobs.mjs` (dry run changes nothing; unpin and GC with a shared access-controller block and an image another database refers to in an entry the inventory never saw; an `orbitdb` access-controller database goes with the one database reading it, and one another database reads is not removed; a removed database stays refused across a restart), `mocha/operator-admin-http.mjs`.
+
 ### Fixed: media in entries behind a joined head was never pinned
 - An app wrote two entries to an `events` database before it connected to the relay: y1 with `imageCid`, then y2 without media. The relay synced and held the database, but never pinned y1's CID and did not attribute it to the database in its inventory. Seen while writing `mocha/operator-jobs.mjs`, where the CID was pinned only because a second database referred to it in its head entry.
 - The relay learns media from OrbitDB `update` events (`watchDatabaseUpdates`, and the `updates` path of `syncAllOrbitDBRecordsWithResult`). OrbitDB (4.0.4) emits `update` only for the entry handed to `log.joinEntry`: the head. The entries that join fetches by walking `next` and `refs` are added to the log without an event, and the `db.all()` fallback runs only when no update arrived at all. So media in any entry of a batch but its head was never seen.
 - The relay now collects each entry a join adds to the log, by wrapping `persist` on the log's entry storage, which OrbitDB's `addVerified` calls once per newly verified entry, after the access controller and signature checks (`watchJoinedEntries` in `src/services/database.ts`). They are read back and scanned for media in batches of 250 ms, 256 at a time, and once more before a database is closed. The work grows with the entries a join brought in, never with the size of the database: no `db.all()` per update.
-- Tests: `mocha/joined-entry-media-pinning.mjs` (fails without the fix: the relay holds the database, and y1's CID is still not pinned after 60 s).
+- Tests: `mocha/joined-entry-media-pinning.mjs` (fails without the fix: the relay holds the database, and y1's CID is still not pinned after 60 s; with it, the CID is pinned and the database is among its referrers).
 
 ## v0.12.7
 

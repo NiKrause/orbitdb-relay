@@ -222,6 +222,16 @@ admitted databases and on bytes, and the global high-water mark. The values for
 the two settings come from the app's load test, as the other values come from
 S4. Operator page: `docs/docusaurus/docs/concepts/closing-unfollowed-databases.md`.
 
+**Done ahead of the rest of S5 (2026-12-30): the global high-water mark.**
+`RELAY_STORAGE_HIGH_WATER_PERCENT` (on at 90 %), `RELAY_STORAGE_MIN_FREE_BYTES`
+(`src/services/storage-admission.ts`). At the mark the relay takes in nothing
+new: no database, no entry in a database it holds (the join is refused), no
+media pin, no block by any path (the Helia blockstore is gated). It keeps
+serving what it holds, and thaws 2 points below the mark. The value is the
+operator's choice of 2026-12-30, not an S4 result. Still open in S5:
+admission (`ReplicationPolicy.authorize`) and the caps on admitted databases
+and on bytes per database and per identity.
+
 ### S6 — Client-driven media pinning
 
 Replace field inspection with an explicit, authenticated pin request carrying an
@@ -251,6 +261,19 @@ are the first automatic input.
 
 Closes #11 Phase 3-4 and the acceptance criterion that unpin and GC are distinct
 and dry-runnable.
+
+**Done (2026-12-30): operator unpin and GC.** `src/services/operator-jobs.ts`,
+routes as above plus `POST /admin/databases/:address/readmit` and
+`GET /admin/jobs`. Dry run by default, one job at a time, audit records in the
+datastore. A removed database is refused like a full disk refuses a new one,
+and stays refused across restarts. The reference counting is not a count: for
+media, every other kept database's entries are read at unpin time (the
+inventory's referrers are incomplete, because OrbitDB emits `update` only for
+the head of a joined batch); access-controller databases and `/ipfs/` blocks
+are checked against every kept manifest; identity blocks are never deleted.
+Helia's `gc()` is not used, because it deletes every unpinned block and the
+relay keeps access-controller and identity blocks unpinned. Still open in S7:
+the owner's deletion, entry trimming, and leases as the automatic input.
 
 ## Deviation from the order in #11
 
