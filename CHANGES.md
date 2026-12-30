@@ -18,6 +18,12 @@ The relay stops taking in new data when its disk is 90 % full, and an operator c
 - Not here: deletion by a database's owner, lease expiry, entry trimming, client-driven media pins (S6).
 - Tests: `mocha/operator-jobs.mjs` (dry run changes nothing; unpin and GC with a shared access-controller block and an image another database refers to in an entry the inventory never saw; an `orbitdb` access-controller database goes with the one database reading it, and one another database reads is not removed; a removed database stays refused across a restart), `mocha/operator-admin-http.mjs`.
 
+### Fixed: media in entries behind a joined head was never pinned
+- An app wrote two entries to an `events` database before it connected to the relay: y1 with `imageCid`, then y2 without media. The relay synced and held the database, but never pinned y1's CID and did not attribute it to the database in its inventory. Seen while writing `mocha/operator-jobs.mjs`, where the CID was pinned only because a second database referred to it in its head entry.
+- The relay learns media from OrbitDB `update` events (`watchDatabaseUpdates`, and the `updates` path of `syncAllOrbitDBRecordsWithResult`). OrbitDB (4.0.4) emits `update` only for the entry handed to `log.joinEntry`: the head. The entries that join fetches by walking `next` and `refs` are added to the log without an event, and the `db.all()` fallback runs only when no update arrived at all. So media in any entry of a batch but its head was never seen.
+- The relay now collects each entry a join adds to the log, by wrapping `persist` on the log's entry storage, which OrbitDB's `addVerified` calls once per newly verified entry, after the access controller and signature checks (`watchJoinedEntries` in `src/services/database.ts`). They are read back and scanned for media in batches of 250 ms, 256 at a time, and once more before a database is closed. The work grows with the entries a join brought in, never with the size of the database: no `db.all()` per update.
+- Tests: `mocha/joined-entry-media-pinning.mjs` (fails without the fix: the relay holds the database, and y1's CID is still not pinned after 60 s; with it, the CID is pinned and the database is among its referrers).
+
 ## v0.12.7
 
 A relay reservation that an app renewed lasts its whole time again, also after the app was reloaded. Until now the relay could drop it early and answer `NO_RESERVATION`, while the app still showed itself as reachable (#142).
