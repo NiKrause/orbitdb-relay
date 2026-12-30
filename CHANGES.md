@@ -1,8 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.8
 
-The relay stops taking in new data when its disk is 90 % full, and an operator can remove one database and free its space, each step with a dry run, a job id and an audit record. Two steps of the storage plan: the global high-water mark of S5 and the operator part of S7.
+The relay stops taking in new data when its disk is 90 % full, and an operator can remove one database and free its space, each step with a dry run, a job id and an audit record. Two steps of the storage plan: the global high-water mark of S5 and the operator part of S7 (#144). Media in entries that a sync brings in behind the newest one is pinned as well; until now the relay only saw the newest (#145).
 
 ### Added: a storage limit, on at 90 %
 - When the disk holding the storage directory is 90 % used (as `df` counts it) or has fewer than `RELAY_STORAGE_MIN_FREE_BYTES` available, the relay accepts nothing new until usage is 2 points lower: no new database (syncs are refused, `POST /pinning/sync` answers `507 storage_full`), no new entry in a database it holds (OrbitDB's join is refused; the peer offers the head again later and the skipped entries come with it), no new media pin, and no new block by any other path (the Helia blockstore refuses blocks it does not have yet). What it holds is still served.
