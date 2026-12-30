@@ -1,5 +1,25 @@
 # Changes
 
+## Unreleased
+
+Three waits are gone that kept a database from reaching the relay although a connected app had it: two in how bitswap asks peers for blocks, one in the queue of databases to sync. deContact had them fixed with pnpm patches (NiKrause/deContact#349), which only a relay installed from its repository gets.
+
+### Fixed: a want that came up while a new peer was being given the want list never reached that peer
+- Bitswap gives a peer that connects its whole want list, and enters it among its peers once that send is through. What was wanted in between went to the other peers, and nothing sent it to the new one afterwards: when only that peer had the block, the want ended with its timeout, 30 s for a database OrbitDB opens.
+- The relay's want list now sends such a peer what is missing as soon as it is entered (`sendLateWantsToNewPeer` in `src/services/bitswap-want-race.ts`). A block given up during that send and wanted again later is asked of the peer too.
+
+### Fixed: one peer that no longer answered held back every want to all the others
+- Bitswap waited until each round of wants was through to every peer before it sent the next. A send to a peer that is gone without a goodbye (a phone that fell asleep, a closed browser) ends after 10 s, and until then no other peer was asked for anything new.
+- Each peer is now sent to by itself (`sendToEachPeerByItself`). A peer still being sent to is passed over and gets what came up meanwhile afterwards, so there is never more than one such send per peer: bitswap sends to at most 50 peers at a time, and one send per want would let a single silent peer take all of those places. A want given up on its way to a peer is cancelled there once it has arrived.
+- Both changes are made only while bitswap's own methods have the shape they correct (`@helia/bitswap` 4.0.6 to 4.0.23). A bitswap fixed upstream, or patched as deContact's is, keeps its own.
+- Tests: `mocha/bitswap-want-race.mjs`, "a want that comes up while a new peer is being given the list" and "a peer that no longer answers" (each shows the case as bitswap ships it, and with the change).
+
+### Fixed: databases nobody has any more kept the others waiting
+- The relay syncs two databases at a time. When whoever announced one left before the relay had its manifest, nobody could give it to the relay, but OrbitDB asked for it for 30 s all the same and the sync kept its place for about 35 s. A few visitors who only looked in kept everybody else's databases waiting.
+- A database whose manifest is not on disk and whose topic no connected peer is subscribed to is now passed over when its turn comes. When its last subscriber leaves while it is being synced, its place is free again within about a second. Neither counts as a setback: there is no cooldown, and the next message or subscription syncs it at once.
+- Nothing is passed over when the relay cannot tell: while a peer is connected whose subscriptions gossipsub refused to read, or with a pubsub that cannot name a topic's subscribers.
+- Tests: `mocha/orbitdb-sync-queue.mjs`, "a database nobody connected has any more", and `mocha/abandoned-sync-slot.mjs` with a running relay (both fail without the fix; in the second, the next app's database is not held after 20 s).
+
 ## v0.12.8
 
 The relay stops taking in new data when its disk is 90 % full, and an operator can remove one database and free its space, each step with a dry run, a job id and an audit record. Two steps of the storage plan: the global high-water mark of S5 and the operator part of S7 (#144). Media in entries that a sync brings in behind the newest one is pinned as well; until now the relay only saw the newest (#145).
