@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.7
+
+A relay reservation that an app renewed lasts its whole time again, also after the app was reloaded. Until now the relay could drop it early and answer `NO_RESERVATION`, while the app still showed itself as reachable (#142).
 
 ### Fixed: a renewed relay reservation ended early, and a reloaded app's by the timer of the one before
 - The relay answered `NO_RESERVATION` for an app that was connected, held a reservation it had just renewed, and showed itself as reachable. Measured from outside on a relay with 0.12.4: an app that had been reloaded was reachable for about 5 minutes after each renewal and not for the next 10, over and over.
