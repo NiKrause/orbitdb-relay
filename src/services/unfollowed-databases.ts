@@ -33,7 +33,8 @@ export type HeldOpenCandidate = {
   size?: number
 }
 
-export type CloseReason = 'quiet' | 'cap'
+/** `operator`: closed for an operator removal (S7), not by the sweep. */
+export type CloseReason = 'quiet' | 'cap' | 'operator'
 
 export type CloseChoice = { address: string; reason: CloseReason }
 

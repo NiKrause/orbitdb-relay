@@ -86,7 +86,7 @@ Each route belongs to one class, and the class decides who may call it.
 | `public` | `GET /health`, `GET /multiaddrs` | anyone |
 | `app` | `POST /pinning/sync`, `POST /pinning/has-entry`, `GET /ipfs/<cid>`, `GET /pinning/databases?address=…` | anyone, subject to the per-client limits |
 | `operator-read` | `GET /metrics`, `GET /pinning/stats`, `GET /pinning/databases` (unfiltered), `GET /pinning/inventory/*` | see below |
-| `operator-write` | `/admin/…` | see below |
+| `operator-write` | `POST /admin/databases/<address>/unpin`, `POST /admin/databases/<address>/readmit`, `POST /admin/gc`, `GET /admin/jobs`, `GET /admin/jobs/<id>` | see below |
 
 An unrecognised path is treated as `operator-read`, so a route added later cannot become public by
 being left out of the table.
@@ -431,6 +431,29 @@ a way to load the box by polling. Instead:
 - `disk.availableBytes` is what an unprivileged writer can still use, which is what actually runs
   out; `freeBytes` includes the reserve only root may touch.
 
+**`storageAdmission`** is the global storage limit, `null` when it is off or the relay has no
+storage directory. `frozen: true` means the relay accepts nothing new (see
+[Storage limit](#storage-limit)). Its figures come from its own `statfs` every
+`RELAY_STORAGE_ADMISSION_INTERVAL_MS`, not from the walk above, so they are at most 30 s old by
+default:
+
+```json
+"storageAdmission": {
+  "frozen": false,
+  "highWaterPercent": 90,
+  "resumeBelowPercent": 88,
+  "minFreeBytes": null,
+  "usedPercent": 1.6,
+  "availableBytes": 20547325952,
+  "measuredAt": "2026-12-30T12:00:00.000Z",
+  "frozenSince": null,
+  "refused": { "database": 0, "entry": 0, "media": 0, "block": 0 }
+}
+```
+
+**`removedDatabases`** counts the databases an operator removed, which the relay refuses
+([Operator removal and GC](#operator-removal-and-gc-admin)).
+
 ---
 
 ### `GET /pinning/inventory/databases` and `GET /pinning/inventory/media`
@@ -584,6 +607,11 @@ curl -sS -X POST "$BASE/pinning/sync?dbAddress=/orbitdb/zdpuBExampleAddressRepla
 - **`504`** — the sync did not finish within `RELAY_PINNING_SYNC_TIMEOUT_MS` and is **still
   running**: `{ "ok": false, "code": "sync_timeout", "error": "…" }`. Retry later rather than
   treating it as a failure; the retry coalesces onto the sync already in flight.
+- **`507`** — the relay's storage limit is reached and it takes in nothing new:
+  `{ "ok": false, "code": "storage_full", "error": "…" }`, with `Retry-After: 600`. Nothing was
+  recorded or fetched for the request.
+- **`410`** — the relay operator removed this database:
+  `{ "ok": false, "code": "database_removed", "error": "…" }`.
 
 ---
 
@@ -635,6 +663,103 @@ curl -sS -f -o ./photo.jpg "$BASE/ipfs/bafyBEIGDirectoryCid/photos/cat.jpg"
 
 `-f` makes curl exit non-zero on HTTP **4xx/5xx** (errors return JSON bodies you can inspect without
 `-f`).
+
+---
+
+### Storage limit
+
+When the disk holding the relay's data reaches `RELAY_STORAGE_HIGH_WATER_PERCENT` (default **90 %**,
+counted as `df` does: used / (used + available)), or has fewer than `RELAY_STORAGE_MIN_FREE_BYTES`
+available, the relay accepts **nothing new** until usage is 2 points below the mark again:
+
+- no new database: syncs are refused (`POST /pinning/sync` answers `507`), the fast lane fetches no
+  manifest, and the on-demand heads protocol takes in no database the relay does not hold;
+- no new entry in a database it holds: OrbitDB's join is refused, and the peer offers the head again
+  with its next heads exchange or write, so the skipped entries arrive once there is room;
+- no new media pin, and no new block by any other path (the Helia blockstore refuses blocks it does
+  not hold yet; the gateway's network fallback answers `507`).
+
+What the relay holds is still served: held-open databases stay open, a database closed for want of a
+follower is opened again, and peers can read every block on disk. The state is in
+`/pinning/stats` `storageAdmission`, in `relay_storage_admission_frozen` and
+`relay_storage_admission_refused_total{kind}` on `/metrics`, and in one log line when it changes.
+The variables are in [Environment variables](./environment-variables.md#storage-limit).
+
+---
+
+### Operator removal and GC (`/admin/…`)
+
+`operator-write`: callable only as the [operator gate](#configuring-the-gate) allows. Two steps, as
+far apart as the plan wants them: an **unpin** removes one database's pins and makes its blocks GC
+candidates, a **GC** deletes them. Both are **dry runs unless the body says `"dryRun": false`**
+(or the query `?dryRun=false`), and both answer `202` with a job at once:
+
+```json
+{ "ok": true, "job": { "id": "6f1c0a52-…", "kind": "unpin-database", "target": "/orbitdb/zdpu…",
+  "dryRun": true, "status": "queued", "createdAt": "…", "caller": { "via": "token", … } } }
+```
+
+Jobs run one at a time, in order. `GET /admin/jobs/<id>` shows one (`queued`, `running`, `done` with
+a `result`, or `failed` with an `error`); `GET /admin/jobs` the last 50. Jobs are kept in memory until
+the relay restarts; each is also written, when asked for and when finished, to an audit record in the
+datastore (`/le-space/relay/operator/audit/…`) with who asked (`token` or `loopback`, the socket
+address, `X-Forwarded-For`; never the token).
+
+**`POST /admin/databases/<address>/unpin`** — `<address>` is the URL-encoded address
+(`%2Forbitdb%2Fzdpu…`) or the bare hash (`zdpu…`).
+
+1. A database that is the access controller of another kept database is not removed (the job fails
+   and says which).
+2. From then on the database is refused: no sync (`410`), no heads exchange, no join. The refusal is
+   stored and survives a restart; `POST /admin/databases/<address>/readmit` lifts it.
+3. It is closed, whether or not anybody follows it, and its entries, its manifest and the media only
+   it refers to are unpinned. Its inventory record goes.
+4. **Kept**: an access-controller database or `/ipfs/` access-controller block another kept database
+   uses; media that the entries of any other kept database refer to (every kept database's entries
+   are read for this, because the inventory learns media only from the newest entry of a batch, and
+   if one of them cannot be read, no media is unpinned); every writer identity block.
+
+The dry run reports the same without changing anything:
+
+```json
+{ "address": "/orbitdb/zdpu…", "entries": 1250,
+  "accessController": null,
+  "accessControllerBlock": { "cid": "bafy…", "shared": true },
+  "media": { "unpin": 37, "kept": { "otherReferrers": 2, "unreadableDatabases": 0 }, "databasesRead": 41 },
+  "identities": "kept (shared between databases, not attributable)",
+  "estimatedBytes": 18734112 }
+```
+
+`estimatedBytes` counts the entries and the media roots; GC's dry run gives the exact figure.
+
+**`POST /admin/gc`** — deletes the GC candidates that are still unpinned and not used by a kept
+database (checked again under the blockstore's write lock), and the OrbitDB directories of removed
+databases. Candidates of a database readmitted since are dropped, not deleted. Helia's own `gc()` is
+not used: it would delete every unpinned block, and the relay keeps access-controller and identity
+blocks of kept databases unpinned.
+
+```json
+{ "blocks": { "deleted": 1288, "bytes": 18911204 },
+  "directories": { "deleted": 1, "bytes": 412331, "inUse": 0 },
+  "skipped": { "pinnedAgain": 0, "inUse": 1, "readmitted": 0, "missing": 0 },
+  "freedBytes": 19323535 }
+```
+
+```bash
+A=$(printf %s "/orbitdb/zdpu…" | jq -sRr @uri)
+curl -sS -X POST -H "Authorization: Bearer $RELAY_OPERATOR_TOKEN" "$BASE/admin/databases/$A/unpin"
+curl -sS -H "Authorization: Bearer $RELAY_OPERATOR_TOKEN" "$BASE/admin/jobs/<id>"
+curl -sS -X POST -H "Authorization: Bearer $RELAY_OPERATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"dryRun":false}' "$BASE/admin/databases/$A/unpin"
+curl -sS -X POST -H "Authorization: Bearer $RELAY_OPERATOR_TOKEN" "$BASE/admin/gc"
+```
+
+Errors: `400` `invalid_address` (not an OrbitDB address), `404` `job_not_found`, `501` when the
+embedder's handler set has no operator jobs, `503` `operator_jobs_unavailable` while the replication
+service is not running.
+
+Not here: deletion by a database's owner, expiry by lease, trimming entries, and client-driven media
+pins (S6). See `docs/internal/implementation-plan-storage-inventory-and-retention.md`.
 
 ---
 

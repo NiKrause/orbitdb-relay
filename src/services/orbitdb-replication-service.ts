@@ -33,7 +33,17 @@ import {
 import { chooseDatabasesToClose } from "./unfollowed-databases.js";
 import { trackUnreadableSubscriptions } from "./unreadable-subscriptions.js";
 import { StorageInventory } from "./storage-inventory.js";
-import { StorageUsageTracker, storageDirectoriesFor } from "./storage-usage.js";
+import { StorageUsageTracker, storageDirectoriesFor, type DiskUsage } from "./storage-usage.js";
+import {
+  StorageAdmission,
+  gateBlockstore,
+  setStorageAdmissionProvider,
+} from "./storage-admission.js";
+import {
+  storageAdmissionLimitsFromEnv,
+  type StorageAdmissionLimits,
+} from "../config/storage-admission-env.js";
+import { OperatorJobs } from "./operator-jobs.js";
 import type { PinningHttpHandlers } from "./metrics.js";
 import { setHeldOpenProvider, setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
@@ -81,6 +91,18 @@ export type OrbitdbReplicationServiceInit = {
    * `RELAY_HELD_OPEN_MAX`; with neither set nothing is closed.
    */
   heldOpen?: Partial<HeldOpenLimits>;
+  /**
+   * The global storage limit (S5). Taken from the environment
+   * (`RELAY_STORAGE_HIGH_WATER_PERCENT`, on at 90 % by default) for whatever is
+   * not given here; `false` switches it off. Needs `storageDirectory`, the disk
+   * it measures. `measure` replaces `statfs` in tests.
+   */
+  storageAdmission?:
+    | false
+    | {
+        limits?: Partial<StorageAdmissionLimits>;
+        measure?: (path: string) => Promise<DiskUsage | null>;
+      };
 };
 
 export interface OrbitdbReplicationServiceApi {
@@ -595,6 +617,8 @@ export function setupOrbitdbReplicationHandlers(
    */
   const fetchManifestChainOnFirstSight = (topic: string) => {
     if (!topic?.startsWith("/orbitdb/")) return;
+    // Nothing is fetched for a database the relay may not take in now.
+    if (databaseService.syncRefusal?.(topic, false) != null) return;
     const now = Date.now();
     const known = fastLaneTopics.get(topic);
     if (
@@ -929,6 +953,7 @@ export function setupOrbitdbReplicationHandlers(
 
   const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
     if (!topic?.startsWith("/orbitdb/")) return;
+    if (databaseService.syncRefusal?.(topic, false) === "database-removed") return;
     // A database closed for want of a follower is opened from disk, as after
     // a restart, and its heads are published once it is: its follower
     // subscribed before it was open here.
@@ -938,6 +963,12 @@ export function setupOrbitdbReplicationHandlers(
       !databaseService.isHeldOpen(topic)
     ) {
       scheduleReopen(topic);
+      return;
+    }
+    // Refused here rather than in the queue: a refused sync would count as a
+    // failed one and be retried.
+    // A database held open needs no sync and is not counted as refused.
+    if (!databaseService.isHeldOpen(topic) && databaseService.syncRefusal?.(topic) != null) {
       return;
     }
     queueTopicSync(topic, announceHeads);
@@ -1418,6 +1449,8 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
   private databaseService: DatabaseService | null;
   private inventory: StorageInventory | null;
   private storageUsage: StorageUsageTracker | null;
+  private storageAdmission: StorageAdmission | null = null;
+  private operatorJobs: OperatorJobs | null = null;
   private cleanupSyncHandlers: (() => Promise<void>) | null;
   private syncQueueStats: (() => OrbitdbSyncQueueStats) | null;
   private sweepHeldOpen: (() => Promise<void>) | null;
@@ -1446,7 +1479,30 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
 
     const libp2p = createLibp2pServiceFacade(this.components);
     const orbitdbLibp2p = withSubscriberExchange(libp2p);
-    const ipfs = await createHeliaWithLibp2p(orbitdbLibp2p.libp2p, this.init).start();
+    // The storage limit (S5) sits under Helia: while it is frozen no new block
+    // reaches the disk, whichever way it came. The database service refuses
+    // new databases, entries and media before that, with a clear reason.
+    const admissionOption = this.init.storageAdmission;
+    const storageAdmission =
+      admissionOption !== false && this.init.storageDirectory
+        ? new StorageAdmission({
+            path: this.init.storageDirectory,
+            limits: { ...storageAdmissionLimitsFromEnv(), ...definedOnly(admissionOption?.limits ?? {}) },
+            measure: admissionOption?.measure,
+          })
+        : null;
+    const heliaBlockstore =
+      storageAdmission?.enabled === true
+        ? gateBlockstore(
+            this.init.blockstore as any,
+            () => storageAdmission.isFrozen(),
+            () => storageAdmission.noteRefused("block"),
+          )
+        : this.init.blockstore;
+    const ipfs = await createHeliaWithLibp2p(orbitdbLibp2p.libp2p, {
+      datastore: this.init.datastore,
+      blockstore: heliaBlockstore,
+    }).start();
     const databaseService = new DatabaseService();
     databaseService.onDatabaseOpened = (dbAddress) => {
       const subscribers = orbitdbLibp2p.exchangeWithSubscribers(dbAddress);
@@ -1486,6 +1542,22 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
         })
       : null;
     databaseService.storageUsage = storageUsage;
+    databaseService.storageAdmission = storageAdmission?.enabled ? storageAdmission : null;
+    // Measured once before anything is taken in, so a relay that starts on a
+    // full disk is frozen from its first sync on.
+    await storageAdmission?.start();
+    setStorageAdmissionProvider(
+      storageAdmission?.enabled ? () => storageAdmission.state() : null,
+    );
+
+    // Operator removal and GC (S7). The removed databases are loaded before
+    // the replication handlers are wired, so none of them is synced again.
+    const operatorJobs = new OperatorJobs({
+      datastore: this.init.datastore as any,
+      databaseService,
+      orbitdbDirectory: this.init.orbitdbDirectory,
+    });
+    await operatorJobs.load();
 
     try {
       await databaseService.initialize(ipfs as any, this.init.orbitdbDirectory, this.init.accessControllers);
@@ -1527,12 +1599,16 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
       this.databaseService = databaseService;
       this.inventory = inventory;
       this.storageUsage = storageUsage;
+      this.storageAdmission = storageAdmission;
+      this.operatorJobs = operatorJobs;
       this.cleanupSyncHandlers = replicationHandlers.cleanup;
       this.syncQueueStats = replicationHandlers.getQueueStats;
       this.sweepHeldOpen = replicationHandlers.sweepHeldOpen;
       this.cleanupRegistrarHooks = cleanupRegistrarHooks;
       this.started = true;
     } catch (error) {
+      storageAdmission?.stop();
+      setStorageAdmissionProvider(null);
       try {
         this.cleanupRegistrarHooks?.();
       } catch {
@@ -1564,8 +1640,12 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     const ipfs = this.ipfsInstance;
     const inventory = this.inventory;
     const storageUsage = this.storageUsage;
+    const storageAdmission = this.storageAdmission;
+    const operatorJobs = this.operatorJobs;
 
     this.started = false;
+    this.storageAdmission = null;
+    this.operatorJobs = null;
     this.cleanupSyncHandlers = null;
     this.syncQueueStats = null;
     this.sweepHeldOpen = null;
@@ -1577,6 +1657,16 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     this.libp2p = null;
 
     databaseService?.beginShutdown();
+    storageAdmission?.stop();
+    setStorageAdmissionProvider(null);
+
+    // A running job finishes its current step; queued ones are dropped (their
+    // audit records say "queued").
+    try {
+      await operatorJobs?.stop();
+    } catch {
+      // ignore cleanup failures
+    }
 
     try {
       await cleanupSyncHandlers?.();
@@ -1639,6 +1729,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
     // of the replication service underneath it.
     return {
       ...handlers,
+      operatorJobs: () => this.operatorJobs,
       getStats: () => {
         const syncQueue = this.syncQueueStats?.();
         const stats = handlers.getStats();

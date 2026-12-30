@@ -21,6 +21,8 @@ const log = logger('le-space:relay:inventory')
  * Phase 2's last bullet, and the row #53 needs to meter anything).
  *
  * This deliberately does **not** delete, unpin or enforce anything. It records.
+ * An operator removal (S7, `operator-jobs.ts`) is what unpins; it only asks
+ * the inventory to forget the records of what it removed.
  *
  * It also records only databases the relay actually works for, never every
  * `/orbitdb/` topic it merely observes. Pubsub sightings are untrusted input,
@@ -67,6 +69,12 @@ export type MediaInventoryRecord = {
   pinnedAt: string | null
   /** The database whose entry referenced it, when that was known. */
   dbAddress: string | null
+  /**
+   * Every database whose entries were seen referring to it. Absent on records
+   * written before this field existed: for those the list is not known to be
+   * complete, and an operator removal does not unpin them.
+   */
+  dbAddresses?: string[]
 }
 
 export type InventorySummary = {
@@ -266,12 +274,16 @@ export class StorageInventory {
           ...existing,
           dbAddress,
           pinnedAt: opts.pinned ? (existing.pinnedAt ?? at) : existing.pinnedAt,
+          ...(existing.dbAddresses != null
+            ? { dbAddresses: withAddress(existing.dbAddresses, opts.dbAddress ?? null) }
+            : {}),
         }
       : {
           cid,
           firstSeenAt: at,
           pinnedAt: opts.pinned ? at : null,
           dbAddress,
+          dbAddresses: dbAddress != null ? [dbAddress] : [],
         }
     this.media.set(cid, record)
     this.dirtyMedia.add(cid)
@@ -285,6 +297,58 @@ export class StorageInventory {
       }
     }
     return record
+  }
+
+  /**
+   * Note that a database's entries refer to a media CID. Writes only when the
+   * database is new to the record, so calling it on every scan costs nothing.
+   * A record the relay has not created yet is created by `recordMedia`, and a
+   * record from before `dbAddresses` existed is left as it is.
+   */
+  noteMediaReferrer(cid: string, dbAddress: string): void {
+    const existing = this.media.get(cid)
+    if (existing?.dbAddresses == null || existing.dbAddresses.includes(dbAddress)) return
+    this.media.set(cid, { ...existing, dbAddresses: [...existing.dbAddresses, dbAddress] })
+    this.dirtyMedia.add(cid)
+  }
+
+  /**
+   * Drop a database's record (an operator removed it). Its media records are
+   * not touched here; the caller forgets each one it unpinned and takes the
+   * database out of the referrers of the others.
+   */
+  forgetDatabase(address: string): void {
+    if (!this.databases.delete(address)) return
+    this.dirtyDatabases.add(address)
+  }
+
+  /** Drop a media record (it was unpinned). */
+  forgetMedia(cid: string): void {
+    if (!this.media.delete(cid)) return
+    this.dirtyMedia.add(cid)
+  }
+
+  /** Take a removed database out of a media record's referrers. */
+  dropMediaReferrer(cid: string, dbAddress: string): void {
+    const existing = this.media.get(cid)
+    if (existing == null) return
+    const dbAddresses = existing.dbAddresses?.filter((address) => address !== dbAddress)
+    this.media.set(cid, {
+      ...existing,
+      dbAddress: existing.dbAddress === dbAddress ? (dbAddresses?.[0] ?? null) : existing.dbAddress,
+      ...(dbAddresses != null ? { dbAddresses } : {}),
+    })
+    this.dirtyMedia.add(cid)
+  }
+
+  /** Every database address on record. */
+  databaseAddresses(): string[] {
+    return Array.from(this.databases.keys())
+  }
+
+  /** Every media record. */
+  allMedia(): MediaInventoryRecord[] {
+    return Array.from(this.media.values())
   }
 
   getDatabase(address: string): DatabaseInventoryRecord | null {
@@ -351,24 +415,31 @@ export class StorageInventory {
     this.dirtyDatabases.clear()
     this.dirtyMedia.clear()
 
-    const writes: Array<[Key, Uint8Array]> = []
+    // A dirty key without a record was forgotten: it is deleted.
+    const writes: Array<[Key, Uint8Array | null]> = []
     for (const address of dbs) {
       const record = this.databases.get(address)
-      if (record != null) writes.push([dbKey(address), encodeRecord(record)])
+      writes.push([dbKey(address), record != null ? encodeRecord(record) : null])
     }
     for (const cid of cids) {
       const record = this.media.get(cid)
-      if (record != null) writes.push([mediaKey(cid), encodeRecord(record)])
+      writes.push([mediaKey(cid), record != null ? encodeRecord(record) : null])
     }
     if (writes.length === 0) return
 
     try {
       const batch = (this.datastore as any).batch?.()
       if (batch != null) {
-        for (const [key, value] of writes) batch.put(key, value)
+        for (const [key, value] of writes) {
+          if (value != null) batch.put(key, value)
+          else batch.delete(key)
+        }
         await batch.commit()
       } else {
-        for (const [key, value] of writes) await this.datastore.put(key, value)
+        for (const [key, value] of writes) {
+          if (value != null) await this.datastore.put(key, value)
+          else await this.datastore.delete(key)
+        }
       }
     } catch (error) {
       // Put them back so the next pass retries rather than losing them.
@@ -463,7 +534,14 @@ function normalizeMediaRecord(value: unknown): MediaInventoryRecord | null {
     firstSeenAt: v.firstSeenAt,
     pinnedAt: typeof v.pinnedAt === 'string' ? v.pinnedAt : null,
     dbAddress: typeof v.dbAddress === 'string' ? v.dbAddress : null,
+    ...(Array.isArray(v.dbAddresses)
+      ? { dbAddresses: v.dbAddresses.filter((a): a is string => typeof a === 'string') }
+      : {}),
   }
+}
+
+function withAddress(list: string[], address: string | null): string[] {
+  return address == null || list.includes(address) ? list : [...list, address]
 }
 
 /** Exported for tests: the key layout is part of the on-disk format. */
