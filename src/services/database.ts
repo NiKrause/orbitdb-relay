@@ -183,6 +183,20 @@ const RECENT_TOPIC_MESSAGES_MAX_BYTES = 256 * 1024;
 /** Joins a database's log has running, as counted by {@link DatabaseService.trackJoins}. */
 type JoinActivity = { inFlight: number; lastActivityAt: number };
 
+/**
+ * Entries a join added to a database's log that are still to be scanned for
+ * media, as collected by {@link DatabaseService.watchJoinedEntries}.
+ */
+type JoinedEntryWatch = {
+  pending: Set<string>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** Scan the pending entries now; resolves once they are handled. */
+  flush: () => Promise<void>;
+};
+
+/** Joined entries are read and scanned this many at a time. */
+const JOINED_ENTRY_SCAN_CHUNK = 256;
+
 /** Deduped media CID plus which payload fields referenced it (for sync/pin logs). */
 export type ExtractedMediaCid = { cid: string; sources: string[] };
 /** Outcome of {@link DatabaseService.fetchManifestChain}. */
@@ -451,6 +465,8 @@ export class DatabaseService {
   knownDatabasePeers: Map<string, Map<string, unknown>>;
   /** Joins running on each open database's log, keyed by the log. */
   private readonly joinActivity = new WeakMap<object, JoinActivity>();
+  /** Joined entries awaiting a media scan, keyed by the log's entry storage. */
+  private readonly joinedEntryWatches = new WeakMap<object, JoinedEntryWatch>();
 
   /**
    * Initialize all in-memory bookkeeping (metrics server, the caches/maps for
@@ -1135,6 +1151,11 @@ export class DatabaseService {
         await this.applyMessagesLeftAtClose(member.address, member.db);
         await this.waitForHeadsInFlight(member.address, member.db);
         await this.handleUpdatesLeftAtClose(member.address, member.db);
+        // Entries those joins brought in behind their heads, before closing.
+        const entryStorage = member.db?.log?.storage;
+        if (entryStorage != null) {
+          await this.joinedEntryWatches.get(entryStorage)?.flush();
+        }
       }
       // Readers first. Each one's access controller would close the shared
       // access-controller database (`access.close`); only the last one does.
@@ -1480,6 +1501,7 @@ export class DatabaseService {
     };
 
     db.events.on("update", onUpdate);
+    this.watchJoinedEntries(dbAddress, db);
     this.eventHandlers.set(dbAddress, {
       db,
       onUpdate,
@@ -1489,6 +1511,111 @@ export class DatabaseService {
         return updates;
       },
     });
+  }
+
+  /**
+   * Pin the media of every entry a join adds to a database's log, not only of
+   * the head it announces.
+   *
+   * OrbitDB emits `update` for the one entry handed to `log.joinEntry`. The
+   * entries that join fetches by walking `next` and `refs` — a whole batch a
+   * client wrote before it connected, behind a single head — are added to the
+   * log without an event, so their media was never seen. The one place that
+   * names each of them is the oplog's `addVerified`, which calls `persist` on
+   * the log's entry storage once per newly verified entry (local appends go
+   * through `setHead` and do not). Wrapping that `persist` collects exactly
+   * the entries a join brought in, after the access controller and signature
+   * checks, without a `db.all()` scan.
+   *
+   * Collected entries are read back and scanned in batches of
+   * {@link HELD_OPEN_UPDATE_BATCH_MS}. The head is among them and is also seen
+   * as an update; pins are deduplicated, so that costs nothing. Idempotent per
+   * log; it stays installed for the life of the log.
+   *
+   * @param dbAddress - The database's address, for attribution and logs.
+   * @param db - The open database.
+   */
+  private watchJoinedEntries(dbAddress: string, db: any): void {
+    const log = db?.log;
+    const storage = log?.storage;
+    if (
+      storage == null ||
+      typeof log.get !== "function" ||
+      this.joinedEntryWatches.has(storage)
+    ) {
+      return;
+    }
+
+    const scan = async (hashes: string[]) => {
+      for (let i = 0; i < hashes.length; i += JOINED_ENTRY_SCAN_CHUNK) {
+        if (this.isShuttingDown) return;
+        const records: any[] = [];
+        for (const hash of hashes.slice(i, i + JOINED_ENTRY_SCAN_CHUNK)) {
+          try {
+            const entry = await log.get(hash);
+            if (entry != null) {
+              records.push({ value: entry?.payload?.value ?? entry });
+            }
+          } catch (error: any) {
+            syncLog(
+              "Could not read a joined entry to scan it for media:",
+              dbAddress,
+              hash,
+              error?.message || String(error),
+            );
+          }
+        }
+        if (records.length === 0) continue;
+        this.rememberKnownDatabaseAddressesFromRecords(records);
+        const extracted = this.extractImageCids(records);
+        if (extracted.length > 0) {
+          this.logDiscoveredMediaCids(dbAddress, extracted, "joined entries");
+          this.enqueueImageCidsForPinning(extracted, dbAddress);
+        }
+      }
+    };
+
+    const watch: JoinedEntryWatch = {
+      pending: new Set(),
+      timer: undefined,
+      flush: async () => {
+        if (watch.timer !== undefined) {
+          clearTimeout(watch.timer);
+          watch.timer = undefined;
+        }
+        const hashes = Array.from(watch.pending);
+        watch.pending.clear();
+        if (hashes.length > 0 && !this.isShuttingDown) await scan(hashes);
+      },
+    };
+
+    const persist =
+      typeof storage.persist === "function" ? storage.persist : null;
+    try {
+      storage.persist = async (hash: any, ...rest: any[]) => {
+        if (typeof hash === "string") {
+          watch.pending.add(hash);
+          if (watch.timer === undefined) {
+            watch.timer = setTimeout(() => {
+              watch.timer = undefined;
+              watch.flush().catch((error: any) => {
+                syncLog(
+                  "Failed to scan joined entries for media:",
+                  dbAddress,
+                  error?.message || String(error),
+                );
+              });
+            }, HELD_OPEN_UPDATE_BATCH_MS);
+            watch.timer.unref?.();
+          }
+        }
+        if (persist) return await persist.call(storage, hash, ...rest);
+      };
+    } catch {
+      // A frozen storage: joined entries stay unseen, as before.
+      return;
+    }
+    this.joinedEntryWatches.set(storage, watch);
   }
 
   /** Detach {@link DatabaseService.watchDatabaseUpdates} from an address. */
@@ -2759,7 +2886,7 @@ export class DatabaseService {
   private logDiscoveredMediaCids(
     dbAddress: string,
     entries: ExtractedMediaCid[],
-    origin: "updates" | "db.all",
+    origin: "updates" | "db.all" | "joined entries",
   ) {
     syncLog(
       "Discovered media CIDs (%s) db=%s count=%d detail=%o",
