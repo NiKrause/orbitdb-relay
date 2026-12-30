@@ -1,5 +1,23 @@
 # Changes
 
+## Unreleased
+
+The relay stops taking in new data when its disk is 90 % full, and an operator can remove one database and free its space, each step with a dry run, a job id and an audit record. Two steps of the storage plan: the global high-water mark of S5 and the operator part of S7.
+
+### Added: a storage limit, on at 90 %
+- When the disk holding the storage directory is 90 % used (as `df` counts it) or has fewer than `RELAY_STORAGE_MIN_FREE_BYTES` available, the relay accepts nothing new until usage is 2 points lower: no new database (syncs are refused, `POST /pinning/sync` answers `507 storage_full`), no new entry in a database it holds (OrbitDB's join is refused; the peer offers the head again later and the skipped entries come with it), no new media pin, and no new block by any other path (the Helia blockstore refuses blocks it does not have yet). What it holds is still served.
+- `RELAY_STORAGE_HIGH_WATER_PERCENT` (`90`, `0` off), `RELAY_STORAGE_MIN_FREE_BYTES` (off), `RELAY_STORAGE_ADMISSION_INTERVAL_MS` (`30000`, `statfs` only). `/pinning/stats` `storageAdmission`, `relay_storage_admission_frozen`, `relay_storage_admission_refused_total{kind}`.
+- **On a machine whose disk is already 90 % full every relay started there refuses everything new.** Set `RELAY_STORAGE_HIGH_WATER_PERCENT=0` there; the mocha suite does (`.mocharc.cjs`). Limits per database or per identity are not part of this.
+- Tests: `mocha/storage-admission.mjs` (a running relay frozen and thawed with fake disk figures), `mocha/operator-admin-http.mjs` (`507`).
+
+### Added: operator removal and GC
+- `POST /admin/databases/<address>/unpin`: the database is refused from then on (stored, survives a restart; `POST /admin/databases/<address>/readmit` lifts it), closed whether or not somebody follows it, and its entries, manifest and the media only it refers to are unpinned; its inventory record goes. A database another kept database uses as its access controller is not removed. Kept: an access-controller database or `/ipfs/` block another kept database uses, media the entries of any other kept database refer to, writer identity blocks.
+- `POST /admin/gc` deletes the blocks that lost their pin and that nothing kept uses (checked again under the blockstore's write lock), and the removed databases' OrbitDB directories. Helia's own `gc()` is not used: it would delete the access-controller and identity blocks the relay keeps unpinned.
+- Both are dry runs unless the body says `"dryRun": false`, answer `202` with a job, and run one at a time. `GET /admin/jobs/<id>`, `GET /admin/jobs`. Every job is written to an audit record in the datastore when asked for and when finished, with who asked (never the token). `operator-write`, behind the operator gate.
+- Shared media is found by reading the entries of every other kept database, not from the inventory: the relay learns media from OrbitDB's update events, and OrbitDB emits one only for the newest entry of a batch it joins, so the inventory does not know every database that refers to an image. The inventory now keeps all referrers it does see (`dbAddresses`), for the report.
+- Not here: deletion by a database's owner, lease expiry, entry trimming, client-driven media pins (S6).
+- Tests: `mocha/operator-jobs.mjs` (dry run changes nothing; unpin and GC with a shared access-controller block and an image another database refers to in an entry the inventory never saw; an `orbitdb` access-controller database goes with the one database reading it, and one another database reads is not removed; a removed database stays refused across a restart), `mocha/operator-admin-http.mjs`.
+
 ## v0.12.7
 
 A relay reservation that an app renewed lasts its whole time again, also after the app was reloaded. Until now the relay could drop it early and answer `NO_RESERVATION`, while the app still showed itself as reachable (#142).

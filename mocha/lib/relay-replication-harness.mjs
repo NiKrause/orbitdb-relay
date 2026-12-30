@@ -178,6 +178,7 @@ export const createRelayServiceNode = async ({
   heldOpen,
   identifyAsRelay,
   pubsubMaxSubscriptions,
+  storageAdmission,
 }) => {
   // `peerRelays` (an init object, `{}` for the defaults) mounts the peer relay
   // service beside the replication service, as `startRelay` does.
@@ -234,6 +235,10 @@ export const createRelayServiceNode = async ({
         storageDirectory: storageDir,
         accessControllers,
         ...(heldOpen != null ? { heldOpen } : {}),
+        // `{ limits, measure }` switches the storage limit on with fake disk
+        // figures; left out, it follows the environment (off in tests,
+        // `.mocharc.cjs`).
+        ...(storageAdmission !== undefined ? { storageAdmission } : {}),
       }),
       ...(peerRelays != null && typeof peerRelayService === 'function'
         ? { peerRelays: peerRelayService(peerRelays) }

@@ -110,6 +110,7 @@ import type { CloseReason, HeldOpenCandidate } from "./unfollowed-databases.js";
 import { syncLog, logSyncStats } from "../utils/logger.js";
 import { loggingConfig } from "../config/logging.js";
 import type { StorageInventory } from "./storage-inventory.js";
+import type { StorageAdmission } from "./storage-admission.js";
 import type { StorageUsageTracker } from "./storage-usage.js";
 import IPFSAccessController from "../access/ipfs-access-controller.js";
 import DelegatedTodoAccessController from "../access/delegated-todo-access-controller.js";
@@ -431,12 +432,25 @@ export class DatabaseService {
    */
   storageUsage: StorageUsageTracker | null;
   /**
+   * The global storage limit (S5), when one is attached. While it is frozen
+   * the relay accepts no new database, entry or media pin; see
+   * {@link DatabaseService.syncRefusal}.
+   */
+  storageAdmission: StorageAdmission | null = null;
+  /**
+   * Databases an operator removed (S7). Refused like a full disk refuses a
+   * new database, so a removal is not undone by the next app that
+   * subscribes. Filled from the datastore by the operator jobs at start.
+   */
+  readonly removedDatabases = new Set<string>();
+  /**
    * The blockstore on disk, when the embedder hands it over. `holdsOnDisk`
    * asks it rather than `ipfs.blockstore`, which may go to the network.
    */
   localBlockstore: {
     has: (cid: any) => boolean | Promise<boolean>;
     get?: (cid: any) => unknown;
+    delete?: (cid: any) => unknown;
   } | null;
   knownDatabasesByAddress: Set<string>;
   /**
@@ -680,6 +694,10 @@ export class DatabaseService {
     const blocks: string[] = [];
     let dbName: string | null = null;
     let step = "manifest";
+    const refusal = this.syncRefusal(dbAddress, false);
+    if (refusal != null && !(await this.holdsOnDisk(dbAddress))) {
+      return { held: false, blocks, dbName, failure: { step: "admission", error: refusal } };
+    }
 
     const fetchBlock = async (hash: string): Promise<any> => {
       const cid = CID.parse(hash, base58btc);
@@ -743,6 +761,43 @@ export class DatabaseService {
   }
 
   /**
+   * Why a sync of this database must not run now, or null when it may.
+   *
+   * A sync is how the relay takes in a database and its new entries, so it
+   * is refused while the storage limit is reached ("storage-full", for a
+   * database already on disk as well: no new entries either), and for a
+   * database an operator removed ("database-removed"). Serving what the relay
+   * already holds (an on-demand heads exchange, reopening a database closed
+   * for want of a follower) is not a sync and stays allowed.
+   *
+   * @param count - Count a storage refusal; false for a check that only asks.
+   */
+  syncRefusal(
+    dbAddress: string,
+    count = true,
+  ): "storage-full" | "database-removed" | null {
+    if (this.removedDatabases.has(dbAddress)) return "database-removed";
+    if (this.storageAdmission?.isFrozen()) {
+      if (count) this.storageAdmission.noteRefused("database", dbAddress);
+      return "storage-full";
+    }
+    return null;
+  }
+
+  /**
+   * Whether a join on this database's log must be refused: the database was
+   * removed by an operator, or the storage limit is reached.
+   */
+  private refusesJoin(dbAddress: string | null): boolean {
+    if (dbAddress != null && this.removedDatabases.has(dbAddress)) return true;
+    if (this.storageAdmission?.isFrozen()) {
+      this.storageAdmission.noteRefused("entry", dbAddress ?? undefined);
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Whether the relay holds this database open. OrbitDB then replicates it by
    * itself, and {@link DatabaseService.watchDatabaseUpdates} pins its media, so
    * a message on its topic needs no queued sync (#66).
@@ -763,6 +818,7 @@ export class DatabaseService {
    */
   async holdsOnDisk(dbAddress: string): Promise<boolean> {
     if (!dbAddress?.startsWith(ORBITDB_PREFIX)) return false;
+    if (this.removedDatabases.has(dbAddress)) return false;
     if (
       this.pinnedOpenDatabases.has(dbAddress) ||
       this.pinnedDatabasesByAddress.has(dbAddress) ||
@@ -1165,7 +1221,7 @@ export class DatabaseService {
         this.closingDatabases.delete(address);
         if (member == null) continue;
         if (reason === "cap") this.heldOpenCounters.closedCap++;
-        else this.heldOpenCounters.closedQuiet++;
+        else if (reason === "quiet") this.heldOpenCounters.closedQuiet++;
         incHeldOpenClosed(reason);
       }
       closed();
@@ -1188,6 +1244,179 @@ export class DatabaseService {
     return true;
   }
 
+  // ---------------------------------------------------------------------
+  // Operator removal (S7). Used by `operator-jobs.ts`; nothing here decides
+  // what to remove, it only gives the jobs access to the relay's state.
+  // ---------------------------------------------------------------------
+
+  /**
+   * Whether this database's manifest is in the local blockstore. Unlike
+   * {@link DatabaseService.holdsOnDisk} this also answers for a removed
+   * database, so a removal that stopped half-way can be run again.
+   */
+  async hasLocalManifest(dbAddress: string): Promise<boolean> {
+    if (!dbAddress?.startsWith(ORBITDB_PREFIX) || this.localBlockstore == null) {
+      return false;
+    }
+    try {
+      const cid = CID.parse(parseAddress(dbAddress).hash, base58btc);
+      return (await this.localBlockstore.has(cid)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** A block from the local blockstore only, or null when it is not there. */
+  async readLocalBlock(cid: CID): Promise<Uint8Array | null> {
+    const blockstore = this.localBlockstore;
+    if (blockstore?.get == null) return null;
+    try {
+      if ((await blockstore.has(cid)) !== true) return null;
+      return await collectUint8Array(await blockstore.get(cid));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A database's manifest, read from the local blockstore only: never from the
+   * network. Null when it is not held here or cannot be decoded.
+   */
+  async readLocalManifest(
+    dbAddress: string,
+  ): Promise<{ name?: unknown; type?: unknown; accessController?: unknown } | null> {
+    try {
+      const cid = CID.parse(parseAddress(dbAddress).hash, base58btc);
+      const bytes = await this.readLocalBlock(cid);
+      if (bytes == null) return null;
+      const { value } = await Block.decode({ bytes, codec: dagCbor, hasher: sha256 });
+      return value as any;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The OrbitDB address an access-controller string names, normalized; null for an `/ipfs/` one. */
+  orbitdbAccessAddress(accessController: unknown): string | null {
+    return this.normalizeOrbitdbAccessAddress(
+      typeof accessController === "string" ? accessController : null,
+    );
+  }
+
+  /**
+   * Every database the relay keeps: the inventory, this process's sync
+   * history and what is held open, without the removed ones.
+   */
+  keptDatabaseAddresses(): Set<string> {
+    const kept = new Set<string>(this.inventory?.databaseAddresses() ?? []);
+    for (const address of this.pinnedDatabasesByAddress.keys()) kept.add(address);
+    for (const address of this.pinnedOpenDatabases.keys()) kept.add(address);
+    for (const address of this.removedDatabases) kept.delete(address);
+    return kept;
+  }
+
+  /** The media CIDs the entries of a database refer to, by the relay's usual field rules. */
+  mediaCidsOfEntries(entries: any[]): string[] {
+    const records = entries.map((entry) => ({
+      value: entry?.payload?.value ?? entry?.value ?? entry,
+    }));
+    return Array.from(new Set(this.extractImageCids(records).map((e) => e.cid)));
+  }
+
+  /**
+   * Open a database the relay holds, for an operator job to read. Goes through
+   * the relay's own open, so it waits for a close in progress and counts as a
+   * use; `release` hands it back. Does not check whether the database is on
+   * disk: the caller does, or the open goes to the network.
+   */
+  async openForOperator(
+    dbAddress: string,
+  ): Promise<{ db: any; release: () => Promise<void> }> {
+    this.markBusy(dbAddress);
+    let db: any;
+    try {
+      db = await this.retainOpenDatabase(dbAddress);
+    } catch (error) {
+      this.unmarkBusy(dbAddress);
+      throw error;
+    }
+    let released = false;
+    return {
+      db,
+      release: async () => {
+        if (released) return;
+        released = true;
+        try {
+          await this.releaseOpenDatabase(dbAddress, db);
+        } finally {
+          this.unmarkBusy(dbAddress);
+        }
+      },
+    };
+  }
+
+  /**
+   * Close a database for good, whether or not anybody follows it, for an
+   * operator removal. The caller has put it in
+   * {@link DatabaseService.removedDatabases} first, so nothing opens it again
+   * meanwhile. A database held open is closed with its group
+   * ({@link DatabaseService.closeUnfollowedDatabase}); the others in the group
+   * are opened again when somebody follows them. Work on it (a sync, a heads
+   * exchange) is waited for.
+   *
+   * @returns False when it was still open after `timeoutMs`.
+   */
+  async closeForRemoval(dbAddress: string, timeoutMs = 60_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const open =
+        this.pinnedOpenDatabases.has(dbAddress) ||
+        this.openInstances.has(dbAddress) ||
+        this.closingDatabases.has(dbAddress) ||
+        this.syncInFlight.has(dbAddress);
+      if (!open) break;
+      if (this.isShuttingDown || Date.now() > deadline) return false;
+      if (this.pinnedOpenDatabases.has(dbAddress)) {
+        await this.closeUnfollowedDatabase(dbAddress, "operator", () => false);
+      } else {
+        await this.closingDatabases.get(dbAddress);
+      }
+      if (this.pinnedOpenDatabases.has(dbAddress) || this.openInstances.has(dbAddress)) {
+        await delay(250);
+      }
+    }
+    this.closedUnfollowed.delete(dbAddress);
+    return true;
+  }
+
+  /** Forget a removed database everywhere in memory and in the inventory. */
+  forgetRemovedDatabase(dbAddress: string): void {
+    this.pinnedDatabasesByAddress.delete(dbAddress);
+    this.knownDatabasesByAddress.delete(dbAddress);
+    this.knownDatabasePeers.delete(dbAddress);
+    this.closedUnfollowed.delete(dbAddress);
+    this.accessControllerByDatabase.delete(dbAddress);
+    this.orbitDbNameByAddress.delete(dbAddress);
+    this.recentTopicMessages.delete(dbAddress);
+    this.inventory?.forgetDatabase(dbAddress);
+  }
+
+  /** Forget a media CID that was unpinned. */
+  forgetUnpinnedMedia(cid: string): void {
+    this.pinnedImageCids.delete(cid);
+    this.queuedImageCids.delete(cid);
+    this.inventory?.forgetMedia(cid);
+  }
+
+  /** Whether OrbitDB has this database open through the relay right now. */
+  isOpenNow(dbAddress: string): boolean {
+    return (
+      this.pinnedOpenDatabases.has(dbAddress) ||
+      this.openInstances.has(dbAddress) ||
+      this.closingDatabases.has(dbAddress)
+    );
+  }
+
   /**
    * Open again, from disk, a database closed for want of a follower, and hold
    * it open: OrbitDB subscribes to its topic and exchanges heads with the
@@ -1207,6 +1436,7 @@ export class DatabaseService {
     if (this.isShuttingDown) return false;
     if (this.pinnedOpenDatabases.has(dbAddress)) return true;
     if (!this.closedUnfollowed.has(dbAddress)) return false;
+    if (this.removedDatabases.has(dbAddress)) return false;
     const accessController = await this.accessControllerDatabaseFor(dbAddress);
     if (accessController === undefined) return false;
     const busy = [dbAddress, ...(accessController ? [accessController] : [])];
@@ -1571,6 +1801,16 @@ export class DatabaseService {
     if (dbAddress == null || !this.knownDatabasesByAddress.has(dbAddress)) {
       throw new Error(`No replicated database known for protocol ${protocol}`);
     }
+    if (this.removedDatabases.has(dbAddress)) {
+      throw new Error(`Database removed by the operator: ${dbAddress}`);
+    }
+    // While the disk is full a database the relay holds is still served
+    // (its entries are refused at the join); one it does not hold is not
+    // taken in.
+    if (this.storageAdmission?.isFrozen() && !(await this.holdsOnDisk(dbAddress))) {
+      this.storageAdmission.noteRefused("database", dbAddress);
+      throw new Error(`Storage full; not taking in ${dbAddress}`);
+    }
 
     await this.ensurePeerConnection(context?.connection?.remotePeer);
 
@@ -1826,6 +2066,8 @@ export class DatabaseService {
         // how old the figures are rather than making the caller wait for new
         // ones.
         storage: this.storageUsage?.snapshot() ?? null,
+        storageAdmission: this.storageAdmission?.state() ?? null,
+        removedDatabases: this.removedDatabases.size,
       }),
       getInventoryDatabases: (opts) => {
         const inventory = this.inventory;
@@ -1865,6 +2107,17 @@ export class DatabaseService {
         return { databases: [], total: 0 };
       },
       syncDatabase: async (dbAddress: string) => {
+        const refused = this.syncRefusal(dbAddress);
+        if (refused != null) {
+          return {
+            ok: false,
+            refused,
+            error:
+              refused === "storage-full"
+                ? "The relay storage is full; it accepts no new data until space is back"
+                : "This database was removed by the relay operator",
+          };
+        }
         // Recorded before the sync runs, so this address is attributed to the
         // request rather than to the pubsub traffic the sync then produces.
         this.inventory?.recordDatabase(dbAddress, { origin: "pinning-sync" });
@@ -2162,7 +2415,21 @@ export class DatabaseService {
     lastRecord: Record<string, unknown> | null;
     snapshotSource: string;
     coalesced?: boolean;
+    refused?: "storage-full" | "database-removed";
   }> {
+    const refused = this.syncRefusal(dbAddress);
+    if (refused != null) {
+      return {
+        success: false,
+        receivedUpdate: false,
+        fallbackScanUsed: false,
+        extractedMediaCids: [],
+        entryCount: null,
+        lastRecord: null,
+        snapshotSource: `refused: ${refused}`,
+        refused,
+      };
+    }
     const empty = {
       success: false as const,
       receivedUpdate: false,
@@ -3109,6 +3376,21 @@ export class DatabaseService {
     if (!this.ipfs?.pins || entries.length === 0 || this.isShuttingDown) return;
 
     for (const { cid: imageCid, sources } of entries) {
+      // Every database that references a CID is noted, also when the CID is
+      // pinned already: an operator removal unpins media only no other
+      // database refers to.
+      this.inventory?.noteMediaReferrer(imageCid, dbAddress);
+      if (
+        !this.pinnedImageCids.has(imageCid) &&
+        !this.queuedImageCids.has(imageCid) &&
+        (this.storageAdmission?.isFrozen() || this.removedDatabases.has(dbAddress))
+      ) {
+        // Left unqueued, so a later scan pins it once there is room again.
+        if (this.storageAdmission?.isFrozen()) {
+          this.storageAdmission.noteRefused("media", imageCid);
+        }
+        continue;
+      }
       if (
         this.pinnedImageCids.has(imageCid) ||
         this.queuedImageCids.has(imageCid)
@@ -4126,7 +4408,13 @@ export class DatabaseService {
     }
     const activity: JoinActivity = { inFlight: 0, lastActivityAt: 0 };
     const joinEntry = log.joinEntry;
+    const dbAddress =
+      typeof db?.address === "string" ? db.address : db?.address?.toString?.() ?? null;
     log.joinEntry = async (...args: any[]) => {
+      // Refused, not joined: OrbitDB reads `false` as "nothing new" and drops
+      // the head. A peer offers it again with its next heads exchange or
+      // write, and the entries it skipped are fetched then.
+      if (this.refusesJoin(dbAddress)) return false;
       activity.inFlight++;
       activity.lastActivityAt = Date.now();
       try {

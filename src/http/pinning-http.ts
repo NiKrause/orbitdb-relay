@@ -19,6 +19,7 @@ import {
   routeClassOf,
 } from '../config/operator-auth-env.js'
 import type { PinningHttpHandlers } from '../services/metrics.js'
+import { OperatorJobError, type OperatorCaller, type OperatorJobs } from '../services/operator-jobs.js'
 import {
   enrichBrowserTransportCerthash,
   filterAnnounceAddresses,
@@ -91,6 +92,11 @@ export type JsonErrorCode =
   | 'operator_auth_invalid'
   | 'unknown_inventory'
   | 'inventory_unavailable'
+  | 'storage_full'
+  | 'database_removed'
+  | 'invalid_address'
+  | 'job_not_found'
+  | 'operator_jobs_unavailable'
 
 const MAX_JSON_BODY_BYTES = 16_384
 const DEFAULT_CAT_TIMEOUT_MS = 120_000
@@ -285,6 +291,14 @@ async function streamNetworkFallback(
     const message = error instanceof Error ? error.message : String(error)
     if (message.toLowerCase().includes('abort')) {
       sendError(res, 504, 'gateway_timeout', 'Timed out while fetching CID over libp2p')
+      return
+    }
+    if ((error as { code?: string } | null)?.code === 'ERR_STORAGE_FULL' || message.includes('relay storage is full')) {
+      if (!res.headersSent) {
+        sendError(res, 507, 'storage_full', 'The relay storage is full; content not held here is not fetched')
+      } else {
+        res.destroy()
+      }
       return
     }
     if (
@@ -583,6 +597,15 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
           )
           return
         }
+        if (!result.ok && result.refused === 'storage-full') {
+          res.setHeader('Retry-After', '600')
+          sendError(res, 507, 'storage_full', result.error || 'The relay storage is full')
+          return
+        }
+        if (!result.ok && result.refused === 'database-removed') {
+          sendError(res, 410, 'database_removed', result.error || 'This database was removed by the relay operator')
+          return
+        }
         if (!result.ok) {
           sendError(res, 500, 'sync_failed', result.error || 'sync failed')
           return
@@ -602,6 +625,22 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
         const code = error?.code === 'invalid_json' ? 'invalid_json' : 'bad_request'
         sendError(res, 400, code, error?.message || String(error))
       }
+      return
+    }
+
+    // Operator removal and GC (S7). `/admin/*` is `operator-write`: the gate
+    // above has already let only the operator through.
+    if (pathname.startsWith('/admin/')) {
+      const jobs = pinning?.operatorJobs?.() ?? null
+      if (pinning?.operatorJobs == null) {
+        sendError(res, 501, 'not_implemented', 'Operator jobs are not available on this relay')
+        return
+      }
+      if (jobs == null) {
+        sendError(res, 503, 'operator_jobs_unavailable', 'Operator jobs are not running')
+        return
+      }
+      await handleAdminRoute(req, res, pathname, jobs)
       return
     }
 
@@ -697,6 +736,88 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
 
     res.statusCode = 404
     res.end('Not found')
+  }
+}
+
+/** `true` unless the body or the query says `dryRun: false`: an admin action that deletes needs saying so. */
+function dryRunOf(req: http.IncomingMessage, body: unknown): boolean {
+  const fromBody = (body as { dryRun?: unknown } | null)?.dryRun
+  if (fromBody === false || fromBody === 'false') return false
+  if (fromBody === true || fromBody === 'true') return true
+  return firstSearchParam(req.url, ['dryRun']).toLowerCase() !== 'false'
+}
+
+function operatorCallerOf(req: http.IncomingMessage): OperatorCaller {
+  const forwarded = req.headers['x-forwarded-for']
+  return {
+    via: req.headers.authorization ? 'token' : 'loopback',
+    remoteAddress: req.socket?.remoteAddress ?? null,
+    forwardedFor: Array.isArray(forwarded) ? forwarded.join(', ') : (forwarded ?? null),
+  }
+}
+
+/**
+ * `POST /admin/databases/:address/unpin`, `POST /admin/databases/:address/readmit`,
+ * `POST /admin/gc`, `GET /admin/jobs`, `GET /admin/jobs/:id`.
+ *
+ * `:address` is the URL-encoded OrbitDB address (`%2Forbitdb%2Fzdpu…`) or its
+ * bare hash. Unpin and GC answer 202 with the job; `dryRun` is true unless the
+ * body says `"dryRun": false`.
+ */
+async function handleAdminRoute(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  jobs: OperatorJobs,
+): Promise<void> {
+  try {
+    const databaseAction = /^\/admin\/databases\/(.+)\/(unpin|readmit)$/.exec(pathname)
+    if (databaseAction != null && req.method === 'POST') {
+      let address: string
+      try {
+        address = decodeURIComponent(databaseAction[1])
+      } catch {
+        sendError(res, 400, 'invalid_path_encoding', 'The database address is not validly URL-encoded')
+        return
+      }
+      const body = await readJsonBody(req)
+      const caller = operatorCallerOf(req)
+      const job =
+        databaseAction[2] === 'unpin'
+          ? jobs.unpinDatabase(address, { dryRun: dryRunOf(req, body), caller })
+          : jobs.readmitDatabase(address, { caller })
+      sendJson(res, 202, { ok: true, job })
+      return
+    }
+    if (pathname === '/admin/gc' && req.method === 'POST') {
+      const body = await readJsonBody(req)
+      const job = jobs.gc({ dryRun: dryRunOf(req, body), caller: operatorCallerOf(req) })
+      sendJson(res, 202, { ok: true, job })
+      return
+    }
+    if (pathname === '/admin/jobs' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, jobs: jobs.recentJobs() })
+      return
+    }
+    const jobPath = /^\/admin\/jobs\/([0-9a-f-]{36})$/.exec(pathname)
+    if (jobPath != null && req.method === 'GET') {
+      const job = jobs.job(jobPath[1])
+      if (job == null) {
+        sendError(res, 404, 'job_not_found', 'No such job (jobs are kept in memory until the relay restarts)')
+        return
+      }
+      sendJson(res, 200, { ok: true, job })
+      return
+    }
+    res.statusCode = 404
+    res.end('Not found')
+  } catch (error: any) {
+    if (error instanceof OperatorJobError) {
+      sendError(res, 400, error.code, error.message)
+      return
+    }
+    const code = error?.code === 'invalid_json' ? 'invalid_json' : 'bad_request'
+    sendError(res, 400, code, error?.message || String(error))
   }
 }
 

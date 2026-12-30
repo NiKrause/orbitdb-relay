@@ -114,6 +114,19 @@ Read in `src/relay.ts`.
 | `DATASTORE_PATH` | `./orbitdb/relay` | Directory for the LevelDB datastore/blockstore, relay key, and libp2p state. OrbitDB metadata lives under `<DATASTORE_PATH>/orbitdb`. |
 | `RELAY_DATASTORE_PATH` | *(unset)* | Alias used if `DATASTORE_PATH` is unset. |
 
+## Storage limit
+
+Read in `src/config/storage-admission-env.ts`. **On by default at 90 %.** When the disk holding the
+storage directory reaches the mark, the relay accepts no new database, no new entry in a database it
+holds and no new media pin until usage is 2 points lower; what it holds is still served. Details in
+[HTTP API: Storage limit](./http-api.md#storage-limit).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RELAY_STORAGE_HIGH_WATER_PERCENT` | `90` | Used share of the disk, as `df` counts it, at which the relay stops taking in new data. `0` switches it off. On a machine whose disk is already that full (a developer laptop, say) every relay started there refuses everything new; set `0` there. The mocha suite sets `0` (`.mocharc.cjs`). |
+| `RELAY_STORAGE_MIN_FREE_BYTES` | `0` (off) | Stop as well when fewer bytes than this are available to the relay. |
+| `RELAY_STORAGE_ADMISSION_INTERVAL_MS` | `30000` | How often the disk is measured (`statfs` only, no directory walk). At least `1000`. |
+
 ## Circuit relay v2
 
 Read in `src/config/circuit-relay-env.ts`. Defaults are **10×** the pre-0.4 hardcoded values, to
