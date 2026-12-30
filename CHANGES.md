@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### Fixed: `/health` counted heads protocols the relay does not announce
+- `GET /health` sized `identify` with one `/orbitdb/heads/<address>` protocol per database, although the relay keeps those out of identify. Measured on a running 0.12.7 relay: `/health` said 49 protocols and 5490 of 8192 bytes, while a node that dialed it received 15 protocols, about 1990 bytes by the same estimate. Each database added about 74 bytes, so after roughly 36 more `/health` would have said `overLimit: true` with nothing wrong.
+- `protocolCount`, `estimatedBytes`, `ratio` and `overLimit` now cover what identify sends. `orbitdbHeadsProtocolCount` still gives the number of heads protocols the relay answers. `/health`, the `relay_identify_*` gauges and the warning in the log share one function (`summariseRelayIdentifyPayload` in `src/services/identify-payload.ts`); the gauges and the warning were already right.
+- An app that mounts `createPinningHttpRequestHandler()` on its own libp2p node has to wrap `identify()` and `identifyPush()` with `withoutOrbitdbHeadsAnnouncements()`, as the README says, for these numbers to be true of it.
+- Tests: `mocha/pinning-http.mjs` (fails without the fix).
+
 ## v0.12.8
 
 The relay stops taking in new data when its disk is 90 % full, and an operator can remove one database and free its space, each step with a dry run, a job id and an audit record. Two steps of the storage plan: the global high-water mark of S5 and the operator part of S7 (#144). Media in entries that a sync brings in behind the newest one is pinned as well; until now the relay only saw the newest (#145).

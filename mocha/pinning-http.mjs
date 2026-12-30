@@ -91,6 +91,34 @@ describe('PinningHttp request handler', function () {
     }
   })
 
+  // The relay answers one `/orbitdb/heads/<address>` protocol per database and
+  // keeps them all out of identify (`withoutOrbitdbHeadsAnnouncements`).
+  it('sizes identify on GET /health without the heads protocols the relay does not announce', async () => {
+    const { estimateIdentifyPayloadBytes } = await import('../dist/services/identify-payload.js')
+    const announced = ['/ipfs/id/1.0.0', '/libp2p/circuit/relay/0.2.0/hop', '/meshsub/1.2.0']
+    const heads = Array.from({ length: 200 }, (_, i) => `/orbitdb/heads/orbitdb/zdpu${String(i).padStart(45, 'a')}`)
+    const handler = exports.createPinningHttpRequestHandler({
+      getLibp2p: () => ({
+        getProtocols: () => [...announced, ...heads],
+        getMultiaddrs: () => [{ bytes: new Uint8Array(20), toString: () => '/ip4/1.2.3.4/tcp/1' }],
+      }),
+    })
+    const server = http.createServer(handler)
+    const addr = await listen(server)
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/health`)
+      assert.equal(res.status, 200)
+      const { identify } = await res.json()
+      assert.equal(identify.protocolCount, announced.length)
+      assert.equal(identify.estimatedBytes, estimateIdentifyPayloadBytes(announced, [20]))
+      assert.equal(identify.overLimit, false, '200 databases do not bring identify near the limit')
+      assert.equal(identify.orbitdbHeadsProtocolCount, heads.length, 'the answered heads protocols are still reported')
+    } finally {
+      await close(server)
+    }
+  })
+
   it('falls back to Helia content when pinning returns not found', async () => {
     const helia = await createHelia({
       datastore: new MemoryDatastore(),
