@@ -164,7 +164,7 @@ Read in `src/services/metrics.ts` and `src/http/pinning-http.ts`. See the
 | `RELAY_IPFS_CAT_TIMEOUT_MS` | `120000` | Timeout for `/ipfs/<cid>` Helia `cat` reads (overridable per handler). |
 | `RELAY_PINNING_SYNC_TIMEOUT_MS` | `120000` | How long `POST /pinning/sync` waits before answering `504 sync_timeout`. The sync keeps running; a later request coalesces onto it. |
 | `RELAY_ORBITDB_SUBSCRIBE_TIMEOUT_MS` | `15000` | How long `pubsub.subscribe()` may take before a queued topic sync stops waiting on it. Subscribing is normally near-instant; this is a stuck-detector. |
-| `RELAY_ORBITDB_SYNC_TIMEOUT_MS` | `120000` | How long a pubsub-triggered topic sync may hold one of the sync queue's two slots. |
+| `RELAY_ORBITDB_SYNC_TIMEOUT_MS` | `120000` | How long a pubsub-triggered topic sync may hold one of the sync queue's two slots. A database whose manifest the relay does not have gives its slot back sooner, once no connected peer is subscribed to its topic. |
 | `RELAY_ORBITDB_SYNC_COOLDOWN_MS` | `60000` | How long a topic is kept out of the sync queue after its sync timed out. Doubles on each further setback. |
 | `RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS` | `900000` (15 min) | Ceiling for that doubling cooldown. |
 | `RELAY_ORBITDB_SYNC_RETRY_MS` | `5000` | How soon a sync that failed is run again while an app is subscribed to its topic and the relay holds the database's manifest. Doubles with each attempt, up to `RELAY_ORBITDB_SYNC_COOLDOWN_MS`. A message or subscription in the meantime syncs at once. |
