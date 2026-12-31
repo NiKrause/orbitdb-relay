@@ -1,8 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.9
 
-Three waits are gone that kept a database from reaching the relay although a connected app had it: two in how bitswap asks peers for blocks, one in the queue of databases to sync. deContact had them fixed with pnpm patches (NiKrause/deContact#349), which only a relay installed from its repository gets.
+Three waits are gone that kept a database from reaching the relay although a connected app had it: two in how bitswap asks peers for blocks, one in the queue of databases to sync (#148). deContact had them fixed with pnpm patches (NiKrause/deContact#349), which only a relay installed from its repository gets. `/health` no longer counts heads protocols the relay keeps out of identify, so it stops warning about an identify size that was never reached (#147).
 
 ### Fixed: a want that came up while a new peer was being given the want list never reached that peer
 - Bitswap gives a peer that connects its whole want list, and enters it among its peers once that send is through. What was wanted in between went to the other peers, and nothing sent it to the new one afterwards: when only that peer had the block, the want ended with its timeout, 30 s for a database OrbitDB opens.
