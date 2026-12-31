@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 
+import { trackUnreadableSubscriptions } from '../dist/services/unreadable-subscriptions.js'
+
 /**
  * Regression cover for the jam that stopped `either-thing-fatal-true.2n6.me`
  * from discovering databases over pubsub: two topic syncs that never finished
@@ -47,6 +49,27 @@ class FakePubsub extends EventTarget {
         },
       }),
     )
+  }
+}
+
+/** A pubsub that names who is subscribed to a topic, as gossipsub does. */
+class SubscribersPubsub extends FakePubsub {
+  constructor() {
+    super()
+    this.subscribers = new Map()
+  }
+
+  getSubscribers(topic) {
+    return [...(this.subscribers.get(topic) ?? [])]
+  }
+
+  join(topic, peer) {
+    if (!this.subscribers.has(topic)) this.subscribers.set(topic, new Set())
+    this.subscribers.get(topic).add(peer)
+  }
+
+  leave(topic, peer) {
+    this.subscribers.get(topic)?.delete(peer)
   }
 }
 
@@ -427,27 +450,6 @@ describe('a failed topic sync tried again', function () {
   const APP = '12D3KooWFakeAppStillSubscribed'
   const RELAY = '12D3KooWFakePeerRelay'
 
-  /** A pubsub that names who is subscribed to a topic, as gossipsub does. */
-  class SubscribersPubsub extends FakePubsub {
-    constructor() {
-      super()
-      this.subscribers = new Map()
-    }
-
-    getSubscribers(topic) {
-      return [...(this.subscribers.get(topic) ?? [])]
-    }
-
-    join(topic, peer) {
-      if (!this.subscribers.has(topic)) this.subscribers.set(topic, new Set())
-      this.subscribers.get(topic).add(peer)
-    }
-
-    leave(topic, peer) {
-      this.subscribers.get(topic)?.delete(peer)
-    }
-  }
-
   /**
    * A database service whose sync of a topic fails the first `failures` times,
    * as `DatabaseService.syncAllOrbitDBRecords` reports it: `false`.
@@ -633,5 +635,143 @@ describe('a failed topic sync tried again', function () {
     await pause(500)
     assert.equal(starts(databaseService), 1)
     assert.equal(handlers.getQueueStats().cooldownTopics, 1)
+  })
+})
+
+describe('a database nobody connected has any more', function () {
+  this.timeout(30000)
+
+  // OrbitDB asks for a manifest for 30 s, also when whoever announced the
+  // database has left and nobody else has it. Two visitors' databases took
+  // both slots that long, and every other one waited. The syncs here end only
+  // with the test, so a slot is free early only when it was given back.
+  const GONE = ['One', 'Two', 'Three', 'Four'].map((name) => `/orbitdb/zdpuWolkenfabrikGone${name}`)
+  const NEW = '/orbitdb/zdpuWolkenfabrikNewBook'
+  const VISITOR = '12D3KooWFakeVisitor'
+  const APP = '12D3KooWFakeAppWithANewBook'
+
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  let handlers
+  let previousEnv
+  let setupOrbitdbReplicationHandlers
+
+  before(async () => {
+    ;({ setupOrbitdbReplicationHandlers } = await import(
+      '../dist/services/orbitdb-replication-service.js'
+    ))
+    previousEnv = {
+      RELAY_ORBITDB_SYNC_TIMEOUT_MS: process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS,
+      RELAY_ORBITDB_SYNC_COOLDOWN_MS: process.env.RELAY_ORBITDB_SYNC_COOLDOWN_MS,
+      RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS: process.env.RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS,
+    }
+    // Longer than any of these tests: nothing here is a timeout's doing.
+    process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS = '60000'
+    process.env.RELAY_ORBITDB_SYNC_COOLDOWN_MS = '60000'
+    process.env.RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS = '60000'
+  })
+
+  afterEach(async () => {
+    // `cleanup` waits for running syncs, which hang here on purpose.
+    void handlers?.cleanup()
+    handlers = undefined
+  })
+
+  after(() => {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+
+  /** A relay whose syncs of {@link GONE} hang; `held` is on its disk. */
+  const relayWith = ({ held = [], options } = {}) => {
+    const pubsub = new SubscribersPubsub()
+    const databaseService = createFakeDatabaseService()
+    for (const topic of GONE) databaseService.state.hangingTopics.add(topic)
+    databaseService.holdsOnDisk = async (topic) => held.includes(topic)
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, options)
+    return {
+      pubsub,
+      state: databaseService.state,
+      subscribe: (peer, topic) => {
+        pubsub.join(topic, peer)
+        pubsub.announce(topic)
+      },
+      leaves: (peer) => {
+        for (const topic of pubsub.subscribers.keys()) pubsub.leave(topic, peer)
+      },
+    }
+  }
+
+  it('gives its slot back, or takes none, and a new database is synced at once', async () => {
+    const { state, subscribe, leaves } = relayWith()
+    // Two take the slots, two wait behind them.
+    for (const topic of GONE) subscribe(VISITOR, topic)
+    await waitFor(() => handlers.getQueueStats().active === 2, 2000, 'both slots to be taken')
+    leaves(VISITOR)
+    subscribe(APP, NEW)
+    await waitFor(() => state.syncedTopics.includes(NEW), 4000, 'the new database to be synced')
+    assert.deepEqual(state.syncStarts, [GONE[0], GONE[1], NEW], 'one of a visitor who left was started')
+    const stats = handlers.getQueueStats()
+    assert.deepEqual(
+      [stats.waiting, stats.queuedTopics, stats.cooldownTopics, stats.timedOutSyncs],
+      [0, 0, 0, 0],
+    )
+  })
+
+  it('is synced at once when it is announced again', async () => {
+    const { state, subscribe, leaves } = relayWith()
+    for (const topic of GONE) subscribe(VISITOR, topic)
+    await waitFor(() => handlers.getQueueStats().active === 2, 2000, 'both slots to be taken')
+    leaves(VISITOR)
+    await waitFor(() => handlers.getQueueStats().queuedTopics === 0, 4000, 'the queue to be empty')
+
+    // One whose sync was running, and one that never had its turn.
+    state.hangingTopics.clear()
+    subscribe(VISITOR, GONE[0])
+    subscribe(VISITOR, GONE[3])
+    await waitFor(
+      () => state.syncedTopics.includes(GONE[0]) && state.syncedTopics.includes(GONE[3]),
+      500,
+      'both to be synced',
+    )
+  })
+
+  it('keeps its slot while somebody is subscribed', async () => {
+    const { state, subscribe, leaves, pubsub } = relayWith()
+    subscribe(VISITOR, GONE[0])
+    pubsub.join(GONE[0], APP)
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
+    leaves(VISITOR)
+    await pause(2500)
+    assert.equal(handlers.getQueueStats().active, 1)
+    assert.deepEqual(state.syncStarts, [GONE[0]])
+  })
+
+  it('is synced all the same when the relay has its manifest', async () => {
+    const { state, subscribe, leaves } = relayWith({ held: [NEW, GONE[0]] })
+    subscribe(VISITOR, NEW)
+    subscribe(VISITOR, GONE[0])
+    leaves(VISITOR)
+    await waitFor(() => state.syncedTopics.includes(NEW), 2000, 'the held database to be synced')
+    await pause(2500)
+    assert.equal(handlers.getQueueStats().active, 1, 'a running sync of a held database lost its slot')
+  })
+
+  it('is not given up while a peer is connected whose subscriptions could not be read', async () => {
+    // "Not known" is not "nobody": that peer may be the one that has it.
+    const { subscribe, leaves, pubsub } = relayWith()
+    const tracker = trackUnreadableSubscriptions(pubsub)
+    let unreadable = [APP]
+    tracker.peers = () => unreadable
+    subscribe(VISITOR, GONE[0])
+    leaves(VISITOR)
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
+    await pause(2500)
+    assert.equal(handlers.getQueueStats().active, 1)
+    // Gone as well: now nobody has it.
+    unreadable = []
+    await waitFor(() => handlers.getQueueStats().active === 0, 3000, 'the slot to be given back')
   })
 })

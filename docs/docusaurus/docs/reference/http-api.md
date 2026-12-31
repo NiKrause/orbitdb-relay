@@ -380,7 +380,9 @@ no database addresses. The fields are described in [Peer relays](../concepts/pee
 **`syncQueue`** describes the queue behind pubsub-driven discovery, and is absent while the
 replication service is not running.
 
-- **`waiting`** / **`active`:** topic syncs queued for a slot, and running in one (two slots).
+- **`waiting`** / **`active`:** topic syncs queued for a slot, and running in one (two slots). A
+  database whose manifest is not on disk and whose topic no connected peer is subscribed to is
+  passed over, or gives its slot back within about a second; it is in no other count here.
 - **`activeTopics`:** which topics hold those slots and for how long, longest first. A
   topic sitting here for minutes is the database to investigate; before this existed,
   answering "which one is stuck?" meant reading the relay's journal on the host.

@@ -47,7 +47,11 @@ import { OperatorJobs } from "./operator-jobs.js";
 import type { PinningHttpHandlers } from "./metrics.js";
 import { setHeldOpenProvider, setStorageMetricsProvider } from "./metrics.js";
 import { DatabaseService } from "./database.js";
-import { listenBeforeWantIsSent } from "./bitswap-want-race.js";
+import {
+  listenBeforeWantIsSent,
+  sendLateWantsToNewPeer,
+  sendToEachPeerByItself,
+} from "./bitswap-want-race.js";
 import {
   frameDialedOrbitdbHeadsStream,
   withOrbitdbHeadsFraming,
@@ -161,8 +165,11 @@ function createHeliaWithLibp2p(
  * a fetched block. Bitswap reads its `blockstore` for nothing else, so
  * fetching is unchanged.
  *
- * And a want listens for its block before it is sent
- * ({@link listenBeforeWantIsSent}). The want list is reached through the
+ * And its want list is corrected (`bitswap-want-race.ts`): a want listens
+ * for its block before it is sent ({@link listenBeforeWantIsSent}), no peer
+ * waits for a send to another ({@link sendToEachPeerByItself}), and a new
+ * peer gets what was wanted while it was being given the list
+ * ({@link sendLateWantsToNewPeer}). The want list is reached through the
  * broker bitswap hands to `addBlockBroker`.
  *
  * `BitswapBlockBroker` is not exported, so the mixin is started with a view
@@ -172,9 +179,20 @@ function createHeliaWithLibp2p(
  */
 function withRelayBitswap(helia: any, blockstore: Blockstore): any {
   const addBlockBroker = (target: any) => (broker: any) => {
-    if (!listenBeforeWantIsSent(broker?.bitswap?.wantList)) {
+    const wantList = broker?.bitswap?.wantList;
+    if (!listenBeforeWantIsSent(wantList)) {
       syncLog(
         "Bitswap's want list was left as it is: its addEntry does not send before it listens",
+      );
+    }
+    if (!sendToEachPeerByItself(wantList)) {
+      syncLog(
+        "Bitswap's want list was left as it is: its sends do not wait for each other",
+      );
+    }
+    if (!sendLateWantsToNewPeer(wantList)) {
+      syncLog(
+        "Bitswap's want list was left as it is: a new peer is sent what came up meanwhile",
       );
     }
     return target.addBlockBroker(broker);
@@ -523,6 +541,9 @@ type OrbitdbReplicationHandlers = {
   sweepHeldOpen: () => Promise<void>;
 };
 
+/** How often a running sync looks whether anybody still has its database. */
+const NOBODY_HAS_IT_CHECK_MS = 1000;
+
 /**
  * Wire the relay's pubsub events to OrbitDB topic syncs.
  *
@@ -723,10 +744,40 @@ export function setupOrbitdbReplicationHandlers(
   };
 
   /**
-   * Run one topic's sync, but stop *waiting* on it after `syncTimeoutMs`.
+   * Whether nobody can give this relay the database any more: its manifest is
+   * not here, and no connected peer is subscribed to its topic (gossipsub
+   * drops a peer from a topic's subscribers when it disconnects). OrbitDB asks
+   * for the manifest for 30 s all the same, and the sync holds one of two
+   * slots for about 35 s: a few visitors who only looked in kept everybody
+   * else's databases waiting.
+   *
+   * Any subscriber counts, another relay too: it may have the manifest. And
+   * "not known" is not "nobody": a pubsub that cannot name a topic's
+   * subscribers, a connected peer whose subscriptions could not be read, or a
+   * database service that cannot tell what is on disk leave the sync alone.
+   */
+  const nobodyHasIt = async (topic: string): Promise<boolean> => {
+    if (
+      typeof pubsub?.getSubscribers !== "function" ||
+      typeof databaseService.holdsOnDisk !== "function"
+    ) {
+      return false;
+    }
+    const mayBeHadFromAPeer = () =>
+      (pubsub.getSubscribers(topic) ?? []).length > 0 ||
+      unreadable.peers().length > 0;
+    if (mayBeHadFromAPeer()) return false;
+    if (await databaseService.holdsOnDisk(topic).catch(() => true)) return false;
+    // Somebody may have subscribed during that read.
+    return !mayBeHadFromAPeer();
+  };
+
+  /**
+   * Run one topic's sync, but stop *waiting* on it after `syncTimeoutMs`, or
+   * once nobody has the database any more ({@link nobodyHasIt}).
    *
    * The work itself cannot be cancelled — `syncAllOrbitDBRecords` bottoms out in
-   * OrbitDB and Helia calls that take no abort signal — so on timeout it keeps
+   * OrbitDB and Helia calls that take no abort signal — so it then keeps
    * running detached and only the queue slot is handed back. That is the whole
    * point: two databases that never finish syncing used to hold both slots for
    * good, which silently switched off pubsub-driven discovery for the entire
@@ -737,11 +788,12 @@ export function setupOrbitdbReplicationHandlers(
    * @returns `completed` when the sync finished inside the timeout, `failed`
    * when it finished and the database service reported the pass failed
    * (`syncAllOrbitDBRecords` answered false; it logs the error and does not
-   * throw it), `timed-out` when the timeout came first.
+   * throw it), `timed-out` when the timeout came first, `abandoned` when the
+   * last subscriber left before the manifest was here.
    */
   const runTopicSyncWithTimeout = async (
     topic: string,
-  ): Promise<"completed" | "failed" | "timed-out"> => {
+  ): Promise<"completed" | "failed" | "timed-out" | "abandoned"> => {
     const work = (async () => {
       await ensureOrbitdbTopicSubscribed(topic);
       const synced = await databaseService.syncAllOrbitDBRecords(topic);
@@ -758,12 +810,34 @@ export function setupOrbitdbReplicationHandlers(
       timer = setTimeout(() => resolve("timed-out"), syncTimeoutMs);
       timer.unref?.();
     });
+    // Looked at on a timer: gossipsub dispatches no event for the topics of a
+    // peer that disconnects.
+    let watch: ReturnType<typeof setInterval> | undefined;
+    const abandoned = new Promise<"abandoned">((resolve) => {
+      watch = setInterval(() => {
+        void nobodyHasIt(topic).then(
+          (gone) => {
+            if (gone) resolve("abandoned");
+          },
+          () => {},
+        );
+      }, NOBODY_HAS_IT_CHECK_MS);
+      watch.unref?.();
+    });
 
     try {
       const outcome = await Promise.race([
         work.then((synced) => (synced ? "completed" : "failed") as "completed" | "failed"),
         expiry,
+        abandoned,
       ]);
+      if (outcome === "abandoned") {
+        syncLog(
+          "Nobody connected has the database any more, releasing its slot:",
+          topic,
+        );
+        return outcome;
+      }
       if (outcome !== "timed-out") return outcome;
 
       timedOutSyncs++;
@@ -777,6 +851,7 @@ export function setupOrbitdbReplicationHandlers(
       return "timed-out";
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (watch !== undefined) clearInterval(watch);
     }
   };
 
@@ -996,8 +1071,21 @@ export function setupOrbitdbReplicationHandlers(
       .add(async () => {
         activeSyncStartedAt.set(topic, Date.now());
         try {
-          const outcome = await runTopicSyncWithTimeout(topic);
-          if (outcome === "completed") {
+          // Whoever announced it may have left while the sync waited its turn.
+          const outcome = (await nobodyHasIt(topic))
+            ? "passed-over"
+            : await runTopicSyncWithTimeout(topic);
+          if (outcome === "passed-over" || outcome === "abandoned") {
+            // Neither a success nor a setback: no cooldown, so the next
+            // message or subscription syncs it at once.
+            forgetFailedSync(topic);
+            if (outcome === "passed-over") {
+              syncLog(
+                "Passing over a database nobody connected has any more:",
+                topic,
+              );
+            }
+          } else if (outcome === "completed") {
             syncRetryBackoff.delete(topic);
             forgetFailedSync(topic);
           } else if (outcome === "failed") {
@@ -1142,12 +1230,11 @@ export function setupOrbitdbReplicationHandlers(
    * Connected peers, not known relays, whose subscriptions gossipsub refused
    * to read (`src/services/unreadable-subscriptions.ts`). What they follow is
    * not known, so while one is connected every database counts as followed
-   * and nothing is closed: "not known" must never read as "not followed".
+   * and nothing is closed: "not known" must never read as "not followed". Nor
+   * is a sync given up then ({@link nobodyHasIt}), whether or not databases
+   * are closed, so they are tracked in either case.
    */
-  const unreadable =
-    heldOpen != null
-      ? trackUnreadableSubscriptions(pubsub)
-      : { peers: () => [], refused: 0 };
+  const unreadable = trackUnreadableSubscriptions(pubsub);
   const peersWithUnknownFollows = (): number =>
     unreadable
       .peers()

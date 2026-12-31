@@ -17,7 +17,8 @@ import { closeRelayServiceNode, createRelayServiceNode } from './lib/relay-repli
  * Bitswap's want for a block listened for the block only after the want was
  * sent, and a block that came back in between was dropped
  * (src/services/bitswap-want-race.ts). The relay makes its want list listen
- * first.
+ * first. It also sends to each peer by itself, and sends a new peer what was
+ * wanted while it was being given the list.
  *
  * The cases run against bitswap's own WantList, which @helia/bitswap does not
  * export; it is loaded from its file. The window is made by holding the sends
@@ -30,6 +31,8 @@ const encode = (value) => Block.encode({ value, codec: dagCbor, hasher: sha256 }
 let WantList
 let cidToPrefix
 let listenBeforeWantIsSent
+let sendToEachPeerByItself
+let sendLateWantsToNewPeer
 
 const quietLog = Object.assign(() => {}, { error: () => {}, trace: () => {} })
 
@@ -86,7 +89,9 @@ describe('the relay bitswap want list', function () {
     ;({ cidToPrefix } = await import(
       new URL('../node_modules/@helia/bitswap/dist/src/utils/cid-prefix.js', import.meta.url).href
     ))
-    ;({ listenBeforeWantIsSent } = await import('../dist/services/bitswap-want-race.js'))
+    ;({ listenBeforeWantIsSent, sendToEachPeerByItself, sendLateWantsToNewPeer } = await import(
+      '../dist/services/bitswap-want-race.js'
+    ))
   })
 
   it('loses a block that arrives before the want listens, as bitswap ships it', async () => {
@@ -352,6 +357,241 @@ describe('the relay bitswap want list', function () {
     })
   })
 
+  /**
+   * A want list over a network whose sends the test holds: `send(peer)` is
+   * awaited before a message counts as sent. `told(peer, block)` is what the
+   * peer was sent for the block, in order; `started(peer)` how many sends to
+   * it have begun.
+   */
+  const createWantListOver = (send) => {
+    const sent = []
+    const begun = []
+    const network = new EventTarget()
+    network.sendMessage = async (peerId, message) => {
+      begun.push(String(peerId))
+      const entries = [...message.wantlist.values()]
+      await send(peerId)
+      for (const entry of entries) {
+        sent.push({
+          peer: String(peerId),
+          key: keyOf(CID.decode(entry.cid)),
+          what: entry.cancel === true ? 'cancel' : 'want',
+        })
+      }
+    }
+    const wantList = new WantList(
+      { network, logger: { forComponent: () => quietLog }, getHasher: async () => sha256 },
+      { sendWantlistDebounce: 1 },
+    )
+    return {
+      wantList,
+      told: (peer, block) =>
+        sent.filter(({ peer: to, key }) => to === String(peer) && key === keyOf(block.cid)).map(({ what }) => what),
+      started: (peer) => begun.filter((to) => to === String(peer)).length,
+    }
+  }
+
+  const newPeer = async () => peerIdFromPrivateKey(await generateKeyPair('Ed25519'))
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const want = (wantList, block, ms = 5000) =>
+    settle(wantList.wantBlock(block.cid, { signal: AbortSignal.timeout(ms) }))
+
+  /** A promise the test settles itself. */
+  const gate = () => {
+    const held = {}
+    held.promise = new Promise((resolve, reject) => Object.assign(held, { open: resolve, fail: reject }))
+    held.promise.catch(() => {})
+    return held
+  }
+
+  const correct = (wantList) => {
+    assert.equal(listenBeforeWantIsSent(wantList), true)
+    assert.equal(sendToEachPeerByItself(wantList), true)
+    assert.equal(sendLateWantsToNewPeer(wantList), true)
+  }
+
+  describe('a want that comes up while a new peer is being given the list', () => {
+    // `peerConnected` enters the peer among the peers only once the list is
+    // through: `sendMessages` did not know it yet, and nothing sent it the
+    // want afterwards.
+
+    /** `later` is wanted while `alice` is being sent the list with `first`. */
+    const wantDuringConnect = async (prepare) => {
+      const [first, later, alice] = [await encode({ want: 'first' }), await encode({ want: 'later' }), await newPeer()]
+      const listIsThrough = gate()
+      const { wantList, told } = createWantListOver(() => listIsThrough.promise)
+      prepare(wantList)
+      want(wantList, first)
+      await pause(20)
+      const connected = wantList.peerConnected(alice)
+      want(wantList, later)
+      await pause(20)
+      listIsThrough.open()
+      await connected
+      return { wantList, told, alice, first, later }
+    }
+
+    it('never reaches that peer, as bitswap ships it', async () => {
+      const { told, alice, first, later } = await wantDuringConnect(() => {})
+      await pause(300)
+      assert.deepEqual(told(alice, first), ['want'])
+      assert.deepEqual(told(alice, later), [])
+    })
+
+    it('is sent to it afterwards', async () => {
+      const { told, alice, first, later } = await wantDuringConnect(correct)
+      await waitUntil(() => told(alice, later).length > 0)
+      await pause(50)
+      assert.deepEqual(told(alice, first), ['want'], 'the list was sent again')
+      assert.deepEqual(told(alice, later), ['want'])
+    })
+
+    it('is sent to it for a block that was given up meanwhile, too', async () => {
+      const [block, alice] = [await encode({ given: 'up' }), await newPeer()]
+      const listIsThrough = gate()
+      const { wantList, told } = createWantListOver(() => listIsThrough.promise)
+      correct(wantList)
+      const first = want(wantList, block, 60)
+      await pause(20)
+      const connected = wantList.peerConnected(alice)
+      assert.equal((await first).message, 'Want was aborted')
+      await pause(20)
+      listIsThrough.open()
+      await connected
+      want(wantList, block)
+      await waitUntil(() => told(alice, block).length === 2)
+      assert.deepEqual(told(alice, block), ['want', 'want'])
+    })
+  })
+
+  describe('a peer that no longer answers', () => {
+    // `sendMessagesDebounced` waited until the sends in flight were through to
+    // every peer: a send to a peer that is gone without a goodbye ends after
+    // 10 s, and until then no other peer was asked for anything.
+
+    const createWithSilentPeer = async (prepare) => {
+      const [silent, bob, before, after] = [
+        await newPeer(),
+        await newPeer(),
+        await encode({ want: 'before' }),
+        await encode({ want: 'after' }),
+      ]
+      const answers = gate()
+      const { wantList, told, started } = createWantListOver(async (peer) => {
+        if (silent.equals(peer)) await answers.promise
+      })
+      prepare(wantList)
+      await wantList.peerConnected(silent)
+      await wantList.peerConnected(bob)
+      want(wantList, before)
+      await waitUntil(() => told(bob, before).length === 1)
+      return { wantList, told, started, answers, silent, bob, before, after }
+    }
+
+    it('holds back every want from the others, as bitswap ships it', async () => {
+      const { wantList, told, answers, bob, after } = await createWithSilentPeer(() => {})
+      want(wantList, after)
+      await pause(300)
+      assert.deepEqual(told(bob, after), [])
+      // Until the send to the silent peer has ended.
+      answers.open()
+      await waitUntil(() => told(bob, after).length === 1)
+    })
+
+    it('holds back no want from the others', async () => {
+      const { wantList, told, bob, before, after } = await createWithSilentPeer(correct)
+      want(wantList, after)
+      await waitUntil(() => told(bob, after).length > 0, 300)
+      await pause(50)
+      assert.deepEqual([told(bob, before), told(bob, after)], [['want'], ['want']])
+    })
+
+    it('is sent to once at a time, however many wants come up', async () => {
+      // bitswap's network sends to 50 peers at a time: a send per want would
+      // let one silent peer take all of the places, and hold back the others
+      // again.
+      const { wantList, told, started, bob, silent } = await createWithSilentPeer(correct)
+      const blocks = await Promise.all(Array.from({ length: 60 }, (_, i) => encode({ want: i })))
+      for (const block of blocks) {
+        want(wantList, block)
+        await waitUntil(() => told(bob, block).length === 1)
+      }
+      assert.equal(started(silent), 1)
+    })
+
+    it('gets what came up meanwhile once it answers, each want once', async () => {
+      const { wantList, told, answers, silent, before, after } = await createWithSilentPeer(correct)
+      want(wantList, after)
+      await pause(50)
+      assert.deepEqual([told(silent, before), told(silent, after)], [[], []])
+      answers.open()
+      await waitUntil(() => told(silent, after).length > 0)
+      await pause(50)
+      assert.deepEqual([told(silent, before), told(silent, after)], [['want'], ['want']])
+    })
+
+    it('is told of a want given up on its way there, after the want', async () => {
+      const { wantList, told, started, answers, silent, after } = await createWithSilentPeer(correct)
+      answers.open()
+      await pause(20)
+      const held = gate()
+      wantList.network.sendMessage = ((sendMessage) => async (peer, message) => {
+        const isWant = [...message.wantlist.values()].some(({ cancel }) => !cancel)
+        if (isWant && silent.equals(peer)) await held.promise
+        return await sendMessage(peer, message)
+      })(wantList.network.sendMessage)
+      assert.equal((await want(wantList, after, 50)).message, 'Want was aborted')
+      await pause(50)
+      assert.deepEqual(told(silent, after), [], 'the cancel went ahead of the want')
+      held.open()
+      await waitUntil(() => told(silent, after).length === 2)
+      assert.deepEqual(told(silent, after), ['want', 'cancel'])
+      assert.equal(started(silent), 3)
+    })
+
+    it('is sent a want that could not be sent with the next one', async () => {
+      const [peer, first, next] = [await newPeer(), await encode({ sent: 'no' }), await encode({ sent: 'yes' })]
+      let reachable = false
+      const { wantList, told, started } = createWantListOver(async () => {
+        if (!reachable) throw new Error('no stream')
+      })
+      correct(wantList)
+      await wantList.peerConnected(peer)
+      want(wantList, first)
+      await waitUntil(() => started(peer) === 1)
+      await pause(100)
+      assert.equal(started(peer), 1, 'tried again with nothing new to send')
+      reachable = true
+      want(wantList, next)
+      await waitUntil(() => told(peer, next).length === 1)
+      assert.deepEqual([told(peer, first), told(peer, next)], [['want'], ['want']])
+    })
+  })
+
+  it('leaves alone a want list that sends to each peer by itself already', () => {
+    // As deContact's pnpm patch of bitswap makes it.
+    const patched = {
+      async sendMessagesDebounced() {
+        clearTimeout(this.sendMessagesTimeout)
+      },
+      async sendMessages() {
+        await Promise.all([])
+      },
+      async peerConnected(peerId) {
+        const sentWants = new Set()
+        await this.network.sendMessage(peerId, {})
+        this.peers.set(peerId, sentWants)
+        await this.sendMessagesDebounced()
+      },
+    }
+    const { sendMessagesDebounced, sendMessages, peerConnected } = patched
+    assert.equal(sendToEachPeerByItself(patched), false)
+    assert.equal(sendLateWantsToNewPeer(patched), false)
+    assert.deepEqual(patched, { sendMessagesDebounced, sendMessages, peerConnected })
+    assert.equal(sendToEachPeerByItself(null), false)
+    assert.equal(sendLateWantsToNewPeer(null), false)
+  })
+
   it('leaves alone a want list that listens before it sends', () => {
     const addEntry = async function addEntry() {
       // listens, then sends
@@ -377,6 +617,14 @@ describe('the relay bitswap want list', function () {
       const wantList = broker.bitswap.wantList
       assert.notEqual(wantList.addEntry, WantList.prototype.addEntry)
       assert.equal(listenBeforeWantIsSent(wantList), true, 'replaced once, and only once')
+      const { sendMessages, sendMessagesDebounced, peerConnected } = wantList
+      assert.notEqual(sendMessages, WantList.prototype.sendMessages)
+      assert.notEqual(sendMessagesDebounced, WantList.prototype.sendMessagesDebounced)
+      assert.notEqual(peerConnected, WantList.prototype.peerConnected)
+      assert.equal(sendToEachPeerByItself(wantList), true)
+      assert.equal(sendLateWantsToNewPeer(wantList), true)
+      assert.equal(wantList.sendMessages, sendMessages)
+      assert.equal(wantList.peerConnected, peerConnected, 'replaced once, and only once')
     } finally {
       await closeRelayServiceNode(relay)
       await rm(tempRoot, { recursive: true, force: true })
