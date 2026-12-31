@@ -164,12 +164,12 @@ Read in `src/services/metrics.ts` and `src/http/pinning-http.ts`. See the
 | `RELAY_IPFS_CAT_TIMEOUT_MS` | `120000` | Timeout for `/ipfs/<cid>` Helia `cat` reads (overridable per handler). |
 | `RELAY_PINNING_SYNC_TIMEOUT_MS` | `120000` | How long `POST /pinning/sync` waits before answering `504 sync_timeout`. The sync keeps running; a later request coalesces onto it. |
 | `RELAY_ORBITDB_SUBSCRIBE_TIMEOUT_MS` | `15000` | How long `pubsub.subscribe()` may take before a queued topic sync stops waiting on it. Subscribing is normally near-instant; this is a stuck-detector. |
-| `RELAY_ORBITDB_SYNC_TIMEOUT_MS` | `120000` | How long a pubsub-triggered topic sync may hold one of the sync queue's two slots. A database whose manifest the relay does not have gives its slot back sooner, once no connected peer is subscribed to its topic. |
+| `RELAY_ORBITDB_SYNC_TIMEOUT_MS` | `120000` | How long a pubsub-triggered topic sync may hold one of the sync queue's two slots. A database the relay has no copy of (its manifest alone is none) gives its slot back sooner, once no connected peer is subscribed to its topic. |
 | `RELAY_ORBITDB_SYNC_COOLDOWN_MS` | `60000` | How long a topic is kept out of the sync queue after its sync timed out. Doubles on each further setback. |
 | `RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS` | `900000` (15 min) | Ceiling for that doubling cooldown. |
 | `RELAY_ORBITDB_SYNC_RETRY_MS` | `5000` | How soon a sync that failed is run again while an app is subscribed to its topic and the relay holds the database's manifest. Doubles with each attempt, up to `RELAY_ORBITDB_SYNC_COOLDOWN_MS`. A message or subscription in the meantime syncs at once. |
 | `RELAY_ORBITDB_SYNC_RETRIES` | `5` | How many times a failed sync is run again that way before the topic waits for a message or subscription again. `0` switches it off. |
-| `RELAY_ORBITDB_FAST_LANE_CONCURRENCY` | `8` | How many manifest-chain fetches the fast lane runs at once. On first sight of an `/orbitdb/` topic the relay fetches the blocks a peer needs to open that database (manifest and access controller) outside the sync queue. |
+| `RELAY_ORBITDB_FAST_LANE_CONCURRENCY` | `8` | How many manifest-chain fetches the fast lane runs at once. On first sight of an `/orbitdb/` topic the relay fetches the blocks a peer needs to open that database (manifest and access controller, an app's own controller included) outside the sync queue. |
 | `RELAY_ORBITDB_FAST_LANE_BLOCK_TIMEOUT_MS` | `5000` | How long one block of that chain may take before the fetch gives up and cancels its want. |
 | `RELAY_ORBITDB_FAST_LANE_RETRY_MS` | `30000` | How soon a topic whose chain could not be fetched is tried again, on a later sighting. A held chain is never fetched again. |
 | `RELAY_HTTP_REQUESTS_PER_10S_PER_IP` | `20` | Requests to `/pinning/sync`, `/pinning/has-entry` and `/ipfs/*` per client in ten seconds, by its own IP as above. Over it: `429` with `Retry-After`. |

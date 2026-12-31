@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed: the rule for databases nobody has any more also holds for an app's own access controllers
+- 0.12.9 lets the relay pass over a database it does not have and nobody connected follows. That now covers databases with an access controller of their own (`/<type>/<cid>`, as deContact's address books have) as well. They are opened with their manifest and the block with the controller's rules, so the manifest alone no longer counts as having the database.
+- What counts is a copy: the database is open, was synced before, or is in the relay's inventory (`DatabaseService.hasCopy()`). Without one, and with nobody connected who follows it, a database is passed over, or gives its place back within about a second. As before, that is no setback, and nothing is passed over when the relay cannot tell.
+- The fast lane fetches the rules of such a controller together with the manifest. Until now it did so only for OrbitDB's own controllers, and logged `no /ipfs/ access controller to fetch` for the others. A peer can therefore open such a new database from the relay before its first sync, as it could the others.
+- Tests: `mocha/abandoned-sync-slot.mjs` (with a running relay), `mocha/orbitdb-sync-queue.mjs` and `mocha/manifest-fast-lane.mjs`.
+
 ### Tests: a count of sighted relays depended on how busy the machine was
 - `mocha/peer-relays.mjs` ("keeps a bounded number of sighted relays…") makes 260 keys while each sighting expires after 200 ms of real time. On a busy machine the first ones had expired before the last came in (`173 !== 256`). The test now holds the clock while the records come in and moves it on itself.
 

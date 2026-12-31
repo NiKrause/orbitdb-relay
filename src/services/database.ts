@@ -129,7 +129,6 @@ import { inspectWorkerEd25519Identity } from "../identity/worker-ed25519.js";
 
 const DEFERRED_ACL_PREFIX = "/orbitdb-deferred/";
 const ORBITDB_PREFIX = "/orbitdb/";
-const IPFS_PREFIX = "/ipfs/";
 const ORBITDB_HEADS_PREFIX = "/orbitdb/heads";
 const ON_DEMAND_HEADS_HANDLER_TIMEOUT_MS = 5000;
 const RELAY_ERROR_HANDLER_INSTALLED = Symbol("relayErrorHandlerInstalled");
@@ -689,9 +688,10 @@ export class DatabaseService {
    *
    * The chain, as OrbitDB 4 writes it:
    *   1. the database manifest (its hash is the address);
-   *   2. its `accessController`: for `/ipfs/<cid>` that block; for an OrbitDB
+   *   2. its `accessController`: for `/ipfs/<cid>` that block, and for
+   *      `/<type>/<cid>` of an app's own controller as well; for an OrbitDB
    *      controller (`/orbitdb/…`, `/orbitdb-deferred/…`) the controller
-   *      database's manifest, and then *its* `/ipfs/` block.
+   *      database's manifest, and then *its* block.
    *
    * Nothing here opens a database or waits on one, so it can run beside the
    * sync queue without taking a slot (#66). Every block is bounded by
@@ -756,15 +756,13 @@ export class DatabaseService {
       }
 
       step = "access-controller block";
-      if (
-        typeof accessController !== "string" ||
-        !accessController.startsWith(IPFS_PREFIX)
-      ) {
+      const rules = this.accessControllerBlockHash(accessController);
+      if (rules == null) {
         throw new Error(
-          `no /ipfs/ access controller to fetch: ${String(accessController)}`,
+          `no access-controller block to fetch: ${String(accessController)}`,
         );
       }
-      await fetchBlock(accessController.slice(IPFS_PREFIX.length));
+      await fetchBlock(rules);
       return { held: true, blocks, dbName };
     } catch (error: any) {
       return {
@@ -820,6 +818,23 @@ export class DatabaseService {
    */
   isHeldOpen(dbAddress: string): boolean {
     return this.pinnedOpenDatabases.has(dbAddress);
+  }
+
+  /**
+   * Whether the relay has a copy of this database: it is open here, this
+   * process has the proof of a sync, or the inventory has a record of it (the
+   * relay has worked for it).
+   *
+   * Unlike {@link DatabaseService.holdsOnDisk}, a manifest alone does not
+   * count. The fast lane fetches it within moments of the announcement, and
+   * what else the database needs to be opened may be with nobody any more.
+   */
+  hasCopy(dbAddress: string): boolean {
+    return (
+      this.pinnedOpenDatabases.has(dbAddress) ||
+      this.pinnedDatabasesByAddress.has(dbAddress) ||
+      this.inventory?.getDatabase(dbAddress) != null
+    );
   }
 
   /**
@@ -3653,6 +3668,20 @@ export class DatabaseService {
       return `${ORBITDB_PREFIX}${address.slice(DEFERRED_ACL_PREFIX.length)}`;
     }
     return address.startsWith(ORBITDB_PREFIX) ? address : null;
+  }
+
+  /**
+   * The hash of the block a controller keeps its rules in, or null when its
+   * address names none: `/ipfs/<cid>`, or `/<type>/<cid>` of an app's own
+   * controller that stores them the same way. An OrbitDB-backed controller
+   * keeps them in a database, not in a block.
+   *
+   * @param address - The access-controller address of a manifest.
+   */
+  private accessControllerBlockHash(address: unknown): string | null {
+    if (typeof address !== "string") return null;
+    if (this.normalizeOrbitdbAccessAddress(address) != null) return null;
+    return /^\/[^/]+\/([^/]+)$/.exec(address)?.[1] ?? null;
   }
 
   /**
