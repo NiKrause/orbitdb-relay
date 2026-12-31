@@ -92,6 +92,15 @@ export function summariseIdentifyPayload(
 }
 
 /**
+ * The identify payload of this relay, for everything that reports it: `/health`,
+ * the metrics gauges and the warning. The relay's libp2p config keeps
+ * `/orbitdb/heads/*` out of identify, so they are not part of the size.
+ */
+export function summariseRelayIdentifyPayload(libp2p: IdentifySource | null | undefined): IdentifyPayloadSummary {
+  return summariseIdentifyPayload(libp2p, undefined, { excludeOrbitdbHeads: true })
+}
+
+/**
  * Warn at most once per `intervalMs` while the payload sits near or over the
  * limit — a log line per scrape would bury the one that matters.
  */

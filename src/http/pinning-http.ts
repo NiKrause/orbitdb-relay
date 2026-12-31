@@ -4,7 +4,7 @@ import { unixfs } from '@helia/unixfs'
 import { CID } from 'multiformats/cid'
 
 import { RELAY_VERSION } from '../version.js'
-import { summariseIdentifyPayload } from '../services/identify-payload.js'
+import { summariseRelayIdentifyPayload } from '../services/identify-payload.js'
 import { type ClientLimiter, clientIp, createClientLimiter, httpLimitsFromEnv } from '../services/client-limits.js'
 import { redactLastRecord } from '../config/pinning-exposure-env.js'
 import {
@@ -477,7 +477,7 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
         connections: { active: connections.length },
         multiaddrs: multiaddrs.length,
         // How close identify is to the size at which clients drop it whole (#50).
-        identify: summariseIdentifyPayload(libp2p),
+        identify: summariseRelayIdentifyPayload(libp2p),
         autoTlsServingZone:
           metricsHttpsInfo != null && 'autoTlsServingZone' in metricsHttpsInfo
             ? (metricsHttpsInfo.autoTlsServingZone as string | null)
