@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### Tests: a count of sighted relays depended on how busy the machine was
+- `mocha/peer-relays.mjs` ("keeps a bounded number of sighted relays…") makes 260 keys while each sighting expires after 200 ms of real time. On a busy machine the first ones had expired before the last came in (`173 !== 256`). The test now holds the clock while the records come in and moves it on itself.
+
+### Corrected: a size in the entry for 0.12.9
+- The entry on `/health` gave 1990 bytes for what a dialing node receives. By the relay's own estimate it is 2974 (5490 less 34 heads protocols of 74 bytes), which is what a relay with 0.12.9 reports.
+
 ## v0.12.9
 
 Three waits are gone that kept a database from reaching the relay although a connected app had it: two in how bitswap asks peers for blocks, one in the queue of databases to sync (#148). deContact had them fixed with pnpm patches (NiKrause/deContact#349), which only a relay installed from its repository gets. `/health` no longer counts heads protocols the relay keeps out of identify, so it stops warning about an identify size that was never reached (#147).
@@ -21,7 +29,7 @@ Three waits are gone that kept a database from reaching the relay although a con
 - Tests: `mocha/orbitdb-sync-queue.mjs`, "a database nobody connected has any more", and `mocha/abandoned-sync-slot.mjs` with a running relay (both fail without the fix; in the second, the next app's database is not held after 20 s).
 
 ### Fixed: `/health` counted heads protocols the relay does not announce
-- `GET /health` sized `identify` with one `/orbitdb/heads/<address>` protocol per database, although the relay keeps those out of identify. Measured on a running 0.12.7 relay: `/health` said 49 protocols and 5490 of 8192 bytes, while a node that dialed it received 15 protocols, about 1990 bytes by the same estimate. Each database added about 74 bytes, so after roughly 36 more `/health` would have said `overLimit: true` with nothing wrong.
+- `GET /health` sized `identify` with one `/orbitdb/heads/<address>` protocol per database, although the relay keeps those out of identify. Measured on a running 0.12.7 relay: `/health` said 49 protocols and 5490 of 8192 bytes, while a node that dialed it received 15 protocols, 2974 bytes by the same estimate. Each database added about 74 bytes, so after roughly 36 more `/health` would have said `overLimit: true` with nothing wrong.
 - `protocolCount`, `estimatedBytes`, `ratio` and `overLimit` now cover what identify sends. `orbitdbHeadsProtocolCount` still gives the number of heads protocols the relay answers. `/health`, the `relay_identify_*` gauges and the warning in the log share one function (`summariseRelayIdentifyPayload` in `src/services/identify-payload.ts`); the gauges and the warning were already right.
 - An app that mounts `createPinningHttpRequestHandler()` on its own libp2p node has to wrap `identify()` and `identifyPush()` with `withoutOrbitdbHeadsAnnouncements()`, as the README says, for these numbers to be true of it.
 - Tests: `mocha/pinning-http.mjs` (fails without the fix).

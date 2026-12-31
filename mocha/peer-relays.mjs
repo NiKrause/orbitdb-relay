@@ -796,14 +796,25 @@ describe('peer relays seen on a discovery topic', function () {
     // Nothing answers: the test is about what is kept, not about places.
     const node = createFakeNode(() => 'refuse')
     await start(node, { max: 0, sightingTtlMs: 200 })
-    for (let n = 0; n < 260; n++) {
-      const key = (await generateKeyPair('Ed25519')).publicKey
-      const id = base58btc.encode(key.toMultihash().bytes).slice(1)
-      sighting(node, { id, key }, [`/ip4/203.0.${Math.floor(n / 200)}.${(n % 200) + 1}/tcp/9091/p2p/${id}`])
+    // The clock stands still while the records come in: making 260 keys takes
+    // longer than 200 ms on a busy machine, and the first would have expired.
+    const realNow = Date.now
+    let now = realNow()
+    Date.now = () => now
+    try {
+      for (let n = 0; n < 260; n++) {
+        const key = (await generateKeyPair('Ed25519')).publicKey
+        const id = base58btc.encode(key.toMultihash().bytes).slice(1)
+        sighting(node, { id, key }, [`/ip4/203.0.${Math.floor(n / 200)}.${(n % 200) + 1}/tcp/9091/p2p/${id}`])
+      }
+      assert.equal(service.stats().sighted, 256)
+      now += 200
+      assert.equal(service.stats().sighted, 256, 'kept for the whole time')
+      now += 1
+      assert.equal(service.stats().sighted, 0)
+    } finally {
+      Date.now = realNow
     }
-    assert.equal(service.stats().sighted, 256)
-    await new Promise((resolve) => setTimeout(resolve, 250))
-    assert.equal(service.stats().sighted, 0)
   })
 
   it('shares the places with the list, a relay on both counting as listed', async () => {
