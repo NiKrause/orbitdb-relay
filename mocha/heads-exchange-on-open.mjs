@@ -146,6 +146,31 @@ describe('the pubsub OrbitDB sees', () => {
     assert.equal(view.services.pubsub.getSubscribers('/orbitdb/a')[0], 'peer-1')
   })
 
+  it("knows the topics OrbitDB is subscribed to, and not the relay's own", () => {
+    // gossipsub keeps no count of who asked for a topic: before the relay
+    // leaves one it subscribed to itself, it asks whether OrbitDB is on it.
+    const calls = []
+    const pubsub = Object.assign(new EventTarget(), {
+      getSubscribers: () => [],
+      subscribe: (topic) => calls.push(['subscribe', topic]),
+      unsubscribe: (topic) => calls.push(['unsubscribe', topic]),
+    })
+    const { libp2p: view, subscribedByOrbitdb } = withSubscriberExchange({ services: { pubsub } })
+
+    pubsub.subscribe('/orbitdb/a')
+    assert.equal(subscribedByOrbitdb('/orbitdb/a'), false)
+    view.services.pubsub.subscribe('/orbitdb/a')
+    assert.deepEqual([subscribedByOrbitdb('/orbitdb/a'), subscribedByOrbitdb('/orbitdb/b')], [true, false])
+    view.services.pubsub.unsubscribe('/orbitdb/a')
+    assert.equal(subscribedByOrbitdb('/orbitdb/a'), false)
+    // Both reach the pubsub as before.
+    assert.deepEqual(calls, [
+      ['subscribe', '/orbitdb/a'],
+      ['subscribe', '/orbitdb/a'],
+      ['unsubscribe', '/orbitdb/a'],
+    ])
+  })
+
   it('keeps handing the event on when one listener throws', () => {
     const { libp2p } = fakeLibp2p({ '/orbitdb/a': ['peer-1'] })
     const { libp2p: view, exchangeWithSubscribers } = withSubscriberExchange(libp2p)

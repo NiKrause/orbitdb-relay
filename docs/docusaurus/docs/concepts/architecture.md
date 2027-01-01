@@ -33,7 +33,7 @@ flowchart TB
     DB --> HELIA["Helia + UnixFS<br/>(pins media CIDs)"]
     ODB --> HELIA
 
-    EV["Event handlers<br/>src/events/handlers.ts"] -->|pubsub message /<br/>subscription-change| DB
+    EV["Event handlers<br/>src/services/orbitdb-replication-service.ts"] -->|pubsub message /<br/>subscription-change| DB
     L2P --> EV
 
     RT --> MS["MetricsServer<br/>src/services/metrics.ts"]
@@ -102,9 +102,11 @@ The same service is exported for [embedding in your own libp2p node](../guides/l
 
 ## Event handlers — from network to sync
 
-`src/events/handlers.ts` subscribes to libp2p pubsub:
+`setupOrbitdbReplicationHandlers` in `src/services/orbitdb-replication-service.ts` listens to
+libp2p pubsub. It acts only on a topic that is a database's address: `/orbitdb/<hash>` and nothing
+after it, of the usual length. Any other topic is ignored.
 
-- On a **`message`** whose topic starts with `/orbitdb/`, it queues a sync task for that database.
+- On a **`message`** on such a topic, it queues a sync task for that database.
 - On a **`subscription-change`**, it remembers the subscribing peer as an in-memory hint for that
   OrbitDB topic (used by [peer recovery](./peer-recovery.md)) and queues a sync task.
 

@@ -361,7 +361,11 @@ curl -sS "$BASE/pinning/stats"
     "activeTopics": [{ "topic": "/orbitdb/zdpu…", "runningMs": 1840 }],
     "queuedTopics": 1,
     "cooldownTopics": 0,
-    "timedOutSyncs": 0
+    "retryingTopics": 0,
+    "timedOutSyncs": 0,
+    "detached": 0,
+    "handedBackSyncs": 0,
+    "awaitedTopics": 1
   },
   "timestamp": "2026-04-03T12:00:00.000Z"
 }
@@ -382,8 +386,16 @@ replication service is not running.
 
 - **`waiting`** / **`active`:** topic syncs queued for a slot, and running in one (two slots). A
   database the relay has no copy of (its manifest alone is none) and whose topic no connected
-  peer is subscribed to is passed over, or gives its slot back within about a second; it is in no
-  other count here.
+  app is subscribed to is passed over, or gives its slot back within about a second. Another
+  relay's subscription does not count as an app's.
+- **`detached`:** syncs still at work without a slot: they gave it back, or timed out. A sync
+  cannot be stopped, so these run beside the two in `active` until they end by themselves. At most
+  `RELAY_ORBITDB_SYNC_HANDED_BACK_MAX` (8) run on after giving their slot back; above that a sync
+  keeps its slot.
+- **`handedBackSyncs`:** how many syncs gave their slot back since the relay started.
+- **`awaitedTopics`:** topics the relay subscribed to ahead of a sync and has not left yet. It
+  leaves one when no app is on it any more (`RELAY_ORBITDB_TOPIC_LEAVE_MS`), and hands it over to
+  OrbitDB when the database is open. At most 512.
 - **`activeTopics`:** which topics hold those slots and for how long, longest first. A
   topic sitting here for minutes is the database to investigate; before this existed,
   answering "which one is stuck?" meant reading the relay's journal on the host.
@@ -606,6 +618,10 @@ curl -sS -X POST "$BASE/pinning/sync?dbAddress=/orbitdb/zdpuBExampleAddressRepla
 
 - **`400`** — invalid JSON, or missing **`dbAddress`** in both JSON body and query
   (`dbAddress` / `address`): `{ "ok": false, "error": "…" }`
+- **`400`** — **`dbAddress`** is not a database's address, which is `/orbitdb/<hash>` and nothing
+  after it: `{ "ok": false, "code": "invalid_address", "error": "…" }`. Nothing is opened, fetched
+  or recorded for it. `POST /pinning/has-entry` answers the same, and `invalid_entry_hash` for an
+  **`entryHash`** too long to be one.
 - **`500`** — sync failed: `{ "ok": false, "error": "…" }`
 - **`504`** — the sync did not finish within `RELAY_PINNING_SYNC_TIMEOUT_MS` and is **still
   running**: `{ "ok": false, "code": "sync_timeout", "error": "…" }`. Retry later rather than

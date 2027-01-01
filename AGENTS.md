@@ -105,14 +105,19 @@ Detailed reference:
 
 - `docs/docusaurus/docs/concepts/media-pinning.md` (full flow, extraction rules, queueing, shutdown, and test scenario)
 
-Event wiring in `src/events/handlers.ts`:
+Event wiring in `setupOrbitdbReplicationHandlers` (`src/services/orbitdb-replication-service.ts`):
 
 - On pubsub `message` events:
-  - If `msg.topic` starts with `/orbitdb/`, enqueue a sync task (concurrency 2).
+  - If `msg.topic` is a database's address, enqueue a sync task (concurrency 2).
 - On pubsub `subscription-change` events:
-  - For each subscription where `subscription.topic` starts with `/orbitdb/`, enqueue a sync task.
+  - For each subscription where `subscription.topic` is a database's address, enqueue a sync task.
+- "A database's address" is `isDatabaseAddress()` in `src/services/database-address.ts`: `/orbitdb/<hash>` and nothing after it, base58, at most 128 characters, and valid to OrbitDB. A topic, a request's `dbAddress` and the access controller a manifest names are chosen by whoever is connected, OrbitDB opens a string that is no address as the **name of a new database**, and parsing a long base58 text takes time with the square of its length. So nothing is logged, remembered, fetched, subscribed to, queued or opened for anything else: both handlers, the fast lane, `DatabaseService` (peer directory, manifest reads, `holdsOnDisk`, the sync itself) and the HTTP routes check first, and `openDatabaseNow` checks again before the only `orbitdb.open()` (`assertOpenable`: the address, the access controller its manifest names, and the manifests of access-controller databases, at most four deep). A CID from outside (an entry hash, a media reference in a record, a gateway path) is parsed only when `isCidText()` says it is short enough. A new path that takes a topic, an address or a CID from outside must check the same way before it parses or opens. Tests: `mocha/database-address.mjs`, `mocha/orbitdb-sync-queue.mjs` ("a topic that is not the address of a database").
 - Neither queues a sync for a database the relay already holds open (`DatabaseService.isHeldOpen()`): OrbitDB replicates it natively, and a persistent `update` listener on it (`watchDatabaseUpdates`) pins media from new entries, refreshes the replication proof and re-announces heads — the work those per-message syncs used to do (#66).
-- A sync takes one of two slots, and one that nobody can give the relay any more would keep it for 30 s and more, while OrbitDB asks for the manifest or the access controller's block (`nobodyHasIt`): a database the relay has no copy of (`DatabaseService.hasCopy()`: open, synced before, or in the inventory; a manifest alone does not count, the fast lane has that within moments) and whose topic no connected peer is subscribed to is passed over at its turn, and a running sync gives its slot back within about a second of its last subscriber leaving. Neither is a setback: no cooldown, and the next sighting syncs it at once. Any subscriber counts here, a peer relay too, and "not known" is not "nobody" (section 7): nothing is passed over while a peer with unreadable subscriptions is connected. Tests: `mocha/orbitdb-sync-queue.mjs`, `mocha/abandoned-sync-slot.mjs`.
+- A sync takes one of two slots, and one that nobody can give the relay any more would keep it for 30 s and more, while OrbitDB asks for the manifest or the access controller's block (`nobodyHasIt`): a database the relay has no copy of and whose topic no connected app is subscribed to is passed over at its turn, and a running sync gives its slot back within about a second of its last subscriber leaving. Neither is a setback: no cooldown, and the next sighting syncs it at once. "Not known" is not "nobody" (section 7): nothing is passed over while a peer with unreadable subscriptions is connected. Tests: `mocha/orbitdb-sync-queue.mjs`, `mocha/abandoned-sync-slot.mjs`.
+  - A copy is `DatabaseService.hasCopy()`: open, or a sync that found entries (its proof in this process, or its record in the inventory; a count of 0 is no copy, no count is one). A manifest alone does not count, the fast lane has that within moments. `POST /pinning/sync` leaves an inventory record when a sync has a proof, not before it begins.
+  - A known peer relay's subscription does not count as a subscriber here. A relay subscribes to a topic as it begins a sync, before it has anything, so two connected relays asked for a database nobody serves held each other's slots. Consistent with section 6: the relay does not keep working for a database because another relay is on its topic.
+  - A sync cannot be stopped, so a slot given back is one more sync at work. At most `RELAY_ORBITDB_SYNC_HANDED_BACK_MAX` (8) run on that way; above that a sync keeps its slot. Passes at work without a slot are `detached` in `/pinning/stats`. The next sync of a topic whose handed-back pass is still at work waits for that pass, in a slot again (`handedBackByTopic`), and gets what it ends with; it must not go through `syncAllOrbitDBRecords` a second time, which would join the pass and answer "done" after 5 s.
+- The relay subscribes to a topic as it begins a sync (`ensureOrbitdbTopicSubscribed`), ahead of at most 512 databases, and leaves it again (`leaveTopicIfUnused`, at the end of a pass and every `RELAY_ORBITDB_TOPIC_LEAVE_MS`) when no sync of it waits or runs, no app is subscribed, no peer with unreadable subscriptions is connected, and **OrbitDB is not subscribed to it**. gossipsub keeps no count of who asked for a topic, and OrbitDB subscribes when it opens a database and unsubscribes when it closes it, so leaving a topic OrbitDB is on would cut an open database off. Who is on it comes from the pubsub view OrbitDB is given (`withSubscriberExchange` → `subscribedByOrbitdb`, handed to the handlers as `orbitdbSubscribed`); without it no topic is left. Do not add an `unsubscribe` that does not ask it. Tests: `mocha/orbitdb-sync-queue.mjs` ("a topic the relay subscribed to ahead of a sync"), `mocha/abandoned-sync-slot.mjs`.
 - On first sight of an `/orbitdb/` topic (either event), the **fast lane** fetches its manifest chain outside the sync queue: `DatabaseService.fetchManifestChain()` — the manifest, its access-controller block (`/ipfs/<cid>`, or `/<type>/<cid>` of an app's own controller), and for an OrbitDB access controller that database's manifest and its `/ipfs/` block. Its own queue (concurrency 8), 5 s per block, logged as `Fast lane held manifest chain` with `latencyMs` from first sight. It is all a peer needs for `orbitdb.open(address)` (#66).
 
 Sync implementation in `DatabaseService.syncAllOrbitDBRecords(dbAddress: string)`:
@@ -130,8 +135,7 @@ Sync implementation in `DatabaseService.syncAllOrbitDBRecords(dbAddress: string)
 
 Important caveat for agents:
 
-- The handlers pass `msg.topic` / `subscription.topic` directly to `orbitdb.open()`.
-- This assumes the pubsub topic string is a valid OrbitDB address (or that OrbitDB can open it as-is). If you change pubsub topic conventions, you likely need a mapping layer.
+- A topic that is a database's address is what the relay hands to `orbitdb.open()`. If you change pubsub topic conventions, you need a mapping layer, and the check of what may be opened (`isDatabaseAddress`, `assertOpenable`) has to stay in front of it.
 
 ### 5. Storage inventory (what the relay holds)
 
@@ -284,7 +288,7 @@ Note: `src/utils/logger.ts` uses `@libp2p/logger` namespaces under `le-space:rel
 - If you need "real pinning" semantics (ensuring blocks are present), you will likely need to:
   - Decide which OrbitDB store types you support and how to traverse entries deterministically.
   - Move away from `db.all()` only, and use OrbitDB store APIs or underlying IPFS/Helia block fetching.
-- Current implementation is in `src/services/database.ts` and triggered from `src/events/handlers.ts`.
+- Current implementation is in `src/services/database.ts` and triggered from `setupOrbitdbReplicationHandlers` in `src/services/orbitdb-replication-service.ts`.
 
 ### Adjust transport / listen addresses
 

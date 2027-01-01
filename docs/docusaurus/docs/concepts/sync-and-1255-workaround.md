@@ -113,6 +113,13 @@ misses a change. This was tried (2026-07-22) and made things **worse**:
 So the relay deliberately does **not** hold subscriptions across database closes. The correct
 lever is re-announcing heads after a real sync, not staying subscribed.
 
+What it does hold is a subscription *ahead of* a sync: it subscribes to a topic as the sync begins,
+so that an app sends its heads before the database is open here. It leaves that topic again once no
+sync of it waits or runs, no app is on it, and OrbitDB is not subscribed to it
+(`RELAY_ORBITDB_TOPIC_LEAVE_MS`). A topic OrbitDB is on is never left by the relay: gossipsub keeps
+no count of who asked for a topic, and OrbitDB ends its own subscription when it closes the
+database.
+
 ## Relationship to explicit recovery
 
 The heads re-announce is the *passive* mitigation applied on every successful sync. It is

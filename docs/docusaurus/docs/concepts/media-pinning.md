@@ -88,7 +88,8 @@ CID extraction inspects update payload objects and currently supports:
 - `mediaId`
 - `mediaIds` (array)
 
-Only non-empty string candidates are kept, deduplicated per sync run and across queue state.
+Only non-empty string candidates of at most 128 characters are kept (a longer text is no CID),
+deduplicated per sync run and across queue state.
 
 ## Pinning mechanics
 

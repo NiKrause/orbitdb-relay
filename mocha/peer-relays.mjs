@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { generateKeyPair } from '@libp2p/crypto/keys'
 import { multiaddr } from '@multiformats/multiaddr'
 import { base58btc } from 'multiformats/bases/base58'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 // Real peer ids: an address is only dialled if it parses, peer id included.
 const newPeerId = async () =>
@@ -605,6 +606,34 @@ describe('peer relays', function () {
     assert.deepEqual(await limitsWith({ RELAY_PUBSUB_MAX_SUBSCRIPTIONS: '7000' }), { ...defaults, maxSubscriptions: 7000 })
   })
 
+  it('watches from the start for subscriptions it cannot read, also when no database is closed for want of a follower', async () => {
+    // What a peer sent before the watch began is not seen. The watch is also
+    // what keeps a sync's slot from being handed back, and a topic from
+    // being left, while what a connected peer follows is not known.
+    const [{ createLibp2pConfig }, { createLibp2p }, { generateKeyPair }, { identify }, { trackUnreadableSubscriptions }] =
+      await Promise.all([
+        import('../dist/config/libp2p.js'),
+        import('libp2p'),
+        import('@libp2p/crypto/keys'),
+        import('@libp2p/identify'),
+        import('../dist/services/unreadable-subscriptions.js'),
+      ])
+    const limits = ['RELAY_HELD_OPEN_QUIET_MS', 'RELAY_HELD_OPEN_MAX']
+    const before = Object.fromEntries(limits.map((key) => [key, process.env[key]]))
+    for (const key of limits) delete process.env[key]
+    try {
+      const config = createLibp2pConfig(await generateKeyPair('Ed25519'), {})
+      const node = await createLibp2p({ start: false, services: { identify: identify(), pubsub: config.services.pubsub } })
+      const watch = node.services.pubsub[Symbol.for('orbitdb-relay.unreadable-subscriptions')]
+      assert.ok(watch, 'no watch was installed with gossipsub')
+      assert.equal(trackUnreadableSubscriptions(node.services.pubsub), watch)
+    } finally {
+      for (const key of limits) {
+        if (before[key] !== undefined) process.env[key] = before[key]
+      }
+    }
+  })
+
   it('recognises a relay that dialled it, also when its subscriptions come before its identify', async () => {
     const node = createFakeNode()
     await start(node, { identifyTimeoutMs: 2000 })
@@ -871,6 +900,15 @@ describe('peer relays seen on a discovery topic', function () {
     assert.equal(isPublicDialAddress(`/ip4/45.144.209.37/tcp/443/tls/sni/${autoTlsName('45.144.209.37', p.id)}/p2p/${p.id}`), false)
   })
 
+  it('reads no peer out of a name longer than a host name can be', async () => {
+    // The name is what a peer announces, and the peer id in it is parsed.
+    const [p] = keyed.peers
+    const name = `45-144-209-37.k${'a'.repeat(100_000)}.libp2p.direct`
+    const began = Date.now()
+    assert.equal(isPublicDialAddress(`/ip4/45.144.209.37/tcp/38190/tls/sni/${name}/ws/p2p/${p.id}`), false)
+    assert.ok(Date.now() - began < 2000, `took ${Date.now() - began} ms`)
+  })
+
   it('reads RELAY_PEER_DISCOVERY as a list, with pubsub as the default', async () => {
     const { peerRelayDiscoveryFromEnv, peerRelayInitFromEnv, pubsubDiscoveryTopicsFromEnv } = await import('../dist/index.js')
     const sources = (value) => [...peerRelayDiscoveryFromEnv(value == null ? {} : { RELAY_PEER_DISCOVERY: value })].sort()
@@ -903,9 +941,9 @@ describe('a database a peer relay is subscribed to', function () {
 
   const RELAY = peer(1)
   const APP = peer(2)
-  const OPEN = '/orbitdb/zdpuHeldOpenHere'
-  const ON_DISK = '/orbitdb/zdpuHeldOnDiskNotOpen'
-  const UNKNOWN = '/orbitdb/zdpuNotHeldHere'
+  const OPEN = fakeAddress('zdpuHeldOpenHere')
+  const ON_DISK = fakeAddress('zdpuHeldOnDiskNotOpen')
+  const UNKNOWN = fakeAddress('zdpuNotHeldHere')
 
   let setupOrbitdbReplicationHandlers
   let handlers

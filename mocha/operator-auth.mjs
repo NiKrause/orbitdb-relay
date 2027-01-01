@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -294,7 +295,7 @@ describe('Operator route gate', function () {
         const app = await fetch(`${base}/pinning/has-entry`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.7' },
-          body: JSON.stringify({ dbAddress: '/orbitdb/missing', entryHash: 'zdpu' }),
+          body: JSON.stringify({ dbAddress: fakeAddress('missing'), entryHash: 'zdpu' }),
         })
         assert.notEqual(app.status, 403)
       } finally {

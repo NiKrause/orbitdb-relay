@@ -18,6 +18,7 @@ import {
   heldOpenSweepMs,
 } from '../dist/config/held-open-env.js'
 import { setupOrbitdbReplicationHandlers } from '../dist/services/orbitdb-replication-service.js'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 /**
  * Closing the databases nobody connected follows: which ones, and that
@@ -263,8 +264,8 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('closes it once its quiet time has passed, and not before', async () => {
-    const quiet = hold(fakeDatabase('/orbitdb/quiet'))
-    const recent = hold(fakeDatabase('/orbitdb/recent'), QUIET_MS / 2)
+    const quiet = hold(fakeDatabase(fakeAddress('quiet')))
+    const recent = hold(fakeDatabase(fakeAddress('recent')), QUIET_MS / 2)
     start()
     await handlers.sweepHeldOpen()
 
@@ -277,7 +278,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('closes nothing with neither a quiet time nor a cap', async () => {
-    const db = hold(fakeDatabase('/orbitdb/kept'), 10 ** 9)
+    const db = hold(fakeDatabase(fakeAddress('kept')), 10 ** 9)
     start({ quietMs: 0, max: 0 })
     await handlers.sweepHeldOpen()
     assert.deepEqual(db.done, [])
@@ -285,7 +286,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('does not close one a connected app follows', async () => {
-    const db = hold(fakeDatabase('/orbitdb/followed'))
+    const db = hold(fakeDatabase(fakeAddress('followed')))
     start()
     pubsub.subscribers.set(db.address, ['app'])
     await handlers.sweepHeldOpen()
@@ -298,9 +299,9 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('reports what it knows about each open database to the choice', async () => {
-    const followed = hold(fakeDatabase('/orbitdb/followed'), 5000)
-    const alone = hold(fakeDatabase('/orbitdb/alone'), 5000)
-    const syncing = hold(fakeDatabase('/orbitdb/syncing'), 5000)
+    const followed = hold(fakeDatabase(fakeAddress('followed')), 5000)
+    const alone = hold(fakeDatabase(fakeAddress('alone')), 5000)
+    const syncing = hold(fakeDatabase(fakeAddress('syncing')), 5000)
     service.syncInFlight.set(syncing.address, { promise: new Promise(() => {}), startedAt: Date.now() })
     const before = Date.now()
     const candidates = service.heldOpenCandidates((address) => address === followed.address)
@@ -318,7 +319,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('closes one that only another relay is subscribed to', async () => {
-    const db = hold(fakeDatabase('/orbitdb/relays-only'))
+    const db = hold(fakeDatabase(fakeAddress('relays-only')))
     relays.add('peer-relay')
     pubsub.subscribers.set(db.address, ['peer-relay'])
     start()
@@ -327,7 +328,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('does not close one that a relay and an app are subscribed to', async () => {
-    const db = hold(fakeDatabase('/orbitdb/relay-and-app'))
+    const db = hold(fakeDatabase(fakeAddress('relay-and-app')))
     relays.add('peer-relay')
     pubsub.subscribers.set(db.address, ['peer-relay', 'app'])
     start()
@@ -336,7 +337,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('closes nothing when the pubsub cannot name the subscribers of a topic', async () => {
-    const db = hold(fakeDatabase('/orbitdb/unknown-followers'))
+    const db = hold(fakeDatabase(fakeAddress('unknown-followers')))
     pubsub.getSubscribers = undefined
     start()
     await handlers.sweepHeldOpen()
@@ -344,7 +345,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('does not close one a peer just subscribed to, relay or app', async () => {
-    const db = hold(fakeDatabase('/orbitdb/just-subscribed'))
+    const db = hold(fakeDatabase(fakeAddress('just-subscribed')))
     relays.add('peer-relay')
     start()
     // OrbitDB dials a peer that subscribes for its heads.
@@ -356,7 +357,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('does not close one a sync is working on', async () => {
-    const db = hold(fakeDatabase('/orbitdb/syncing'))
+    const db = hold(fakeDatabase(fakeAddress('syncing')))
     service.syncInFlight.set(db.address, { promise: new Promise(() => {}), startedAt: Date.now() })
     start()
     await handlers.sweepHeldOpen()
@@ -364,7 +365,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('waits for a heads exchange that is running, and does not close while one still is', async () => {
-    const db = hold(fakeDatabase('/orbitdb/exchanging'))
+    const db = hold(fakeDatabase(fakeAddress('exchanging')))
     const stream = { protocol: `/orbitdb/heads${db.address}`, status: 'open' }
     streams.push(stream)
     start()
@@ -378,7 +379,7 @@ describe('closing a database nobody connected follows', function () {
 
   it('does not close one whose heads exchange outlasts the longest wait', async function () {
     this.timeout(40000)
-    const db = hold(fakeDatabase('/orbitdb/slow-exchange'))
+    const db = hold(fakeDatabase(fakeAddress('slow-exchange')))
     streams.push({ protocol: `/orbitdb/heads${db.address}`, status: 'open' })
     start()
     // 15 s, the longest the relay waits for heads in flight anywhere.
@@ -388,7 +389,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('does not close one that an app began to follow while the relay waited for a heads exchange', async () => {
-    const db = hold(fakeDatabase('/orbitdb/followed-meanwhile'))
+    const db = hold(fakeDatabase(fakeAddress('followed-meanwhile')))
     const stream = { protocol: `/orbitdb/heads${db.address}`, status: 'open' }
     streams.push(stream)
     start()
@@ -403,7 +404,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('takes an exchange accepted before Sync stopped to its end before closing', async () => {
-    const db = hold(fakeDatabase('/orbitdb/late-stream'))
+    const db = hold(fakeDatabase(fakeAddress('late-stream')))
     const stream = { protocol: `/orbitdb/heads${db.address}`, status: 'closed' }
     streams.push(stream)
     // A stream this instance took in the last moment before it stopped.
@@ -421,7 +422,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('pins the media of an entry that arrived right before the close', async () => {
-    const db = hold(fakeDatabase('/orbitdb/late-entry'))
+    const db = hold(fakeDatabase(fakeAddress('late-entry')))
     const pinned = []
     service.enqueueImageCidsForPinning = (entries) => void pinned.push(...entries.map((entry) => entry.cid))
     service.watchDatabaseUpdates(db.address, db)
@@ -439,7 +440,7 @@ describe('closing a database nobody connected follows', function () {
   it('makes an open of the same database wait until the close has finished', async () => {
     let release
     const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
-    const db = hold(fakeDatabase('/orbitdb/reopened', { closeGate }))
+    const db = hold(fakeDatabase(fakeAddress('reopened'), { closeGate }))
     const opened = []
     service.orbitdb = {
       open: async (address) => {
@@ -463,7 +464,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('queues a sync, with its heads published after it, for a closed database that is followed again', async () => {
-    const db = hold(fakeDatabase('/orbitdb/comes-back'))
+    const db = hold(fakeDatabase(fakeAddress('comes-back')))
     start()
     await handlers.sweepHeldOpen()
     assert.equal(service.wasClosedUnfollowed(db.address), true)
@@ -475,7 +476,7 @@ describe('closing a database nobody connected follows', function () {
 
   describe('opening a closed database again', () => {
     it('opens it from disk and holds it open, without a sync, and publishes its heads', async () => {
-      const db = hold(fakeDatabase('/orbitdb/reopened-directly'))
+      const db = hold(fakeDatabase(fakeAddress('reopened-directly')))
       start()
       await handlers.sweepHeldOpen()
       const again = fakeDatabase(db.address)
@@ -490,9 +491,9 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('opens and holds its access-controller database with it', async () => {
-      const ACL = '/orbitdb/its-controller'
+      const ACL = fakeAddress('its-controller')
       hold(fakeDatabase(ACL))
-      const db = hold(fakeDatabase('/orbitdb/reader', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('reader'), { accessController: ACL }))
       start()
       await handlers.sweepHeldOpen()
       assert.equal(service.isHeldOpen(ACL), false)
@@ -515,7 +516,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('leaves it to a sync when it cannot be opened that way', async () => {
-      const db = hold(fakeDatabase('/orbitdb/not-from-disk'))
+      const db = hold(fakeDatabase(fakeAddress('not-from-disk')))
       start()
       await handlers.sweepHeldOpen()
       service.loadManifest = async () => ({ name: 'book', accessController: '/ipfs/zdpuFakeAccessController' })
@@ -532,7 +533,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('queues that sync from the next look when the subscription itself did not', async () => {
-    const db = hold(fakeDatabase('/orbitdb/missed'))
+    const db = hold(fakeDatabase(fakeAddress('missed')))
     start()
     await handlers.sweepHeldOpen()
     // Subscribed, but no event reached the handler.
@@ -542,7 +543,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('counts a database as opened again when it is held open after a close', async () => {
-    const db = hold(fakeDatabase('/orbitdb/counted'))
+    const db = hold(fakeDatabase(fakeAddress('counted')))
     start()
     await handlers.sweepHeldOpen()
     service.holdOpen(db.address, fakeDatabase(db.address))
@@ -561,10 +562,10 @@ describe('closing a database nobody connected follows', function () {
 
   describe('when the subscriptions of a connected peer could not be read', () => {
     it('closes nothing while that peer is connected, and closes again once it has gone', async () => {
-      const db = hold(fakeDatabase('/orbitdb/its-book'))
+      const db = hold(fakeDatabase(fakeAddress('its-book')))
       start()
       // More subscriptions in one RPC than gossipsub reads: it drops the RPC.
-      await pubsub.connectWith('app', ['/orbitdb/its-book', 'b', 'c', 'd', 'e', 'f'])
+      await pubsub.connectWith('app', [fakeAddress('its-book'), 'b', 'c', 'd', 'e', 'f'])
       await handlers.sweepHeldOpen()
       assert.deepEqual(db.done, [], 'closed a book the app may still follow')
       assert.equal(service.createPinningHttpHandlers().getStats().heldOpen.peersWithUnreadableSubscriptions, 1)
@@ -577,7 +578,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('does not mark a peer whose subscriptions were read, nor one that is a peer relay', async () => {
-      const db = hold(fakeDatabase('/orbitdb/its-book'))
+      const db = hold(fakeDatabase(fakeAddress('its-book')))
       relays.add('peer-relay')
       start()
       await pubsub.connectWith('app', ['a', 'b', 'c'])
@@ -587,7 +588,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('does not open every closed database for such a peer', async () => {
-      const db = hold(fakeDatabase('/orbitdb/closed-book'))
+      const db = hold(fakeDatabase(fakeAddress('closed-book')))
       start()
       await handlers.sweepHeldOpen()
       assert.equal(service.wasClosedUnfollowed(db.address), true)
@@ -642,7 +643,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('are applied before the close, and their media pinned', async () => {
-      const address = '/orbitdb/queued-message'
+      const address = fakeAddress('queued-message')
       const cid = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy'
       const entry = await Entry.encode(await Entry.create(identity, address, { op: 'ADD', value: { imageCid: cid } }))
       const joined = new Set()
@@ -671,7 +672,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('count as a use of the database', async () => {
-      const db = hold(fakeDatabase('/orbitdb/messages'))
+      const db = hold(fakeDatabase(fakeAddress('messages')))
       start()
       pubsub.dispatchEvent(new CustomEvent('message', { detail: { topic: db.address, data: new Uint8Array([1]), from: 'app' } }))
       await handlers.sweepHeldOpen()
@@ -681,7 +682,7 @@ describe('closing a database nobody connected follows', function () {
 
   describe('what keeps a database open, each by itself', () => {
     it('an entry that arrived counts as a use', async () => {
-      const db = hold(fakeDatabase('/orbitdb/updated'))
+      const db = hold(fakeDatabase(fakeAddress('updated')))
       service.watchDatabaseUpdates(db.address, db)
       service.heldOpenLastUsedAt.set(db.address, Date.now() - QUIET_MS * 2)
       start()
@@ -691,7 +692,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('an on-demand heads exchange that is running', async () => {
-      const db = hold(fakeDatabase('/orbitdb/on-demand'))
+      const db = hold(fakeDatabase(fakeAddress('on-demand')))
       service.knownDatabasesByAddress.add(db.address)
       service.loadManifest = async () => ({ name: 'on-demand', accessController: '/ipfs/zdpuFakeAccessController' })
       service.orbitdb = { open: async () => db }
@@ -712,9 +713,9 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('a sync of another database that works on its access-controller database', async () => {
-      const ACL = '/orbitdb/shared-controller'
+      const ACL = fakeAddress('shared-controller')
       const acl = hold(fakeDatabase(ACL))
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }))
       let fail
       const gate = new Promise((resolve, reject) => (fail = reject))
       service.loadManifest = async () => ({ name: 'other', accessController: ACL })
@@ -722,7 +723,7 @@ describe('closing a database nobody connected follows', function () {
       // its own database.
       service.preOpenAccessController = async () => await gate
       start()
-      const syncing = DatabaseService.prototype.syncAllOrbitDBRecords.call(service, '/orbitdb/other-list')
+      const syncing = DatabaseService.prototype.syncAllOrbitDBRecords.call(service, fakeAddress('other-list'))
       await delay(50)
       await handlers.sweepHeldOpen()
       for (const each of [acl, db]) assert.deepEqual(each.done, [], `${each.address} was closed under a sync`)
@@ -733,7 +734,7 @@ describe('closing a database nobody connected follows', function () {
     it('a /pinning/has-entry scan that is running', async () => {
       let release
       const gate = new Promise((resolve) => (release = resolve))
-      const db = hold(fakeDatabase('/orbitdb/scanned'))
+      const db = hold(fakeDatabase(fakeAddress('scanned')))
       db.all = async () => {
         await gate
         return []
@@ -748,7 +749,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('a new instance held open while the relay waited to close the old one', async () => {
-      const address = '/orbitdb/replaced'
+      const address = fakeAddress('replaced')
       const old = hold(fakeDatabase(address))
       const stream = { protocol: `/orbitdb/heads${address}`, status: 'open' }
       streams.push(stream)
@@ -767,7 +768,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('forgets the use count of a database it closed', async () => {
-    const db = hold(fakeDatabase('/orbitdb/counted-uses'))
+    const db = hold(fakeDatabase(fakeAddress('counted-uses')))
     service.databaseUseCounts.set(db.address, 1)
     start()
     await handlers.sweepHeldOpen()
@@ -778,7 +779,7 @@ describe('closing a database nobody connected follows', function () {
   it('finishes a close that has begun before the handlers are cleaned up', async () => {
     let release
     const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
-    const db = hold(fakeDatabase('/orbitdb/closing-at-stop', { closeGate }))
+    const db = hold(fakeDatabase(fakeAddress('closing-at-stop'), { closeGate }))
     start()
     const sweep = handlers.sweepHeldOpen()
     await waitUntil(() => db.done.includes('closing'))
@@ -793,7 +794,7 @@ describe('closing a database nobody connected follows', function () {
   })
 
   it('queues the reopen of a followed database that does not open again less and less often', async () => {
-    const db = hold(fakeDatabase('/orbitdb/does-not-reopen'))
+    const db = hold(fakeDatabase(fakeAddress('does-not-reopen')))
     start()
     await handlers.sweepHeldOpen()
     pubsub.subscribers.set(db.address, ['app'])
@@ -810,7 +811,7 @@ describe('closing a database nobody connected follows', function () {
 
   describe('with a cap', () => {
     it('closes the least recently used until the cap holds, whatever the quiet time', async () => {
-      const dbs = [400, 300, 200, 100].map((agoMs) => hold(fakeDatabase(`/orbitdb/used-${agoMs}s-ago`), agoMs * 1000))
+      const dbs = [400, 300, 200, 100].map((agoMs) => hold(fakeDatabase(fakeAddress(`used-${agoMs}s-ago`)), agoMs * 1000))
       start({ quietMs: 0, max: 2, sweepMs: 3_600_000 })
       await handlers.sweepHeldOpen()
       assert.deepEqual(
@@ -821,8 +822,8 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('does not close one in the moment after a peer subscribed to it, although the cap is passed', async () => {
-      const db = hold(fakeDatabase('/orbitdb/being-dialled'), 400_000)
-      const followed = hold(fakeDatabase('/orbitdb/followed'), 400_000)
+      const db = hold(fakeDatabase(fakeAddress('being-dialled')), 400_000)
+      const followed = hold(fakeDatabase(fakeAddress('followed')), 400_000)
       pubsub.subscribers.set(followed.address, ['app'])
       relays.add('peer-relay')
       start({ quietMs: 0, max: 1, sweepMs: 3_600_000 })
@@ -838,23 +839,23 @@ describe('closing a database nobody connected follows', function () {
     it('reads the count again before each close: one that left meanwhile counts', async () => {
       let release
       const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
-      const oldest = hold(fakeDatabase('/orbitdb/oldest', { closeGate }), 400_000)
-      const older = hold(fakeDatabase('/orbitdb/older'), 300_000)
-      hold(fakeDatabase('/orbitdb/newer'), 200_000)
-      hold(fakeDatabase('/orbitdb/newest'), 100_000)
+      const oldest = hold(fakeDatabase(fakeAddress('oldest'), { closeGate }), 400_000)
+      const older = hold(fakeDatabase(fakeAddress('older')), 300_000)
+      hold(fakeDatabase(fakeAddress('newer')), 200_000)
+      hold(fakeDatabase(fakeAddress('newest')), 100_000)
       start({ quietMs: 0, max: 2, sweepMs: 3_600_000 })
       const sweep = handlers.sweepHeldOpen()
       await waitUntil(() => oldest.done.includes('closing'))
       // Another one leaves while the first close runs.
-      service.pinnedOpenDatabases.delete('/orbitdb/newest')
+      service.pinnedOpenDatabases.delete(fakeAddress('newest'))
       release()
       await sweep
       assert.equal(service.isHeldOpen(older.address), true, 'closed below the cap')
     })
 
     it('leaves a followed database open although the cap is passed', async () => {
-      const followed = hold(fakeDatabase('/orbitdb/followed'), 400_000)
-      const alone = hold(fakeDatabase('/orbitdb/alone'), 1000)
+      const followed = hold(fakeDatabase(fakeAddress('followed')), 400_000)
+      const alone = hold(fakeDatabase(fakeAddress('alone')), 1000)
       pubsub.subscribers.set(followed.address, ['app'])
       start({ quietMs: 0, max: 1, sweepMs: 3_600_000 })
       await handlers.sweepHeldOpen()
@@ -864,11 +865,11 @@ describe('closing a database nobody connected follows', function () {
   })
 
   describe('with an access-controller database', () => {
-    const ACL = '/orbitdb/access-controller'
+    const ACL = fakeAddress('access-controller')
 
     it('closes it together with the one database that reads it, never by itself', async () => {
       const acl = hold(fakeDatabase(ACL), QUIET_MS * 10)
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }), QUIET_MS / 2)
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }), QUIET_MS / 2)
       // OrbitDB closes the controller's database with the database.
       db.access.close = async () => await acl.close()
       start()
@@ -885,8 +886,8 @@ describe('closing a database nobody connected follows', function () {
 
     it('closes every database that reads it together with it, the access-controller database last and once', async () => {
       const acl = hold(fakeDatabase(ACL))
-      const first = hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }))
-      const second = hold(fakeDatabase('/orbitdb/list-2', { accessController: `/orbitdb-deferred/${ACL.slice(9)}` }))
+      const first = hold(fakeDatabase(fakeAddress('list-1'), { accessController: ACL }))
+      const second = hold(fakeDatabase(fakeAddress('list-2'), { accessController: `/orbitdb-deferred/${ACL.slice(9)}` }))
       // OrbitDB closes the shared access-controller database with any reader.
       for (const db of [first, second]) db.access.close = async () => await acl.close()
       start()
@@ -900,8 +901,8 @@ describe('closing a database nobody connected follows', function () {
 
     it('closes none of them while one reader is recent, followed, or open but not held open', async () => {
       const acl = hold(fakeDatabase(ACL))
-      const first = hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }))
-      const second = hold(fakeDatabase('/orbitdb/list-2', { accessController: ACL }), QUIET_MS / 2)
+      const first = hold(fakeDatabase(fakeAddress('list-1'), { accessController: ACL }))
+      const second = hold(fakeDatabase(fakeAddress('list-2'), { accessController: ACL }), QUIET_MS / 2)
       start()
       await handlers.sweepHeldOpen()
       for (const db of [acl, first, second]) assert.deepEqual(db.done, [], `${db.address} was closed (recent reader)`)
@@ -914,19 +915,19 @@ describe('closing a database nobody connected follows', function () {
       pubsub.subscribers.delete(second.address)
       for (const db of [acl, first, second]) service.heldOpenLastUsedAt.set(db.address, Date.now() - QUIET_MS * 2)
       // A third reader a sync or a heads exchange has open for a moment.
-      service.openInstances.set('/orbitdb/list-3', fakeDatabase('/orbitdb/list-3', { accessController: ACL }))
+      service.openInstances.set(fakeAddress('list-3'), fakeDatabase(fakeAddress('list-3'), { accessController: ACL }))
       await handlers.sweepHeldOpen()
       for (const db of [acl, first, second]) assert.deepEqual(db.done, [], `${db.address} was closed (reader in use)`)
 
-      service.openInstances.delete('/orbitdb/list-3')
+      service.openInstances.delete(fakeAddress('list-3'))
       await handlers.sweepHeldOpen()
       for (const db of [acl, first, second]) assert.equal(service.isHeldOpen(db.address), false)
     })
 
     it('closes none of them while the relay has a reader open for a moment, and all once it has closed it', async () => {
       const acl = hold(fakeDatabase(ACL))
-      const held = hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }))
-      const reader = fakeDatabase('/orbitdb/list-2', { accessController: ACL })
+      const held = hold(fakeDatabase(fakeAddress('list-1'), { accessController: ACL }))
+      const reader = fakeDatabase(fakeAddress('list-2'), { accessController: ACL })
       service.loadManifest = async () => ({ name: 'list-2', accessController: ACL })
       service.orbitdb = { open: async () => reader }
       start()
@@ -942,10 +943,10 @@ describe('closing a database nobody connected follows', function () {
 
     it('counts the whole group against the cap', async () => {
       hold(fakeDatabase(ACL), 900_000)
-      hold(fakeDatabase('/orbitdb/list-1', { accessController: ACL }), 900_000)
-      hold(fakeDatabase('/orbitdb/list-2', { accessController: ACL }), 900_000)
-      const newer = hold(fakeDatabase('/orbitdb/newer'), 1000)
-      const newest = hold(fakeDatabase('/orbitdb/newest'), 500)
+      hold(fakeDatabase(fakeAddress('list-1'), { accessController: ACL }), 900_000)
+      hold(fakeDatabase(fakeAddress('list-2'), { accessController: ACL }), 900_000)
+      const newer = hold(fakeDatabase(fakeAddress('newer')), 1000)
+      const newest = hold(fakeDatabase(fakeAddress('newest')), 500)
       start({ quietMs: 0, max: 2, sweepMs: 3_600_000 })
       await handlers.sweepHeldOpen()
       // Closing the group of three leaves two: nothing more is closed.
@@ -959,7 +960,7 @@ describe('closing a database nobody connected follows', function () {
       let release
       const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
       const acl = hold(fakeDatabase(ACL, { closeGate }))
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }))
       db.access.close = async () => await acl.close()
       const opened = []
       service.loadManifest = async () => ({ name: 'acl', accessController: '/ipfs/zdpuFakeAccessController' })
@@ -987,7 +988,7 @@ describe('closing a database nobody connected follows', function () {
       let release
       const closeGate = { promise: new Promise((resolve) => (release = resolve)) }
       const acl = hold(fakeDatabase(ACL, { closeGate }))
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }))
       db.access.close = async () => await acl.close()
       const opened = []
       service.loadManifest = async () => ({ name: 'other', accessController: ACL })
@@ -1000,7 +1001,7 @@ describe('closing a database nobody connected follows', function () {
       start()
       const sweep = handlers.sweepHeldOpen()
       await waitUntil(() => acl.done.includes('closing'))
-      const reopening = service.retainOpenDatabase('/orbitdb/other-list')
+      const reopening = service.retainOpenDatabase(fakeAddress('other-list'))
       await delay(100)
       assert.deepEqual(opened, [], 'a reader of the closing access-controller database was opened')
       release()
@@ -1011,7 +1012,7 @@ describe('closing a database nobody connected follows', function () {
 
     it('does not begin a close while an open that may be handed one of its databases is waiting', async () => {
       const acl = hold(fakeDatabase(ACL))
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }))
       let releaseOpen
       const openGate = new Promise((resolve) => (releaseOpen = resolve))
       service.loadManifest = async () => ({ name: 'other', accessController: ACL })
@@ -1022,7 +1023,7 @@ describe('closing a database nobody connected follows', function () {
         },
       }
       start()
-      const opening = service.openDatabase('/orbitdb/other-list')
+      const opening = service.openDatabase(fakeAddress('other-list'))
       await delay(20)
       await handlers.sweepHeldOpen()
       for (const each of [acl, db]) assert.deepEqual(each.done, [], `${each.address} was closed under an open`)
@@ -1031,7 +1032,7 @@ describe('closing a database nobody connected follows', function () {
     })
 
     it('holds back every close while an open whose manifest cannot be read runs', async () => {
-      const db = hold(fakeDatabase('/orbitdb/unrelated'))
+      const db = hold(fakeDatabase(fakeAddress('unrelated')))
       let releaseOpen
       const openGate = new Promise((resolve) => (releaseOpen = resolve))
       service.loadManifest = async () => null
@@ -1042,7 +1043,7 @@ describe('closing a database nobody connected follows', function () {
         },
       }
       start()
-      const opening = service.openDatabase('/orbitdb/unknown-manifest')
+      const opening = service.openDatabase(fakeAddress('unknown-manifest'))
       await delay(20)
       await handlers.sweepHeldOpen()
       assert.deepEqual(db.done, [], 'closed while an open of unknown reach ran')
@@ -1054,7 +1055,7 @@ describe('closing a database nobody connected follows', function () {
 
     it('keeps both while somebody follows either', async () => {
       const acl = hold(fakeDatabase(ACL))
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }))
       pubsub.subscribers.set(ACL, ['app'])
       start()
       await handlers.sweepHeldOpen()
@@ -1063,7 +1064,7 @@ describe('closing a database nobody connected follows', function () {
 
     it('does not close a database while a sync of another one works on its access-controller database', async () => {
       const acl = hold(fakeDatabase(ACL))
-      const db = hold(fakeDatabase('/orbitdb/list', { accessController: ACL }))
+      const db = hold(fakeDatabase(fakeAddress('list'), { accessController: ACL }))
       service.markBusy(ACL)
       start()
       await handlers.sweepHeldOpen()

@@ -41,6 +41,21 @@ export const DEFAULT_ORBITDB_TOPIC_SYNC_RETRY_MS = 5000
 export const DEFAULT_ORBITDB_TOPIC_SYNC_RETRIES = 5
 
 /**
+ * How many syncs may run on at once after giving their slot back. A sync
+ * cannot be stopped, so a slot given back is one more sync at work: without a
+ * bound, whoever subscribes, waits for the sync to begin and leaves could
+ * start as many as it likes, where two slots were the limit.
+ */
+export const DEFAULT_ORBITDB_TOPIC_SYNC_HANDED_BACK_MAX = 8
+
+/**
+ * How often the relay looks at the topics it subscribed to ahead of a sync,
+ * to leave the ones nobody is on any more. gossipsub tells of no topic when a
+ * peer disconnects, so they are looked at on a timer.
+ */
+export const DEFAULT_ORBITDB_TOPIC_LEAVE_MS = 30000
+
+/**
  * How long `pubsub.subscribe()` may take before a queued topic sync gives up on
  * it. Belt and braces: gossipsub subscribes synchronously, so this never fires
  * in practice, but `pubsub` is untyped at the call site. The hang this was
@@ -74,6 +89,20 @@ export function getOrbitdbTopicSyncRetryMs(): number {
 /** `0` switches the retries off. */
 export function getOrbitdbTopicSyncRetries(): number {
   return envInt('RELAY_ORBITDB_SYNC_RETRIES', DEFAULT_ORBITDB_TOPIC_SYNC_RETRIES)
+}
+
+/**
+ * How many syncs may run on at once after giving their slot back, because
+ * nobody had the database any more. Above that a sync keeps its slot, as it
+ * did before slots were given back. `0`: no slot is given back.
+ */
+export function getOrbitdbTopicSyncHandedBackMax(): number {
+  return envInt('RELAY_ORBITDB_SYNC_HANDED_BACK_MAX', DEFAULT_ORBITDB_TOPIC_SYNC_HANDED_BACK_MAX)
+}
+
+/** How often the relay looks which topics it subscribed to for a sync it may leave. */
+export function getOrbitdbTopicLeaveMs(): number {
+  return Math.max(1, envInt('RELAY_ORBITDB_TOPIC_LEAVE_MS', DEFAULT_ORBITDB_TOPIC_LEAVE_MS))
 }
 
 export function getOrbitdbSubscribeTimeoutMs(): number {

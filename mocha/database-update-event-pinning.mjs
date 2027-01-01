@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 
 import { DatabaseService } from '../dist/services/database.js'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 describe('database service update-event pinning', function () {
   this.timeout(10000)
@@ -39,7 +40,7 @@ describe('database service update-event pinning', function () {
     }
 
     const pinning = service.createPinningHttpHandlers()
-    const result = await pinning.syncDatabase('/orbitdb/zdpuTodoRows')
+    const result = await pinning.syncDatabase(fakeAddress('zdpuTodoRows'))
 
     assert.equal(result.ok, true)
     assert.equal(result.fallbackScanUsed, true)
@@ -47,7 +48,7 @@ describe('database service update-event pinning', function () {
     assert.equal(result.snapshotSource, 'db.all()')
     assert.equal(result.lastRecord?.key, 'todo_1')
 
-    const listed = pinning.getDatabases({ address: '/orbitdb/zdpuTodoRows' })
+    const listed = pinning.getDatabases({ address: fakeAddress('zdpuTodoRows') })
     assert.equal(listed.total, 1)
     assert.equal(listed.databases[0].entryCount, 1)
     assert.equal(listed.databases[0].snapshotSource, 'db.all()')
@@ -86,7 +87,7 @@ describe('database service update-event pinning', function () {
       stop: async () => {},
     }
 
-    const syncPromise = service.syncAllOrbitDBRecords('/orbitdb/zdpuTestAddressForUpdatePinning')
+    const syncPromise = service.syncAllOrbitDBRecords(fakeAddress('zdpuTestAddressForUpdatePinning'))
 
     setTimeout(() => {
       events.emit('update', {
@@ -113,7 +114,7 @@ describe('database service update-event pinning', function () {
     // queues a sync — OrbitDB replicates it natively. That sync was also what
     // pinned media from new entries, so the open database has to do it itself.
     const service = new DatabaseService()
-    const address = '/orbitdb/zdpuTestAddressHeldOpenPinning'
+    const address = fakeAddress('zdpuTestAddressHeldOpenPinning')
 
     const firstCid = 'bafkreiad2y7aldkdy6vfxazrdb5s2tcebev6levelxomvavd2acyll67pe'
     const laterCid = 'bafkreid56lahptpnrggtvsbpasr7es37qp4lgx7perixw3nsqd74qs3f4i'

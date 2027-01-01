@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 
 import { DatabaseService } from '../dist/services/database.js'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 /**
  * What the on-demand heads handler holds open once its exchange brought a
@@ -18,8 +19,8 @@ import { DatabaseService } from '../dist/services/database.js'
  * databases only record what is done to them.
  */
 
-const ACL = '/orbitdb/zdpuOnDemandController'
-const DB = '/orbitdb/zdpuOnDemandList'
+const ACL = fakeAddress('zdpuOnDemandController')
+const DB = fakeAddress('zdpuOnDemandList')
 
 const fakeDatabase = (address, accessController) => ({
   address,

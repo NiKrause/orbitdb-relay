@@ -9,6 +9,8 @@ import { CID } from 'multiformats/cid'
 import { base58btc } from 'multiformats/bases/base58'
 import PQueue from 'p-queue'
 
+import { isCidText } from './database-address.js'
+
 import type { DatabaseService } from './database.js'
 import { measureDirectory } from './storage-usage.js'
 
@@ -93,7 +95,8 @@ function decode<T>(bytes: Uint8Array): T {
 export function normalizeDatabaseAddress(raw: string): string | null {
   const text = raw.trim()
   const hash = text.startsWith(ORBITDB_PREFIX) ? text.slice(ORBITDB_PREFIX.length).split('/')[0] : text
-  if (!/^[1-9A-HJ-NP-Za-km-z]{40,}$/.test(hash)) return null
+  // Bounded: a longer text is no hash of a manifest, and parsing one takes long.
+  if (!/^[1-9A-HJ-NP-Za-km-z]{40,119}$/.test(hash)) return null
   try {
     CID.parse(hash, base58btc)
   } catch {
@@ -695,6 +698,8 @@ export function cidKey(text: string): string | null {
 }
 
 function parseCid(text: string): CID | null {
+  // A longer text is no CID, and parsing one takes long.
+  if (!isCidText(text)) return null
   try {
     return text.startsWith('z') ? CID.parse(text, base58btc) : CID.parse(text)
   } catch {

@@ -60,8 +60,14 @@ describe('the sync slots of databases whose announcer left', function () {
    * are slots, and leaves once `mayLeave(relay)`. The next app's database must
    * then be held at once.
    */
-  const nextAppIsServed = async (label, { announce, mayLeave = async () => true, accessControllers }) => {
+  const nextAppIsServed = async (
+    label,
+    { announce, mayLeave = async () => true, accessControllers, leavesTheirTopics = false },
+  ) => {
     const wsPort = 38101 + Math.floor(Math.random() * 900)
+    // How often the relay looks which topics it may leave; read as it starts.
+    const leaveMs = process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS
+    process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS = '500'
     const relay = await createRelayServiceNode({
       storageDir: join(tempRoot, label, 'relay'),
       wsPort,
@@ -70,6 +76,8 @@ describe('the sync slots of databases whose announcer left', function () {
     })
     const replication = relay.libp2p.services.orbitdbReplication
     const queue = () => replication.createPinningHttpHandlers().getStats().syncQueue
+    /** What the relay itself is subscribed to, as gossipsub has it. */
+    const relayTopics = () => relay.libp2p.services.pubsub.getTopics()
     let visitor
     let app
     try {
@@ -78,6 +86,8 @@ describe('the sync slots of databases whose announcer left', function () {
       for (const topic of gone) visitor.libp2p.services.pubsub.subscribe(topic)
       await visitor.libp2p.dial(relay.relayAddr)
       await waitFor(() => queue().active === 2 && queue().waiting === 2, 20000, 50)
+      // The relay subscribes to a topic as it begins the sync.
+      assert.equal(gone.filter((topic) => relayTopics().includes(topic)).length, 2)
       await waitFor(() => mayLeave(relay), 20000, 50)
       await visitor.ipfs.stop()
       await visitor.libp2p.stop()
@@ -98,7 +108,25 @@ describe('the sync slots of databases whose announcer left', function () {
       const { activeTopics, cooldownTopics, timedOutSyncs } = queue()
       assert.deepEqual(activeTopics.filter(({ topic }) => gone.includes(topic)), [])
       assert.deepEqual([cooldownTopics, timedOutSyncs], [0, 0])
+
+      if (leavesTheirTopics) {
+        // The syncs that gave their slots back run on until OrbitDB stops
+        // asking, about 30 s. The relay then leaves their topics: nobody is
+        // on them. It stays on the one of the app's database, which OrbitDB
+        // is subscribed to: gossipsub keeps no count of who asked.
+        await waitFor(() => gone.every((topic) => !relayTopics().includes(topic)), 90000, 200).catch((error) => {
+          throw new Error(`the relay is still subscribed for the visitor: ${error.message}; ${JSON.stringify(queue())}`)
+        })
+        const after = queue()
+        assert.deepEqual([after.detached, after.awaitedTopics, after.handedBackSyncs], [0, 0, 2])
+        assert.ok(relayTopics().includes(db.address), 'the relay left the topic of a database it holds open')
+        // And still gets what the app writes.
+        await db.add({ text: 'written after the relay left the other topics' })
+        await waitFor(async () => (await service.pinnedOpenDatabases.get(db.address)?.all())?.length === 2, 20000, 100)
+      }
     } finally {
+      if (leaveMs === undefined) delete process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS
+      else process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS = leaveMs
       if (app) await stopClient(app)
       if (visitor) await visitor.libp2p.stop()
       await closeRelayServiceNode(relay)
@@ -107,9 +135,10 @@ describe('the sync slots of databases whose announcer left', function () {
 
   const NAMES = ['one', 'two', 'three', 'four']
 
-  it('are free for the next app', async () => {
+  it('are free for the next app, and their topics are left once their syncs have ended', async () => {
     await nextAppIsServed('no-manifest', {
       announce: () => Promise.all(NAMES.map(addressNobodyHas)),
+      leavesTheirTopics: true,
     })
   })
 

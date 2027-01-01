@@ -203,6 +203,8 @@ function canonicalIp(family: string, ip: string): string | null {
  * that is dialled is still the IP that was checked.
  */
 function isAutoTlsName(name: string, family: string, ip: string, peerId: string): boolean {
+  // No host name is longer, and the peer id is parsed out of this one.
+  if (name.length > 253) return false
   const match = AUTO_TLS_NAME.exec(name.toLowerCase())
   if (match == null) return false
   const [, ipLabel, peerLabel] = match

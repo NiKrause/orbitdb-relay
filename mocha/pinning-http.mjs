@@ -5,6 +5,7 @@ import { createHelia } from 'helia'
 import { MemoryBlockstore } from 'blockstore-core'
 import { MemoryDatastore } from 'datastore-core'
 import { unixfs } from '@helia/unixfs'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -181,11 +182,11 @@ describe('PinningHttp request handler', function () {
       })
 
     try {
-      const found = await ask({ dbAddress: '/orbitdb/x', entryHash: 'zdpuKnown' })
+      const found = await ask({ dbAddress: fakeAddress('x'), entryHash: 'zdpuKnown' })
       assert.equal(found.status, 200)
       assert.deepEqual(await found.json(), {
         ok: true,
-        dbAddress: '/orbitdb/x',
+        dbAddress: fakeAddress('x'),
         entryHash: 'zdpuKnown',
         hasEntry: true,
         entryCount: 3,
@@ -195,23 +196,81 @@ describe('PinningHttp request handler', function () {
       // A scanned miss is a real "no" and must not be confused with the
       // unscannable case below — the client retries on one and gives up on
       // neither, but it may only ever show a red state for this one.
-      const missing = await ask({ dbAddress: '/orbitdb/x', entryHash: 'zdpuMissing' })
+      const missing = await ask({ dbAddress: fakeAddress('x'), entryHash: 'zdpuMissing' })
       assert.equal((await missing.json()).hasEntry, false)
 
-      const unknown = await ask({ dbAddress: '/orbitdb/x', entryHash: 'zdpuOther' })
+      const unknown = await ask({ dbAddress: fakeAddress('x'), entryHash: 'zdpuOther' })
       const unknownBody = await unknown.json()
       assert.equal(unknownBody.hasEntry, null)
       assert.equal(unknownBody.source, 'database-not-open')
 
       assert.equal(calls.length, 3)
 
-      const noHash = await ask({ dbAddress: '/orbitdb/x' })
+      const noHash = await ask({ dbAddress: fakeAddress('x') })
       assert.equal(noHash.status, 400)
       assert.equal((await noHash.json()).code, 'missing_entry_hash')
 
       const noAddress = await ask({ entryHash: 'zdpuKnown' })
       assert.equal(noAddress.status, 400)
       assert.equal((await noAddress.json()).code, 'missing_db_address')
+    } finally {
+      await close(server)
+    }
+  })
+
+  it('refuses what is no address, no entry hash or no CID before the relay acts on it', async () => {
+    // Each is chosen by whoever sends the request, and each would be parsed,
+    // or opened by OrbitDB as the name of a new database.
+    const calls = []
+    const handler = exports.createPinningHttpRequestHandler({
+      pinning: {
+        getStats: () => ({ ok: true }),
+        getDatabases: () => ({ databases: [], total: 0 }),
+        syncDatabase: async (dbAddress) => {
+          calls.push(['sync', dbAddress])
+          return { ok: true, extractedMediaCids: [] }
+        },
+        hasEntry: async (dbAddress, entryHash) => {
+          calls.push(['has-entry', dbAddress, entryHash])
+          return { ok: true, hasEntry: true }
+        },
+        streamPinnedCid: async (cid) => {
+          calls.push(['ipfs', cid])
+          return { ok: false, status: 404, error: 'not pinned' }
+        },
+      },
+    })
+    const server = http.createServer(handler)
+    const addr = await listen(server)
+    const base = `http://127.0.0.1:${addr.port}`
+    const post = (path, body) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    const refused = async (response, code) => {
+      assert.equal(response.status, 400)
+      assert.equal((await response.json()).code, code)
+    }
+    const address = fakeAddress('a book')
+
+    try {
+      const notAddresses = ['/orbitdb/some-name', `${address}/name`, 'some-name', `/orbitdb/z${'A'.repeat(8000)}`]
+      for (const dbAddress of notAddresses) {
+        await refused(await post('/pinning/sync', { dbAddress }), 'invalid_address')
+        await refused(await post('/pinning/has-entry', { dbAddress, entryHash: 'zdpuKnown' }), 'invalid_address')
+      }
+      await refused(await post('/pinning/sync?dbAddress=%2Forbitdb%2Fsome-name', {}), 'invalid_address')
+      await refused(
+        await post('/pinning/has-entry', { dbAddress: address, entryHash: `z${'A'.repeat(8000)}` }),
+        'invalid_entry_hash',
+      )
+      await refused(await fetch(`${base}/ipfs/z${'A'.repeat(8000)}`), 'invalid_cid')
+      assert.deepEqual(calls, [])
+
+      assert.equal((await post('/pinning/sync', { dbAddress: address })).status, 200)
+      assert.deepEqual(calls, [['sync', address]])
     } finally {
       await close(server)
     }
@@ -236,7 +295,7 @@ describe('PinningHttp request handler', function () {
       const res = await fetch(`${base}/pinning/has-entry`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ dbAddress: '/orbitdb/x', entryHash: 'zdpuKnown' }),
+        body: JSON.stringify({ dbAddress: fakeAddress('x'), entryHash: 'zdpuKnown' }),
       })
       assert.equal(res.status, 501)
       assert.equal((await res.json()).code, 'not_implemented')
@@ -270,14 +329,14 @@ describe('PinningHttp request handler', function () {
       const handler = makeHandler({
         getInventoryDatabases: (opts) => {
           seen = opts
-          return { records: [{ address: '/orbitdb/a' }], total: 9, nextCursor: 'next-one' }
+          return { records: [{ address: fakeAddress('a') }], total: 9, nextCursor: 'next-one' }
         },
       })
       await withServer(handler, async (base) => {
         const res = await fetch(`${base}/pinning/inventory/databases?cursor=abc&limit=2`)
         assert.equal(res.status, 200)
         assert.deepEqual(await res.json(), {
-          records: [{ address: '/orbitdb/a' }],
+          records: [{ address: fakeAddress('a') }],
           total: 9,
           nextCursor: 'next-one',
         })
@@ -365,7 +424,7 @@ describe('PinningHttp request handler', function () {
           getStats: () => ({ ok: true }),
           getDatabases: (filter) => {
             calls.getDatabases.push(filter)
-            const all = [{ address: '/orbitdb/zdpuA' }, { address: '/orbitdb/zdpuB' }]
+            const all = [{ address: fakeAddress('zdpuA') }, { address: fakeAddress('zdpuB') }]
             const databases = filter ? all.filter((d) => d.address === filter.address) : all
             return { databases, total: databases.length }
           },
@@ -408,10 +467,10 @@ describe('PinningHttp request handler', function () {
         }
         assert.equal(calls.getDatabases.length, 0, 'the listing must not even be computed')
 
-        const one = await fetch(`${base}/pinning/databases?address=%2Forbitdb%2FzdpuA`)
+        const one = await fetch(`${base}/pinning/databases?address=${encodeURIComponent(fakeAddress('zdpuA'))}`)
         assert.equal(one.status, 200)
-        assert.deepEqual((await one.json()).databases.map((d) => d.address), ['/orbitdb/zdpuA'])
-        const viaDbAddress = await fetch(`${base}/pinning/databases?dbAddress=%2Forbitdb%2FzdpuB`)
+        assert.deepEqual((await one.json()).databases.map((d) => d.address), [fakeAddress('zdpuA')])
+        const viaDbAddress = await fetch(`${base}/pinning/databases?dbAddress=${encodeURIComponent(fakeAddress('zdpuB'))}`)
         assert.equal(viaDbAddress.status, 200)
       })
     })
@@ -432,8 +491,8 @@ describe('PinningHttp request handler', function () {
     it('keeps sync, has-entry and /ipfs/ on by default and turns each off by environment', async () => {
       const { pinning, calls } = recordingPinning()
       await withHandler({ pinning }, async (base) => {
-        assert.equal((await post(`${base}/pinning/sync`, { dbAddress: '/orbitdb/zdpuA' })).status, 200)
-        assert.equal((await post(`${base}/pinning/has-entry`, { dbAddress: '/orbitdb/zdpuA', entryHash: 'zdpuE' })).status, 200)
+        assert.equal((await post(`${base}/pinning/sync`, { dbAddress: fakeAddress('zdpuA') })).status, 200)
+        assert.equal((await post(`${base}/pinning/has-entry`, { dbAddress: fakeAddress('zdpuA'), entryHash: 'zdpuE' })).status, 200)
         await fetch(`${base}/ipfs/bafkqaaa`)
       })
       assert.equal(calls.syncDatabase.length, 1)
@@ -446,8 +505,8 @@ describe('PinningHttp request handler', function () {
       const off = recordingPinning()
       await withHandler({ pinning: off.pinning }, async (base) => {
         for (const res of [
-          await post(`${base}/pinning/sync`, { dbAddress: '/orbitdb/zdpuA' }),
-          await post(`${base}/pinning/has-entry`, { dbAddress: '/orbitdb/zdpuA', entryHash: 'zdpuE' }),
+          await post(`${base}/pinning/sync`, { dbAddress: fakeAddress('zdpuA') }),
+          await post(`${base}/pinning/has-entry`, { dbAddress: fakeAddress('zdpuA'), entryHash: 'zdpuE' }),
           await fetch(`${base}/ipfs/bafkqaaa`),
         ]) {
           assert.equal(res.status, 404)
@@ -462,7 +521,7 @@ describe('PinningHttp request handler', function () {
       process.env.RELAY_PINNING_SYNC = 'off'
       const { pinning, calls } = recordingPinning()
       await withHandler({ pinning, routes: { sync: true, ipfsGateway: false } }, async (base) => {
-        assert.equal((await post(`${base}/pinning/sync`, { dbAddress: '/orbitdb/zdpuA' })).status, 200)
+        assert.equal((await post(`${base}/pinning/sync`, { dbAddress: fakeAddress('zdpuA') })).status, 200)
         assert.equal((await fetch(`${base}/ipfs/bafkqaaa`)).status, 404)
       })
       assert.equal(calls.syncDatabase.length, 1)
