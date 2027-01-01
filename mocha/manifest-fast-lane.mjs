@@ -84,6 +84,20 @@ async function putBlock(network, value) {
   return block.cid
 }
 
+/** The type of an app's own access controller, which keeps its rules in a block. */
+const APP_CONTROLLER = 'decontact-address-book'
+
+/** A database with an app's own access controller, its address and every CID. */
+async function createChainOfAnApp(network, name) {
+  const rules = await putBlock(network, { type: APP_CONTROLLER, owner: 'did:key:made-up' })
+  const manifest = await putBlock(network, {
+    name,
+    type: 'documents',
+    accessController: `/${APP_CONTROLLER}/${rules.toString(base58btc)}`,
+  })
+  return { address: `/orbitdb/${manifest.toString(base58btc)}`, cids: [manifest, rules] }
+}
+
 /** A manifest chain as OrbitDB 4 writes it, returning the address and every CID. */
 async function createChain(network, name, { orbitdbAccessController = false } = {}) {
   const cids = []
@@ -187,6 +201,65 @@ describe('manifest fast lane', function () {
     assert.ok(elapsedMs < 5000, `held after ${elapsedMs}ms`)
   })
 
+  it("fetches the rules of an app's own access controller with the manifest", async () => {
+    const network = new Map()
+    const service = new DatabaseService()
+    service.ipfs = networkedBlockstore(network)
+
+    const book = await createChainOfAnApp(network, 'address-book')
+    assert.deepEqual(await service.fetchManifestChain(book.address, { blockTimeoutMs: 1000 }), {
+      held: true,
+      blocks: book.cids.map((cid) => cid.toString()),
+      dbName: 'address-book',
+    })
+  })
+
+  it('reports an access controller that names no block', async () => {
+    const network = new Map()
+    const service = new DatabaseService()
+    service.ipfs = networkedBlockstore(network)
+
+    const nested = await createChain(network, 'nested', { orbitdbAccessController: true })
+    const without = {
+      'no address': undefined,
+      'a name instead of a hash': `/${APP_CONTROLLER}/acl`,
+      'a path below the hash': `${nested.address.replace('/orbitdb/', '/ipfs/')}/rules`,
+    }
+    for (const [label, accessController] of Object.entries(without)) {
+      const manifest = await putBlock(network, { name: label, type: 'keyvalue', accessController: accessController ?? null })
+      const result = await service.fetchManifestChain(`/orbitdb/${manifest.toString(base58btc)}`, { blockTimeoutMs: 1000 })
+      assert.deepEqual([result.held, result.failure?.step], [false, 'access-controller block'], label)
+      assert.deepEqual(result.blocks, [manifest.toString()], label)
+    }
+
+    // The controller of an OrbitDB controller's database is a block, never
+    // another database: its manifest alone would not be the whole chain.
+    const manifest = await putBlock(network, {
+      name: 'two-deep',
+      type: 'keyvalue',
+      accessController: nested.address,
+    })
+    const result = await service.fetchManifestChain(`/orbitdb/${manifest.toString(base58btc)}`, { blockTimeoutMs: 1000 })
+    assert.deepEqual([result.held, result.failure?.step], [false, 'access-controller block'])
+  })
+
+  it('counts a database as copied once it was synced, not with its manifest', async () => {
+    const network = new Map()
+    const service = new DatabaseService()
+    const store = networkedBlockstore(network)
+    service.ipfs = store
+    service.localBlockstore = { has: async (cid) => store.local.has(cid.toString()) }
+
+    const book = await createChainOfAnApp(network, 'address-book')
+    assert.equal(service.hasCopy(book.address), false)
+    await service.fetchManifestChain(book.address, { blockTimeoutMs: 1000 })
+    assert.equal(await service.holdsOnDisk(book.address), true)
+    assert.equal(service.hasCopy(book.address), false)
+
+    service.recordSyncProof(book.address, { entryCount: 1, lastRecord: null, source: 'test' })
+    assert.equal(service.hasCopy(book.address), true)
+  })
+
   it('gives up on a manifest nobody serves after its block timeout', async () => {
     const service = new DatabaseService()
     service.ipfs = networkedBlockstore(new Map())
@@ -223,8 +296,9 @@ async function manifestChainCids(ipfs, address) {
     cids.push(acManifest.cid)
     accessController = acManifest.value.accessController
   }
-  const ipfsAc = await read(accessController.replace('/ipfs/', ''))
-  cids.push(ipfsAc.cid)
+  // `/ipfs/<cid>`, or `/<type>/<cid>` of an app's own controller.
+  const rules = await read(accessController.split('/').at(-1))
+  cids.push(rules.cid)
   return cids
 }
 
@@ -244,17 +318,35 @@ describe('manifest fast lane against a real OrbitDB client', function () {
     if (tempRoot) await rm(tempRoot, { recursive: true, force: true })
   })
 
+  /** A database with OrbitDB's `ipfs` controller, and one with its `orbitdb` one. */
+  const createFreshDatabases = async (alice) => {
+    const freshDb = await alice.orbitdb.open('fresh-list', { type: 'keyvalue' })
+    const sharedDb = await alice.orbitdb.open('shared-list', {
+      type: 'keyvalue',
+      AccessController: OrbitDBAccessController({ write: [alice.orbitdb.identity.id] }),
+    })
+    return [
+      { address: freshDb.address, name: 'fresh-list', acType: 'ipfs' },
+      { address: sharedDb.address, name: 'shared-list', acType: 'orbitdb' },
+    ]
+  }
+
   /**
-   * Alice creates two databases while both of the relay's sync slots are held
-   * by `takeSyncSlots`, then leaves; Bob, who can reach only the relay, opens
-   * both by address.
+   * Alice creates databases (`createDatabases`) while both of the relay's sync
+   * slots are held by `takeSyncSlots`, then leaves; Bob, who can reach only
+   * the relay, opens them by address.
    */
-  async function openFreshDatabasesThroughRelay(label, takeSyncSlots) {
+  async function openFreshDatabasesThroughRelay(
+    label,
+    takeSyncSlots,
+    { createDatabases = createFreshDatabases, accessControllers } = {},
+  ) {
     const wsPort = 26492 + Math.floor(Math.random() * 1000)
     const relay = await createRelayServiceNode({
       storageDir: join(tempRoot, label, 'relay'),
       wsPort,
       tcpPort: wsPort - 1,
+      accessControllers,
     })
     // No full sync ever finishes, so whatever the relay holds came from the
     // fast lane alone.
@@ -279,15 +371,7 @@ describe('manifest fast lane against a real OrbitDB client', function () {
       await waitFor(() => syncStarts.length === 2, 10000, 'both sync slots to be taken')
 
       const createdAt = Date.now()
-      const freshDb = await alice.orbitdb.open('fresh-list', { type: 'keyvalue' })
-      const sharedDb = await alice.orbitdb.open('shared-list', {
-        type: 'keyvalue',
-        AccessController: OrbitDBAccessController({ write: [alice.orbitdb.identity.id] }),
-      })
-      const databases = [
-        { address: freshDb.address, name: 'fresh-list', acType: 'ipfs' },
-        { address: sharedDb.address, name: 'shared-list', acType: 'orbitdb' },
-      ]
+      const databases = await createDatabases(alice)
       const wanted = []
       for (const { address } of databases) {
         wanted.push(...(await manifestChainCids(alice.ipfs, address)))
@@ -303,7 +387,7 @@ describe('manifest fast lane against a real OrbitDB client', function () {
       await waitFor(
         async () => (await missing()).length === 0,
         5000,
-        'the relay to hold both manifest chains',
+        'the relay to hold every manifest chain',
       ).catch(async (error) => {
         throw new Error(`${error.message}; missing ${JSON.stringify(await missing())}`)
       })
@@ -338,13 +422,30 @@ describe('manifest fast lane against a real OrbitDB client', function () {
     }
   }
 
+  /** Two other databases, as slow ones do on a loaded relay. Alice serves them. */
+  const takeSlotsWithSlowDatabases = async (alice) => {
+    for (const name of ['slow-one', 'slow-two']) {
+      await alice.orbitdb.open(name, { type: 'keyvalue' })
+    }
+  }
+
   it('lets a peer open a fresh database the relay knows only from the fast lane', async () => {
-    // Two other databases take both sync slots first, as slow databases do
-    // on a loaded relay. Alice serves them.
-    await openFreshDatabasesThroughRelay('served-slot-holders', async (alice) => {
-      for (const name of ['slow-one', 'slow-two']) {
-        await alice.orbitdb.open(name, { type: 'keyvalue' })
-      }
+    await openFreshDatabasesThroughRelay('served-slot-holders', takeSlotsWithSlowDatabases)
+  })
+
+  it("lets a peer open one with an app's own access controller", async () => {
+    const { loadAccessControllers } = await import('../dist/access/configured-access-controllers.js')
+    const accessControllers = await loadAccessControllers(['@le-space/orbitdb-access-controller-decontact'])
+    const [AddressBookAccessController] = accessControllers
+    await openFreshDatabasesThroughRelay('own-access-controller', takeSlotsWithSlowDatabases, {
+      accessControllers,
+      createDatabases: async (alice) => {
+        const book = await alice.orbitdb.open('/myAddressBook/fresh', {
+          type: 'documents',
+          AccessController: AddressBookAccessController(),
+        })
+        return [{ address: book.address, name: '/myAddressBook/fresh', acType: APP_CONTROLLER }]
+      },
     })
   })
 

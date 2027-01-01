@@ -744,32 +744,34 @@ export function setupOrbitdbReplicationHandlers(
   };
 
   /**
-   * Whether nobody can give this relay the database any more: its manifest is
-   * not here, and no connected peer is subscribed to its topic (gossipsub
-   * drops a peer from a topic's subscribers when it disconnects). OrbitDB asks
-   * for the manifest for 30 s all the same, and the sync holds one of two
-   * slots for about 35 s: a few visitors who only looked in kept everybody
-   * else's databases waiting.
+   * Whether nobody can give this relay the database any more: it has no copy
+   * of it, and no connected peer is subscribed to its topic (gossipsub drops a
+   * peer from a topic's subscribers when it disconnects). OrbitDB asks for the
+   * manifest, or for the access controller's block, for 30 s all the same, and
+   * the sync holds one of two slots meanwhile: a few visitors who only looked
+   * in kept everybody else's databases waiting.
    *
-   * Any subscriber counts, another relay too: it may have the manifest. And
+   * A manifest alone is no copy ({@link DatabaseService.hasCopy}): the fast
+   * lane has it within moments of the announcement, and it does not open a
+   * database whose access controller's block is missing.
+   *
+   * Any subscriber counts, another relay too: it may have the database. And
    * "not known" is not "nobody": a pubsub that cannot name a topic's
    * subscribers, a connected peer whose subscriptions could not be read, or a
-   * database service that cannot tell what is on disk leave the sync alone.
+   * database service that cannot tell what it has leave the sync alone.
    */
   const nobodyHasIt = async (topic: string): Promise<boolean> => {
     if (
       typeof pubsub?.getSubscribers !== "function" ||
-      typeof databaseService.holdsOnDisk !== "function"
+      typeof databaseService.hasCopy !== "function"
     ) {
       return false;
     }
-    const mayBeHadFromAPeer = () =>
-      (pubsub.getSubscribers(topic) ?? []).length > 0 ||
-      unreadable.peers().length > 0;
-    if (mayBeHadFromAPeer()) return false;
-    if (await databaseService.holdsOnDisk(topic).catch(() => true)) return false;
-    // Somebody may have subscribed during that read.
-    return !mayBeHadFromAPeer();
+    return (
+      (pubsub.getSubscribers(topic) ?? []).length === 0 &&
+      unreadable.peers().length === 0 &&
+      !databaseService.hasCopy(topic)
+    );
   };
 
   /**
@@ -789,7 +791,7 @@ export function setupOrbitdbReplicationHandlers(
    * when it finished and the database service reported the pass failed
    * (`syncAllOrbitDBRecords` answered false; it logs the error and does not
    * throw it), `timed-out` when the timeout came first, `abandoned` when the
-   * last subscriber left before the manifest was here.
+   * last subscriber left before the relay had a copy.
    */
   const runTopicSyncWithTimeout = async (
     topic: string,

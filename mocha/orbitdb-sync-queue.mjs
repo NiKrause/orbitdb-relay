@@ -641,8 +641,9 @@ describe('a failed topic sync tried again', function () {
 describe('a database nobody connected has any more', function () {
   this.timeout(30000)
 
-  // OrbitDB asks for a manifest for 30 s, also when whoever announced the
-  // database has left and nobody else has it. Two visitors' databases took
+  // OrbitDB asks for a manifest, or for an access controller's block, for 30 s,
+  // also when whoever announced the database has left and nobody else has it.
+  // Two visitors' databases took
   // both slots that long, and every other one waited. The syncs here end only
   // with the test, so a slot is free early only when it was given back.
   const GONE = ['One', 'Two', 'Three', 'Four'].map((name) => `/orbitdb/zdpuWolkenfabrikGone${name}`)
@@ -684,15 +685,20 @@ describe('a database nobody connected has any more', function () {
     }
   })
 
-  /** A relay whose syncs of {@link GONE} hang; `held` is on its disk. */
-  const relayWith = ({ held = [], options } = {}) => {
+  /**
+   * A relay whose syncs of {@link GONE} hang. It has the manifest alone of
+   * `manifests`, and a copy of `copies`.
+   */
+  const relayWith = ({ manifests = [], copies = [], options } = {}) => {
     const pubsub = new SubscribersPubsub()
     const databaseService = createFakeDatabaseService()
     for (const topic of GONE) databaseService.state.hangingTopics.add(topic)
-    databaseService.holdsOnDisk = async (topic) => held.includes(topic)
+    databaseService.holdsOnDisk = async (topic) => manifests.includes(topic) || copies.includes(topic)
+    databaseService.hasCopy = (topic) => copies.includes(topic)
     handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, options)
     return {
       pubsub,
+      databaseService,
       state: databaseService.state,
       subscribe: (peer, topic) => {
         pubsub.join(topic, peer)
@@ -718,6 +724,17 @@ describe('a database nobody connected has any more', function () {
       [stats.waiting, stats.queuedTopics, stats.cooldownTopics, stats.timedOutSyncs],
       [0, 0, 0, 0],
     )
+  })
+
+  it('gives its slot back, or takes none, also when the relay has its manifest alone', async () => {
+    // The fast lane has it within moments; that alone does not open a database.
+    const { state, subscribe, leaves } = relayWith({ manifests: GONE })
+    for (const topic of GONE) subscribe(VISITOR, topic)
+    await waitFor(() => handlers.getQueueStats().active === 2, 2000, 'both slots to be taken')
+    leaves(VISITOR)
+    subscribe(APP, NEW)
+    await waitFor(() => state.syncedTopics.includes(NEW), 4000, 'the new database to be synced')
+    assert.deepEqual(state.syncStarts, [GONE[0], GONE[1], NEW], 'one of a visitor who left was started')
   })
 
   it('is synced at once when it is announced again', async () => {
@@ -749,14 +766,24 @@ describe('a database nobody connected has any more', function () {
     assert.deepEqual(state.syncStarts, [GONE[0]])
   })
 
-  it('is synced all the same when the relay has its manifest', async () => {
-    const { state, subscribe, leaves } = relayWith({ held: [NEW, GONE[0]] })
+  it('is synced all the same when the relay has a copy of it', async () => {
+    const { state, subscribe, leaves } = relayWith({ copies: [NEW, GONE[0]] })
     subscribe(VISITOR, NEW)
     subscribe(VISITOR, GONE[0])
     leaves(VISITOR)
     await waitFor(() => state.syncedTopics.includes(NEW), 2000, 'the held database to be synced')
     await pause(2500)
     assert.equal(handlers.getQueueStats().active, 1, 'a running sync of a held database lost its slot')
+  })
+
+  it('is not given up by a database service that cannot tell what it has', async () => {
+    const { subscribe, leaves, databaseService } = relayWith()
+    delete databaseService.hasCopy
+    subscribe(VISITOR, GONE[0])
+    leaves(VISITOR)
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
+    await pause(2500)
+    assert.equal(handlers.getQueueStats().active, 1)
   })
 
   it('is not given up while a peer is connected whose subscriptions could not be read', async () => {

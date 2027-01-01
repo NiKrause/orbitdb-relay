@@ -18,17 +18,30 @@ import {
 } from './lib/relay-replication-harness.mjs'
 
 /**
- * Databases announced by somebody who left before the relay had their
- * manifests, with a running relay and gossipsub's own view of who is
- * subscribed. Each used to hold one of the sync queue's two slots for about
- * 35 s, so four of them kept the next app's database waiting for over a
+ * Databases announced by somebody who left before the relay had what it needs
+ * to open them, with a running relay and gossipsub's own view of who is
+ * subscribed. Each used to hold one of the sync queue's two slots for 30 s and
+ * more, so four of them kept the next app's database waiting for about a
  * minute. The rules themselves are in `mocha/orbitdb-sync-queue.mjs`.
  */
 
+const ADDRESS_BOOKS = '@le-space/orbitdb-access-controller-decontact'
+
+const encode = (value) => Block.encode({ value, codec: dagCbor, hasher: sha256 })
+const orbitdbAddress = (cid) => `/orbitdb/${cid.toString(base58btc)}`
+
 /** An address as OrbitDB makes them, of a manifest nobody has. */
-const addressNobodyHas = async (name) => {
-  const { cid } = await Block.encode({ value: { name, made: 'up' }, codec: dagCbor, hasher: sha256 })
-  return `/orbitdb/${cid.toString(base58btc)}`
+const addressNobodyHas = async (name) => orbitdbAddress((await encode({ name, made: 'up' })).cid)
+
+/** The manifest of an address book whose access rules nobody has. */
+const manifestWithoutRules = async (name) => {
+  const type = 'decontact-address-book'
+  const rules = await encode({ type, owner: `did:key:made-up-${name}` })
+  return await encode({
+    name: `/myAddressBook/${name}`,
+    type: 'documents',
+    accessController: `/${type}/${rules.cid.toString(base58btc)}`,
+  })
 }
 
 describe('the sync slots of databases whose announcer left', function () {
@@ -42,12 +55,18 @@ describe('the sync slots of databases whose announcer left', function () {
     if (tempRoot) await rm(tempRoot, { recursive: true, force: true })
   })
 
-  it('are free for the next app', async () => {
+  /**
+   * A visitor announces the databases of `announce(visitor)`, more than there
+   * are slots, and leaves once `mayLeave(relay)`. The next app's database must
+   * then be held at once.
+   */
+  const nextAppIsServed = async (label, { announce, mayLeave = async () => true, accessControllers }) => {
     const wsPort = 38101 + Math.floor(Math.random() * 900)
     const relay = await createRelayServiceNode({
-      storageDir: join(tempRoot, 'relay'),
+      storageDir: join(tempRoot, label, 'relay'),
       wsPort,
       tcpPort: wsPort - 1,
+      accessControllers,
     })
     const replication = relay.libp2p.services.orbitdbReplication
     const queue = () => replication.createPinningHttpHandlers().getStats().syncQueue
@@ -55,19 +74,20 @@ describe('the sync slots of databases whose announcer left', function () {
     let app
     try {
       visitor = await createHeliaNode()
-      const gone = await Promise.all(['one', 'two', 'three', 'four'].map(addressNobodyHas))
+      const gone = await announce(visitor)
       for (const topic of gone) visitor.libp2p.services.pubsub.subscribe(topic)
       await visitor.libp2p.dial(relay.relayAddr)
       await waitFor(() => queue().active === 2 && queue().waiting === 2, 20000, 50)
+      await waitFor(() => mayLeave(relay), 20000, 50)
       await visitor.ipfs.stop()
       await visitor.libp2p.stop()
 
-      app = await createClient(join(tempRoot, 'app'))
+      app = await createClient(join(tempRoot, label, 'app'))
       const db = await app.orbitdb.open(`new-book-${Date.now()}`, { type: 'events' })
       await db.add({ text: 'written by the next app' })
       await app.libp2p.dial(relay.relayAddr)
 
-      // Far less than the 30 s OrbitDB asks for one manifest.
+      // Far less than the 30 s OrbitDB asks for one block.
       const service = replication.databaseService
       await waitFor(async () => {
         const open = service.pinnedOpenDatabases.get(db.address)
@@ -83,5 +103,32 @@ describe('the sync slots of databases whose announcer left', function () {
       if (visitor) await visitor.libp2p.stop()
       await closeRelayServiceNode(relay)
     }
+  }
+
+  const NAMES = ['one', 'two', 'three', 'four']
+
+  it('are free for the next app', async () => {
+    await nextAppIsServed('no-manifest', {
+      announce: () => Promise.all(NAMES.map(addressNobodyHas)),
+    })
+  })
+
+  it('are free for the next app when the relay got the manifests, but not the access rules', async () => {
+    const { loadAccessControllers } = await import('../dist/access/configured-access-controllers.js')
+    const manifests = await Promise.all(NAMES.map(manifestWithoutRules))
+    await nextAppIsServed('no-access-rules', {
+      // The relay knows the controller, so OrbitDB asks for its block.
+      accessControllers: await loadAccessControllers([ADDRESS_BOOKS]),
+      announce: async (visitor) => {
+        for (const { cid, bytes } of manifests) await visitor.ipfs.blockstore.put(cid, bytes)
+        return manifests.map(({ cid }) => orbitdbAddress(cid))
+      },
+      mayLeave: async (relay) => {
+        for (const { cid } of manifests) {
+          if (!(await relay.storage.blockstore.has(cid))) return false
+        }
+        return true
+      },
+    })
   })
 })
