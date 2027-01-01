@@ -6,6 +6,7 @@ import { CID } from 'multiformats/cid'
 import { Uint8ArrayList } from 'uint8arraylist'
 import { Entry, Identities, KeyStore, MemoryStorage } from '@orbitdb/core'
 import Sync from '@orbitdb/core/src/sync.js'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 /**
  * OrbitDB (4.0.2 to 4.0.4) sends the heads of a log one after another on the heads
@@ -21,7 +22,7 @@ import Sync from '@orbitdb/core/src/sync.js'
  * it. Made-up books and people; the entries are OrbitDB's own.
  */
 
-const BOOK = '/orbitdb/zdpuAwolkenfabrikExampleBookAaaaaaaaaaaaaaaaaaaaaaa'
+const BOOK = fakeAddress('zdpuAwolkenfabrikExampleBookAaaaaaaaaaaaaaaaaaaaaaa')
 const MAX = 4 * 1024 * 1024
 const list = (...parts) => new Uint8ArrayList(...parts.map((part) => Uint8Array.from(part)))
 const cid = CID.parse('zdpuAsxVFKAoY6z8LnLsUtTKkGB4deEcXmhyAEbwkefaLsXR6')

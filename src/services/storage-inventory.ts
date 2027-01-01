@@ -229,8 +229,10 @@ export class StorageInventory {
    *
    * @param address the OrbitDB address
    * @param opts `origin` is kept only the first time; `entryCount` replaces the
-   * stored count only when it is a number, so an empty scan does not erase a
-   * positive one (the same rule `recordSyncProof` applies to its proof).
+   * stored count only when it is a positive number, so an empty scan does not
+   * erase a positive one (the same rule `recordSyncProof` applies to its
+   * proof). A stored count of 0 becomes "not known" (null) when entries came
+   * and were not counted: the database is no longer known to be empty.
    */
   recordDatabase(
     address: string,
@@ -243,7 +245,11 @@ export class StorageInventory {
           ...existing,
           lastAccessAt: at,
           entryCount:
-            typeof opts.entryCount === 'number' && opts.entryCount > 0 ? opts.entryCount : existing.entryCount,
+            typeof opts.entryCount === 'number' && opts.entryCount > 0
+              ? opts.entryCount
+              : existing.entryCount === 0 && opts.entryCount === null
+                ? null
+                : existing.entryCount,
         }
       : {
           address,

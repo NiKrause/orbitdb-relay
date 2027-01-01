@@ -35,7 +35,6 @@ import {
 import { IPFS_PUBLIC_BOOTSTRAP_LIST } from './ipfs-bootstrap-peers.js'
 import { gossipsubBoundsFromEnv, pubsubDiscoveryTopicsFromEnv } from './peer-relays-env.js'
 import { trackUnreadableSubscriptions } from '../services/unreadable-subscriptions.js'
-import { heldOpenLimitsEnabled, heldOpenLimitsFromEnv } from './held-open-env.js'
 
 /**
  * gossipsub with the bounds the operator set (`RELAY_PUBSUB_MAX_*`). With
@@ -55,11 +54,10 @@ function gossipsubWithBounds(options: Record<string, unknown>) {
   return (components: any) => {
     const service: any = factory(components)
     // Before any peer connects: an RPC with subscriptions gossipsub cannot
-    // read must not make that peer's databases look unfollowed. Only when
-    // databases may be closed; otherwise nothing reads it.
-    if (heldOpenLimitsEnabled(heldOpenLimitsFromEnv(process.env, () => {}))) {
-      trackUnreadableSubscriptions(service)
-    }
+    // read must not make that peer's databases look unfollowed, whether a
+    // database is to be closed for it, a sync's slot handed back or a topic
+    // left. Installed later, it has not seen what a peer sent before.
+    trackUnreadableSubscriptions(service)
     if (maxSubscriptions != null) {
       service.decodeRpcLimits = { ...service.decodeRpcLimits, maxSubscriptions }
     }

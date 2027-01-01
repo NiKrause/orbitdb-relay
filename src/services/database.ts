@@ -98,6 +98,11 @@ import { base58btc } from "multiformats/bases/base58";
 import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
 import PQueue from "p-queue";
+import {
+  MAX_ACCESS_CONTROLLER_ADDRESS_LENGTH,
+  isCidText,
+  isDatabaseAddress,
+} from "./database-address.js";
 
 import {
   MetricsServer,
@@ -154,6 +159,15 @@ function isLevelLocked(error: any): boolean {
   return false;
 }
 const MANIFEST_LOAD_TIMEOUT_MS = 5_000;
+/**
+ * How long a manifest is asked for before an open: as long as OrbitDB's block
+ * storage asks for it inside `open()`.
+ */
+const OPEN_MANIFEST_TIMEOUT_MS = 30_000;
+/** Access-controller databases that read one another, at most this deep. */
+const MAX_ACCESS_CONTROLLER_CHAIN = 4;
+/** Addresses remembered as looked at before an open; the set starts over above this. */
+const MAX_OPENABLE_ADDRESSES = 100_000;
 /**
  * How long a held-open database's `update` events are gathered before they are
  * handled together, so a replicated batch of entries costs one pass, not one
@@ -358,6 +372,16 @@ export class DatabaseService {
   >;
   syncInFlight: Map<string, InFlightRecord<void>>;
   openInFlight: Map<string, InFlightRecord<any>>;
+  /**
+   * Addresses looked at before an open, each with the database its access
+   * controller reads ({@link DatabaseService.assertOpenable}).
+   */
+  private readonly openableAddresses = new Map<string, string | null>();
+  /**
+   * Addresses an explicit request is syncing now, and how many requests: the
+   * record a sync's proof writes is attributed to the request.
+   */
+  private readonly requestedSyncs = new Map<string, number>();
   databaseUseCounts: Map<string, number>;
   pinnedOpenDatabases: Map<string, any>;
   /**
@@ -531,7 +555,7 @@ export class DatabaseService {
    * later dialing.
    */
   rememberDatabasePeer(dbAddress: string, peer: unknown): void {
-    if (!dbAddress?.startsWith(ORBITDB_PREFIX) || peer == null) return;
+    if (!isDatabaseAddress(dbAddress) || peer == null) return;
     const peerId = (peer as any)?.toString?.() || String(peer);
     if (!peerId || peerId === "[object Object]") return;
     let peers = this.knownDatabasePeers.get(dbAddress);
@@ -670,7 +694,7 @@ export class DatabaseService {
   /** Load manifest to populate {@link orbitDbNameByAddress} without sync logging (e.g. before pubsub subscribe log). */
   async prefetchManifestForLogging(dbAddress: string): Promise<void> {
     if (
-      !dbAddress?.startsWith(ORBITDB_PREFIX) ||
+      !isDatabaseAddress(dbAddress) ||
       this.orbitDbNameByAddress.has(dbAddress)
     )
       return;
@@ -710,6 +734,14 @@ export class DatabaseService {
     const blocks: string[] = [];
     let dbName: string | null = null;
     let step = "manifest";
+    if (!isDatabaseAddress(dbAddress)) {
+      return {
+        held: false,
+        blocks,
+        dbName,
+        failure: { step: "address", error: "not the address of a database" },
+      };
+    }
     const refusal = this.syncRefusal(dbAddress, false);
     if (refusal != null && !(await this.holdsOnDisk(dbAddress))) {
       return { held: false, blocks, dbName, failure: { step: "admission", error: refusal } };
@@ -744,6 +776,8 @@ export class DatabaseService {
       }
 
       let accessController: unknown = manifest?.accessController;
+      const refused = this.manifestRefusal(manifest);
+      if (refused != null) throw new Error(refused);
       const controllerDb = this.normalizeOrbitdbAccessAddress(
         typeof accessController === "string" ? accessController : null,
       );
@@ -752,6 +786,8 @@ export class DatabaseService {
         const controllerManifest = await fetchBlock(
           parseAddress(controllerDb).hash,
         );
+        const controllerRefused = this.manifestRefusal(controllerManifest);
+        if (controllerRefused != null) throw new Error(controllerRefused);
         accessController = controllerManifest?.accessController;
       }
 
@@ -822,19 +858,22 @@ export class DatabaseService {
 
   /**
    * Whether the relay has a copy of this database: it is open here, this
-   * process has the proof of a sync, or the inventory has a record of it (the
-   * relay has worked for it).
+   * process has the proof of a sync, or the inventory has a record of one.
    *
    * Unlike {@link DatabaseService.holdsOnDisk}, a manifest alone does not
    * count. The fast lane fetches it within moments of the announcement, and
    * what else the database needs to be opened may be with nobody any more.
+   * Nor does a sync that opened the database and counted no entry in it: the
+   * relay then has nothing of it to give or to keep current. A proof or a
+   * record without a count (an update came, and the entries were not
+   * counted) is a copy.
    */
   hasCopy(dbAddress: string): boolean {
-    return (
-      this.pinnedOpenDatabases.has(dbAddress) ||
-      this.pinnedDatabasesByAddress.has(dbAddress) ||
-      this.inventory?.getDatabase(dbAddress) != null
-    );
+    if (this.pinnedOpenDatabases.has(dbAddress)) return true;
+    const proof = this.pinnedDatabasesByAddress.get(dbAddress);
+    if (proof != null && proof.entryCount !== 0) return true;
+    const record = this.inventory?.getDatabase(dbAddress);
+    return record != null && record.entryCount !== 0;
   }
 
   /**
@@ -848,7 +887,7 @@ export class DatabaseService {
    * so that the peer gets it, one not held is left alone.
    */
   async holdsOnDisk(dbAddress: string): Promise<boolean> {
-    if (!dbAddress?.startsWith(ORBITDB_PREFIX)) return false;
+    if (!isDatabaseAddress(dbAddress)) return false;
     if (this.removedDatabases.has(dbAddress)) return false;
     if (
       this.pinnedOpenDatabases.has(dbAddress) ||
@@ -1291,7 +1330,7 @@ export class DatabaseService {
    * database, so a removal that stopped half-way can be run again.
    */
   async hasLocalManifest(dbAddress: string): Promise<boolean> {
-    if (!dbAddress?.startsWith(ORBITDB_PREFIX) || this.localBlockstore == null) {
+    if (!isDatabaseAddress(dbAddress) || this.localBlockstore == null) {
       return false;
     }
     try {
@@ -1321,6 +1360,7 @@ export class DatabaseService {
   async readLocalManifest(
     dbAddress: string,
   ): Promise<{ name?: unknown; type?: unknown; accessController?: unknown } | null> {
+    if (!isDatabaseAddress(dbAddress)) return null;
     try {
       const cid = CID.parse(parseAddress(dbAddress).hash, base58btc);
       const bytes = await this.readLocalBlock(cid);
@@ -1647,12 +1687,11 @@ export class DatabaseService {
     const shouldKeepExistingPositiveProof =
       (existingPinned?.entryCount ?? 0) > 0 &&
       (snapshot.entryCount == null || snapshot.entryCount === 0);
-    // `origin` is first-write-wins, so an explicit caller that recorded the
-    // database before its first sync (POST /pinning/sync) keeps its own
-    // origin; everything that reaches a proof without one got here through
-    // passive pubsub discovery.
+    // `origin` is first-write-wins. A proof reached while an explicit request
+    // syncs the database (POST /pinning/sync) is attributed to the request;
+    // everything else got here through passive pubsub discovery.
     this.inventory?.recordDatabase(dbAddress, {
-      origin: "pubsub",
+      origin: this.requestedSyncs.has(dbAddress) ? "pinning-sync" : "pubsub",
       entryCount: snapshot.entryCount,
     });
     this.pinnedDatabasesByAddress.set(
@@ -2249,6 +2288,12 @@ export class DatabaseService {
         return { databases: [], total: 0 };
       },
       syncDatabase: async (dbAddress: string) => {
+        if (!isDatabaseAddress(dbAddress)) {
+          return {
+            ok: false,
+            error: "Not the address of an OrbitDB database",
+          };
+        }
         const refused = this.syncRefusal(dbAddress);
         if (refused != null) {
           return {
@@ -2260,9 +2305,15 @@ export class DatabaseService {
                 : "This database was removed by the relay operator",
           };
         }
-        // Recorded before the sync runs, so this address is attributed to the
-        // request rather than to the pubsub traffic the sync then produces.
-        this.inventory?.recordDatabase(dbAddress, { origin: "pinning-sync" });
+        // Noted, not recorded: the inventory gets its record when a sync has
+        // a proof ({@link DatabaseService.recordSyncProof}), attributed to
+        // this request rather than to the pubsub traffic the sync produces.
+        // A record written before the sync said the relay had a database it
+        // may never get.
+        this.requestedSyncs.set(
+          dbAddress,
+          (this.requestedSyncs.get(dbAddress) ?? 0) + 1,
+        );
         try {
           let r = await this.syncAllOrbitDBRecordsWithResult(dbAddress, {
             requireFresh: true,
@@ -2295,12 +2346,31 @@ export class DatabaseService {
           };
         } catch (e: any) {
           return { ok: false, error: e?.message || String(e) };
+        } finally {
+          const requests = (this.requestedSyncs.get(dbAddress) ?? 1) - 1;
+          if (requests > 0) this.requestedSyncs.set(dbAddress, requests);
+          else this.requestedSyncs.delete(dbAddress);
         }
       },
-      hasEntry: (dbAddress: string, entryHash: string) =>
-        this.hasLocalOrbitDBEntry(dbAddress, entryHash),
-      streamPinnedCid: (cidStr: string, pathWithin?: string) =>
-        this.streamPinnedIpfsContent(cidStr, pathWithin),
+      hasEntry: async (dbAddress: string, entryHash: string) => {
+        if (!isDatabaseAddress(dbAddress)) {
+          return {
+            ok: false,
+            hasEntry: null,
+            error: "Not the address of an OrbitDB database",
+          };
+        }
+        if (!isCidText(entryHash)) {
+          return { ok: false, hasEntry: null, error: "Not the hash of an entry" };
+        }
+        return this.hasLocalOrbitDBEntry(dbAddress, entryHash);
+      },
+      streamPinnedCid: async (cidStr: string, pathWithin?: string) => {
+        if (!isCidText(cidStr)) {
+          return { ok: false, status: 400, error: "Invalid CID" };
+        }
+        return this.streamPinnedIpfsContent(cidStr, pathWithin);
+      },
     };
   }
 
@@ -2581,6 +2651,11 @@ export class DatabaseService {
       lastRecord: null,
       snapshotSource: "not-synced",
     };
+    // Nothing is remembered, fetched or opened for a string that is no
+    // database's address.
+    if (!isDatabaseAddress(dbAddress)) {
+      return { ...empty, snapshotSource: "refused: not a database address" };
+    }
     if (this.isShuttingDown) return empty;
     const existing = this.syncInFlight.get(dbAddress);
     if (existing) {
@@ -3016,7 +3091,9 @@ export class DatabaseService {
     const maxDepth = 4;
     const byCid = new Map<string, Set<string>>();
     const add = (raw: unknown, source: string) => {
-      if (typeof raw !== "string" || raw.length === 0) return;
+      // A record is written by whoever may write to the database; only a
+      // text short enough to be a CID is parsed as one later.
+      if (!isCidText(raw)) return;
       if (!byCid.has(raw)) byCid.set(raw, new Set());
       byCid.get(raw)!.add(source);
     };
@@ -3664,10 +3741,40 @@ export class DatabaseService {
    */
   private normalizeOrbitdbAccessAddress(address: string | null): string | null {
     if (!address || typeof address !== "string") return null;
-    if (address.startsWith(DEFERRED_ACL_PREFIX)) {
-      return `${ORBITDB_PREFIX}${address.slice(DEFERRED_ACL_PREFIX.length)}`;
+    if (address.length > MAX_ACCESS_CONTROLLER_ADDRESS_LENGTH) return null;
+    const normalized = address.startsWith(DEFERRED_ACL_PREFIX)
+      ? `${ORBITDB_PREFIX}${address.slice(DEFERRED_ACL_PREFIX.length)}`
+      : address;
+    // Only a database's address: anything else would be opened by name.
+    return isDatabaseAddress(normalized) ? normalized : null;
+  }
+
+  /**
+   * Why the relay does not work with a database that has this manifest, or
+   * null when it does.
+   *
+   * OrbitDB reads the access controller's address out of the manifest and
+   * acts on it inside `open()`: an `/orbitdb/` one is opened, and a string
+   * that is no address would be opened as the name of a new database; any
+   * other is parsed for a CID, which takes long for a long string. So the
+   * manifest is looked at before OrbitDB sees it
+   * ({@link DatabaseService.assertOpenable}) and before the fast lane follows
+   * it. A manifest without an address is left to OrbitDB, which fails on it.
+   */
+  private manifestRefusal(manifest: any): string | null {
+    const accessController = manifest?.accessController;
+    if (typeof accessController !== "string") return null;
+    if (accessController.length > MAX_ACCESS_CONTROLLER_ADDRESS_LENGTH) {
+      return "the address of its access controller is too long";
     }
-    return address.startsWith(ORBITDB_PREFIX) ? address : null;
+    if (
+      (accessController.startsWith(ORBITDB_PREFIX) ||
+        accessController.startsWith(DEFERRED_ACL_PREFIX)) &&
+      this.normalizeOrbitdbAccessAddress(accessController) == null
+    ) {
+      return "its access controller names no database";
+    }
+    return null;
   }
 
   /**
@@ -3680,8 +3787,15 @@ export class DatabaseService {
    */
   private accessControllerBlockHash(address: unknown): string | null {
     if (typeof address !== "string") return null;
-    if (this.normalizeOrbitdbAccessAddress(address) != null) return null;
-    return /^\/[^/]+\/([^/]+)$/.exec(address)?.[1] ?? null;
+    if (address.length > MAX_ACCESS_CONTROLLER_ADDRESS_LENGTH) return null;
+    if (
+      address.startsWith(ORBITDB_PREFIX) ||
+      address.startsWith(DEFERRED_ACL_PREFIX)
+    ) {
+      return null;
+    }
+    const hash = /^\/[^/]+\/([^/]+)$/.exec(address)?.[1];
+    return isCidText(hash) ? hash : null;
   }
 
   /**
@@ -3694,12 +3808,7 @@ export class DatabaseService {
   private rememberKnownDatabaseAddress(
     dbAddress: string | null | undefined,
   ): void {
-    if (
-      typeof dbAddress !== "string" ||
-      !dbAddress.startsWith(ORBITDB_PREFIX)
-    ) {
-      return;
-    }
+    if (!isDatabaseAddress(dbAddress)) return;
 
     this.knownDatabasesByAddress.add(dbAddress);
   }
@@ -3756,7 +3865,7 @@ export class DatabaseService {
     )
       return null;
     const dbAddress = protocol.slice(ORBITDB_HEADS_PREFIX.length);
-    return dbAddress.startsWith(ORBITDB_PREFIX) ? dbAddress : null;
+    return isDatabaseAddress(dbAddress) ? dbAddress : null;
   }
 
   /**
@@ -3884,6 +3993,7 @@ export class DatabaseService {
     dbAddress: string,
     options?: { quiet?: boolean },
   ): Promise<any | null> {
+    if (!isDatabaseAddress(dbAddress)) return null;
     try {
       const orbitAddress = parseAddress(dbAddress);
       const cid = CID.parse(orbitAddress.hash, base58btc);
@@ -4256,7 +4366,11 @@ export class DatabaseService {
 
   /** Ask OrbitDB to open a database; the body of {@link DatabaseService.openDatabase}. */
   private async openDatabaseNow(dbAddress: string): Promise<any> {
-    const openPromise = this.openLevelLockedAgain(dbAddress);
+    // One promise from the start, so that the open is in flight before the
+    // first await.
+    const openPromise = this.assertOpenable(dbAddress).then(() =>
+      this.openLevelLockedAgain(dbAddress),
+    );
     this.openInFlight.set(dbAddress, {
       promise: openPromise,
       startedAt: Date.now(),
@@ -4281,6 +4395,81 @@ export class DatabaseService {
         this.openInFlight.delete(dbAddress);
       }
     }
+  }
+
+  /**
+   * Stop before OrbitDB is handed something the relay must not open: a string
+   * that is no database's address, which OrbitDB would take for the name of a
+   * new database, or a database whose manifest
+   * {@link DatabaseService.manifestRefusal} turns down, or whose
+   * access-controller database's manifest it does (OrbitDB opens that one by
+   * itself inside `open()`).
+   *
+   * Each manifest is read as OrbitDB is about to read it: from the blockstore,
+   * which asks the network when it is not held here, for as long as OrbitDB
+   * asks. An open that fails for want of a manifest therefore fails after the
+   * same wait as before, here instead of inside OrbitDB. An address that was
+   * looked at is remembered; a manifest never changes.
+   */
+  private async assertOpenable(dbAddress: string): Promise<void> {
+    let address: string | null = dbAddress;
+    for (let depth = 0; address != null; depth++) {
+      if (!isDatabaseAddress(address)) {
+        throw new Error(
+          "Not the address of an OrbitDB database; the relay opens no database by name",
+        );
+      }
+      if (depth >= MAX_ACCESS_CONTROLLER_CHAIN) {
+        throw new Error(
+          `The relay does not open ${dbAddress}: too many access-controller databases read one another`,
+        );
+      }
+      let reads: string | null | undefined = this.openableAddresses.get(address);
+      if (reads === undefined) {
+        const manifest: any = await this.readManifestBeforeOpen(address);
+        // A database service without a blockstore has looked at nothing.
+        if (manifest === undefined) return;
+        const refused = this.manifestRefusal(manifest);
+        if (refused != null) {
+          throw new Error(`The relay does not open ${address}: ${refused}`);
+        }
+        reads = this.normalizeOrbitdbAccessAddress(
+          typeof manifest?.accessController === "string"
+            ? manifest.accessController
+            : null,
+        );
+        if (this.openableAddresses.size >= MAX_OPENABLE_ADDRESSES) {
+          this.openableAddresses.clear();
+        }
+        this.openableAddresses.set(address, reads);
+      }
+      address = reads;
+    }
+  }
+
+  /**
+   * A database's manifest for {@link DatabaseService.assertOpenable}.
+   * `undefined` from a database service that has no blockstore to read it
+   * from (OrbitDB then has none either).
+   */
+  private async readManifestBeforeOpen(dbAddress: string): Promise<unknown> {
+    if (typeof this.ipfs?.blockstore?.get !== "function") return undefined;
+    const cid = CID.parse(parseAddress(dbAddress).hash, base58btc);
+    const bytes = await this.withTimeout(
+      collectUint8Array(
+        this.ipfs.blockstore.get(cid, {
+          signal: AbortSignal.timeout(OPEN_MANIFEST_TIMEOUT_MS),
+        }),
+      ),
+      OPEN_MANIFEST_TIMEOUT_MS,
+      `OrbitDB manifest of ${dbAddress}`,
+    );
+    const { value } = await Block.decode({
+      bytes,
+      codec: dagCbor,
+      hasher: sha256,
+    });
+    return value ?? null;
   }
 
   /**

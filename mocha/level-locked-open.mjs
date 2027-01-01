@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 
 import { DatabaseService } from '../dist/services/database.js'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 /**
  * An open of a database whose LevelDB another open of it holds.
@@ -39,7 +40,7 @@ const fakeDatabase = (address) => ({
 describe('an open whose LevelDB another open holds', function () {
   this.timeout(20000)
 
-  const address = '/orbitdb/zdpuLevelLocked'
+  const address = fakeAddress('zdpuLevelLocked')
 
   it('opens it again once the other open has finished, and hands out its database', async () => {
     const service = new DatabaseService()

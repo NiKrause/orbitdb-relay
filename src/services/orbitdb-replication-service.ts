@@ -18,6 +18,8 @@ import {
   getOrbitdbFastLaneRetryMs,
   getOrbitdbSubscribeTimeoutMs,
   getOrbitdbTopicSyncCooldownMs,
+  getOrbitdbTopicSyncHandedBackMax,
+  getOrbitdbTopicLeaveMs,
   getOrbitdbTopicSyncRetries,
   getOrbitdbTopicSyncRetryMs,
   getOrbitdbTopicSyncMaxCooldownMs,
@@ -32,6 +34,7 @@ import {
 } from "../config/held-open-env.js";
 import { chooseDatabasesToClose } from "./unfollowed-databases.js";
 import { trackUnreadableSubscriptions } from "./unreadable-subscriptions.js";
+import { isDatabaseAddress } from "./database-address.js";
 import { StorageInventory } from "./storage-inventory.js";
 import { StorageUsageTracker, storageDirectoriesFor, type DiskUsage } from "./storage-usage.js";
 import {
@@ -241,12 +244,20 @@ function withRelayBitswap(helia: any, blockstore: Blockstore): any {
  * listeners. The relay's own listener is registered on the facade itself
  * and is not among them. Each Sync takes only the events of its own topic,
  * and does not dial a peer it has exchanged with already.
+ *
+ * It also remembers the topics OrbitDB is subscribed to: OrbitDB subscribes
+ * to a database's topic when it opens the database and leaves it when it
+ * closes it, and gossipsub keeps no count of who asked. The relay, which
+ * subscribes to a topic ahead of a sync, must not leave one OrbitDB is on
+ * (`subscribedByOrbitdb`).
  */
 export function withSubscriberExchange(libp2p: Libp2pFacade): {
   libp2p: Libp2pFacade;
   exchangeWithSubscribers: (topic: string) => number;
+  subscribedByOrbitdb: (topic: string) => boolean;
 } {
   const listeners = new Set<any>();
+  const orbitdbTopics = new Set<string>();
   const pubsub = () => libp2p.services.pubsub as any;
   const pubsubView = new Proxy(
     {},
@@ -265,6 +276,19 @@ export function withSubscriberExchange(libp2p: Libp2pFacade): {
           return (type: string, listener: any, options?: any) => {
             if (type === "subscription-change") listeners.delete(listener);
             return real.removeEventListener(type, listener, options);
+          };
+        }
+        // As gossipsub has it: the last call decides, however many asked.
+        if (prop === "subscribe") {
+          return (topic: string, ...rest: unknown[]) => {
+            orbitdbTopics.add(topic);
+            return real.subscribe(topic, ...rest);
+          };
+        }
+        if (prop === "unsubscribe") {
+          return (topic: string, ...rest: unknown[]) => {
+            orbitdbTopics.delete(topic);
+            return real.unsubscribe(topic, ...rest);
           };
         }
         const value = Reflect.get(real, prop);
@@ -306,7 +330,11 @@ export function withSubscriberExchange(libp2p: Libp2pFacade): {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  return { libp2p: view, exchangeWithSubscribers };
+  return {
+    libp2p: view,
+    exchangeWithSubscribers,
+    subscribedByOrbitdb: (topic: string) => orbitdbTopics.has(topic),
+  };
 }
 
 type StreamHandlerRecordLike = {
@@ -528,6 +556,16 @@ export type OrbitdbSyncQueueStats = {
   retryingTopics: number;
   /** Syncs whose slot was reclaimed because they exceeded the timeout. */
   timedOutSyncs: number;
+  /**
+   * Syncs that are still at work without a slot: they timed out, or gave
+   * their slot back when nobody had the database any more. A sync cannot be
+   * stopped, so these run beside the two in `active`.
+   */
+  detached: number;
+  /** Syncs that gave their slot back because nobody had the database any more. */
+  handedBackSyncs: number;
+  /** Topics the relay subscribed to for a sync whose database is not open here yet. */
+  awaitedTopics: number;
 };
 
 type OrbitdbReplicationHandlers = {
@@ -539,10 +577,24 @@ type OrbitdbReplicationHandlers = {
    * is set; does nothing when none is.
    */
   sweepHeldOpen: () => Promise<void>;
+  /**
+   * One look at the topics the relay subscribed to for a sync: leave the
+   * ones whose subscription is of no use any more. Runs on a timer.
+   */
+  leaveUnusedTopics: () => void;
 };
 
 /** How often a running sync looks whether anybody still has its database. */
 const NOBODY_HAS_IT_CHECK_MS = 1000;
+
+/**
+ * How many topics the relay subscribes to ahead of a database it does not
+ * have open yet. The relay sends all its subscriptions to each peer that
+ * connects, in one message, and a peer does not read a message with too many.
+ * Above this a sync runs without the early subscription; OrbitDB subscribes
+ * when it opens the database.
+ */
+const MAX_AWAITED_TOPICS = 512;
 
 /**
  * Wire the relay's pubsub events to OrbitDB topic syncs.
@@ -557,9 +609,16 @@ export function setupOrbitdbReplicationHandlers(
   options: {
     peerRelays?: PeerRelayClassifier | null;
     heldOpen?: HeldOpenLimits | null;
+    /**
+     * Whether OrbitDB is subscribed to a topic
+     * ({@link withSubscriberExchange}). Without it the relay leaves no topic:
+     * it cannot tell whose subscription it would end.
+     */
+    orbitdbSubscribed?: ((topic: string) => boolean) | null;
   } = {},
 ): OrbitdbReplicationHandlers {
   const peerRelays = options.peerRelays ?? null;
+  const orbitdbSubscribed = options.orbitdbSubscribed ?? null;
   const heldOpen = heldOpenLimitsEnabled(options.heldOpen)
     ? options.heldOpen!
     : null;
@@ -593,6 +652,23 @@ export function setupOrbitdbReplicationHandlers(
   const syncMaxCooldownMs = getOrbitdbTopicSyncMaxCooldownMs();
   const syncRetryMs = getOrbitdbTopicSyncRetryMs();
   const syncRetries = getOrbitdbTopicSyncRetries();
+  const syncHandedBackMax = getOrbitdbTopicSyncHandedBackMax();
+  /**
+   * Sync passes at work without a slot. Neither OrbitDB nor Helia takes an
+   * abort signal, so such a pass runs until it ends by itself.
+   *
+   * The pass of a topic that gave its slot back ({@link nobodyHasIt}): one
+   * for each topic, and no more of them than `syncHandedBackMax`. A later
+   * sync of the topic waits for this pass, in a slot again, instead of
+   * beginning another.
+   */
+  const handedBackByTopic = new Map<string, Promise<boolean>>();
+  /**
+   * How many passes of a topic timed out and have not ended. Counted, not
+   * kept: one that never ends would be kept for good.
+   */
+  const timedOutAtWork = new Map<string, number>();
+  let handedBackSyncs = 0;
   /**
    * Topics whose sync failed: how many times it has been run again since, and
    * the timer of the next run. See {@link retryFailedSync}.
@@ -637,7 +713,7 @@ export function setupOrbitdbReplicationHandlers(
    * browser output.
    */
   const fetchManifestChainOnFirstSight = (topic: string) => {
-    if (!topic?.startsWith("/orbitdb/")) return;
+    if (!isDatabaseAddress(topic)) return;
     // Nothing is fetched for a database the relay may not take in now.
     if (databaseService.syncRefusal?.(topic, false) != null) return;
     const now = Date.now();
@@ -697,8 +773,11 @@ export function setupOrbitdbReplicationHandlers(
   };
 
   const ensureOrbitdbTopicSubscribed = async (topic: string) => {
-    if (!topic?.startsWith("/orbitdb/")) return;
+    if (!isDatabaseAddress(topic)) return;
     if (subscribedOrbitdbTopics.has(topic)) return;
+    // As many as the relay awaits a database for: this one is synced without
+    // the early subscription. OrbitDB subscribes when it opens the database.
+    if (subscribedOrbitdbTopics.size >= MAX_AWAITED_TOPICS) return;
 
     try {
       // Defence in depth only. 0.10.7 added this believing it was where topic
@@ -745,7 +824,7 @@ export function setupOrbitdbReplicationHandlers(
 
   /**
    * Whether nobody can give this relay the database any more: it has no copy
-   * of it, and no connected peer is subscribed to its topic (gossipsub drops a
+   * of it, and no connected app is subscribed to its topic (gossipsub drops a
    * peer from a topic's subscribers when it disconnects). OrbitDB asks for the
    * manifest, or for the access controller's block, for 30 s all the same, and
    * the sync holds one of two slots meanwhile: a few visitors who only looked
@@ -755,12 +834,19 @@ export function setupOrbitdbReplicationHandlers(
    * lane has it within moments of the announcement, and it does not open a
    * database whose access controller's block is missing.
    *
-   * Any subscriber counts, another relay too: it may have the database. And
-   * "not known" is not "nobody": a pubsub that cannot name a topic's
+   * Another relay's subscription does not count. A relay subscribes to a
+   * topic when it begins a sync, before it has anything of the database, so
+   * its subscription does not say it has the database: two connected relays
+   * that were each asked for a database nobody serves held each other's slot.
+   * A database the other relay does have is not lost by this. The sync runs
+   * on without its slot ({@link runTopicSyncWithTimeout}), and the next sync
+   * of the topic waits for that same pass.
+   *
+   * "Not known" is not "nobody": a pubsub that cannot name a topic's
    * subscribers, a connected peer whose subscriptions could not be read, or a
    * database service that cannot tell what it has leave the sync alone.
    */
-  const nobodyHasIt = async (topic: string): Promise<boolean> => {
+  const nobodyHasIt = (topic: string): boolean => {
     if (
       typeof pubsub?.getSubscribers !== "function" ||
       typeof databaseService.hasCopy !== "function"
@@ -768,11 +854,126 @@ export function setupOrbitdbReplicationHandlers(
       return false;
     }
     return (
-      (pubsub.getSubscribers(topic) ?? []).length === 0 &&
-      unreadable.peers().length === 0 &&
+      !hasSubscribedApp(topic) &&
+      peersWithUnknownFollows() === 0 &&
       !databaseService.hasCopy(topic)
     );
   };
+
+  /** Whether a pass of this topic's sync is at work without a slot. */
+  const hasDetachedSync = (topic: string): boolean =>
+    handedBackByTopic.has(topic) || timedOutAtWork.has(topic);
+
+  /** What ends a pass that went on without a slot; told only to the log. */
+  const logDetachedEnd = (topic: string, synced: boolean, slot: string): void => {
+    syncLog(
+      "A sync that went on without its slot has ended:",
+      inspect(
+        { topic, synced, slot },
+        { depth: null, colors: false, compact: false },
+      ),
+    );
+  };
+
+  /**
+   * Note a pass that gave its slot back, until it ends or a later sync of
+   * its topic takes it up again ({@link runTopicSyncWithTimeout}).
+   */
+  const noteHandedBack = (topic: string, work: Promise<boolean>): void => {
+    handedBackByTopic.set(topic, work);
+    void work
+      .then(
+        (synced) => synced,
+        () => false,
+      )
+      .then((synced) => {
+        // Taken up again by a later sync, which has the outcome.
+        if (handedBackByTopic.get(topic) !== work) return;
+        handedBackByTopic.delete(topic);
+        if (isShuttingDown) return;
+        logDetachedEnd(topic, synced, "handed back");
+        leaveTopicIfUnused(topic);
+      });
+  };
+
+  /** Count a pass that timed out, until it ends. */
+  const noteTimedOut = (topic: string, work: Promise<boolean>): void => {
+    timedOutAtWork.set(topic, (timedOutAtWork.get(topic) ?? 0) + 1);
+    void work
+      .then(
+        (synced) => synced,
+        () => false,
+      )
+      .then((synced) => {
+        const left = (timedOutAtWork.get(topic) ?? 1) - 1;
+        if (left > 0) timedOutAtWork.set(topic, left);
+        else timedOutAtWork.delete(topic);
+        if (isShuttingDown) return;
+        logDetachedEnd(topic, synced, "timed out");
+        leaveTopicIfUnused(topic);
+      });
+  };
+
+  /**
+   * Leave a topic the relay subscribed to for a sync
+   * ({@link ensureOrbitdbTopicSubscribed}) once the subscription is of no use.
+   *
+   * The relay never left one. Each topic anybody announced stayed in the
+   * relay's subscriptions, which it sends in one message to every peer that
+   * connects, and stayed visible to other relays as a subscriber of a
+   * database the relay might never have had.
+   *
+   *   - A sync of it waits or runs: kept, the sync asked for it.
+   *   - OrbitDB is subscribed, because it has the database open: the relay
+   *     does not leave it, and only drops its note. gossipsub keeps no count
+   *     of who asked, so leaving would end OrbitDB's subscription with the
+   *     relay's; OrbitDB leaves the topic itself when the database is closed.
+   *     Without a way to ask OrbitDB, no topic is left.
+   *   - An app is subscribed, or what a connected peer follows is not known:
+   *     kept. The app's next message on the topic is what syncs a database
+   *     whose sync failed.
+   *   - Otherwise the relay leaves it. Everything from the question to the
+   *     call is synchronous, so OrbitDB cannot subscribe in between.
+   */
+  const leaveTopicIfUnused = (topic: string): void => {
+    if (!subscribedOrbitdbTopics.has(topic) || isShuttingDown) return;
+    if (
+      orbitdbSubscribed == null ||
+      typeof pubsub?.unsubscribe !== "function" ||
+      typeof pubsub?.getSubscribers !== "function"
+    ) {
+      return;
+    }
+    if (queuedOrbitdbSyncTopics.has(topic) || hasDetachedSync(topic)) return;
+    if (orbitdbSubscribed(topic)) {
+      subscribedOrbitdbTopics.delete(topic);
+      return;
+    }
+    if (hasSubscribedApp(topic) || peersWithUnknownFollows() > 0) return;
+    subscribedOrbitdbTopics.delete(topic);
+    try {
+      const left: unknown = pubsub.unsubscribe(topic);
+      if (typeof (left as any)?.catch === "function") {
+        (left as Promise<unknown>).catch(() => {});
+      }
+    } catch (error: any) {
+      syncLog(
+        "Failed to leave an OrbitDB topic:",
+        topic,
+        error?.message || String(error),
+      );
+    }
+  };
+
+  /**
+   * One look at every topic the relay subscribed to for a sync. On a timer:
+   * gossipsub dispatches no event for the topics of a peer that disconnects.
+   */
+  const leaveUnusedTopics = (): void => {
+    for (const topic of [...subscribedOrbitdbTopics]) leaveTopicIfUnused(topic);
+  };
+  const leaveTimer = setInterval(leaveUnusedTopics, getOrbitdbTopicLeaveMs());
+  leaveTimer.unref?.();
 
   /**
    * Run one topic's sync, but stop *waiting* on it after `syncTimeoutMs`, or
@@ -787,6 +988,17 @@ export function setupOrbitdbReplicationHandlers(
    * handler calls the database service directly and never touches this queue,
    * so from the outside the node looked healthy.
    *
+   * A slot handed back is one more sync at work, so only so many passes run
+   * on that way at once (`RELAY_ORBITDB_SYNC_HANDED_BACK_MAX`, 8). Above that
+   * a sync keeps its slot until it ends or times out, as before slots were
+   * handed back: whoever subscribes, waits for the sync to begin and leaves
+   * cannot start more syncs than that beside the two slots.
+   *
+   * A pass that was handed back and is still at work is not begun a second
+   * time. The next sync of its topic waits for that pass, in a slot again,
+   * and gets what it ends with: joining it through the database service
+   * would answer "completed" after a short wait, whatever became of it.
+   *
    * @returns `completed` when the sync finished inside the timeout, `failed`
    * when it finished and the database service reported the pass failed
    * (`syncAllOrbitDBRecords` answered false; it logs the error and does not
@@ -796,14 +1008,18 @@ export function setupOrbitdbReplicationHandlers(
   const runTopicSyncWithTimeout = async (
     topic: string,
   ): Promise<"completed" | "failed" | "timed-out" | "abandoned"> => {
-    const work = (async () => {
-      await ensureOrbitdbTopicSubscribed(topic);
-      const synced = await databaseService.syncAllOrbitDBRecords(topic);
-      if (announceAfterSync.delete(topic)) {
-        await databaseService.announceHeads(topic);
-      }
-      return (synced as unknown) !== false;
-    })();
+    const earlier = handedBackByTopic.get(topic);
+    handedBackByTopic.delete(topic);
+    const work =
+      earlier ??
+      (async () => {
+        await ensureOrbitdbTopicSubscribed(topic);
+        const synced = await databaseService.syncAllOrbitDBRecords(topic);
+        if (announceAfterSync.delete(topic)) {
+          await databaseService.announceHeads(topic);
+        }
+        return (synced as unknown) !== false;
+      })();
     // The detached run outlives the race on timeout; keep its rejection handled.
     work.catch(() => {});
 
@@ -815,14 +1031,21 @@ export function setupOrbitdbReplicationHandlers(
     // Looked at on a timer: gossipsub dispatches no event for the topics of a
     // peer that disconnects.
     let watch: ReturnType<typeof setInterval> | undefined;
+    let handedBack = false;
     const abandoned = new Promise<"abandoned">((resolve) => {
       watch = setInterval(() => {
-        void nobodyHasIt(topic).then(
-          (gone) => {
-            if (gone) resolve("abandoned");
-          },
-          () => {},
-        );
+        if (handedBack || handedBackByTopic.size >= syncHandedBackMax) return;
+        let gone = false;
+        try {
+          gone = nobodyHasIt(topic);
+        } catch {
+          // Not known, so not nobody.
+        }
+        if (!gone) return;
+        // Counted here, before another sync's watch looks at the count.
+        handedBack = true;
+        noteHandedBack(topic, work);
+        resolve("abandoned");
       }, NOBODY_HAS_IT_CHECK_MS);
       watch.unref?.();
     });
@@ -834,6 +1057,7 @@ export function setupOrbitdbReplicationHandlers(
         abandoned,
       ]);
       if (outcome === "abandoned") {
+        handedBackSyncs++;
         syncLog(
           "Nobody connected has the database any more, releasing its slot:",
           topic,
@@ -843,6 +1067,7 @@ export function setupOrbitdbReplicationHandlers(
       if (outcome !== "timed-out") return outcome;
 
       timedOutSyncs++;
+      noteTimedOut(topic, work);
       syncLog(
         "Queued OrbitDB topic sync timed out, releasing its slot:",
         inspect(
@@ -1029,7 +1254,7 @@ export function setupOrbitdbReplicationHandlers(
   };
 
   const scheduleOrbitdbTopicSync = (topic: string, announceHeads = false) => {
-    if (!topic?.startsWith("/orbitdb/")) return;
+    if (!isDatabaseAddress(topic)) return;
     if (databaseService.syncRefusal?.(topic, false) === "database-removed") return;
     // A database closed for want of a follower is opened from disk, as after
     // a restart, and its heads are published once it is: its follower
@@ -1074,7 +1299,7 @@ export function setupOrbitdbReplicationHandlers(
         activeSyncStartedAt.set(topic, Date.now());
         try {
           // Whoever announced it may have left while the sync waited its turn.
-          const outcome = (await nobodyHasIt(topic))
+          const outcome = nobodyHasIt(topic)
             ? "passed-over"
             : await runTopicSyncWithTimeout(topic);
           if (outcome === "passed-over" || outcome === "abandoned") {
@@ -1113,6 +1338,7 @@ export function setupOrbitdbReplicationHandlers(
           if (announceAfterSync.delete(topic) && !isShuttingDown) {
             void databaseService.announceHeads(topic).catch(() => {});
           }
+          leaveTopicIfUnused(topic);
         }
       })
       .catch((error: any) => {
@@ -1159,27 +1385,26 @@ export function setupOrbitdbReplicationHandlers(
   const pubsubMessageHandler = (event: any) => {
     if (isShuttingDown) return;
     const msg = event.detail;
-    if (typeof msg.topic === "string" && msg.topic.startsWith("/orbitdb/")) {
-      const dbName = databaseService.getCachedDbName(msg.topic);
-      syncLog(
-        "Received pubsub message:",
-        inspect(dbName ? { topic: msg.topic, dbName } : { topic: msg.topic }, {
-          depth: null,
-          colors: false,
-          compact: false,
-        }),
-      );
+    // Only the address of a database is a topic the relay acts on: nothing is
+    // logged, remembered, fetched or queued for any other string.
+    if (!isDatabaseAddress(msg?.topic)) return;
+    const dbName = databaseService.getCachedDbName(msg.topic);
+    syncLog(
+      "Received pubsub message:",
+      inspect(dbName ? { topic: msg.topic, dbName } : { topic: msg.topic }, {
+        depth: null,
+        colors: false,
+        compact: false,
+      }),
+    );
+    // Kept for a close that would otherwise drop it with Sync's queue.
+    if (heldOpen != null) databaseService.noteTopicMessage(msg.topic, msg.data);
+    if (peerRelays?.isKnownPeerRelay(msg.from) === true) {
+      servePeerRelayTopic(msg.topic);
+      return;
     }
-    if (msg.topic?.startsWith("/orbitdb/")) {
-      // Kept for a close that would otherwise drop it with Sync's queue.
-      if (heldOpen != null) databaseService.noteTopicMessage(msg.topic, msg.data);
-      if (peerRelays?.isKnownPeerRelay(msg.from) === true) {
-        servePeerRelayTopic(msg.topic);
-        return;
-      }
-      fetchManifestChainOnFirstSight(msg.topic);
-      scheduleOrbitdbTopicSync(msg.topic);
-    }
+    fetchManifestChainOnFirstSight(msg.topic);
+    scheduleOrbitdbTopicSync(msg.topic);
   };
 
   const handleSubscriptions = (
@@ -1375,8 +1600,9 @@ export function setupOrbitdbReplicationHandlers(
 
   const subscriptionChangeHandler = (event: any) => {
     if (isShuttingDown) return;
+    // Only the address of a database is a topic the relay acts on.
     const subscriptions = (event.detail?.subscriptions ?? []).filter(
-      (subscription: any) => subscription?.topic?.startsWith("/orbitdb/"),
+      (subscription: any) => isDatabaseAddress(subscription?.topic),
     );
     if (subscriptions.length === 0) return;
     const peerId = event.detail?.peerId;
@@ -1421,6 +1647,11 @@ export function setupOrbitdbReplicationHandlers(
       cooldownTopics,
       retryingTopics,
       timedOutSyncs,
+      detached:
+        handedBackByTopic.size +
+        [...timedOutAtWork.values()].reduce((sum, count) => sum + count, 0),
+      handedBackSyncs,
+      awaitedTopics: subscribedOrbitdbTopics.size,
     };
   };
 
@@ -1430,9 +1661,13 @@ export function setupOrbitdbReplicationHandlers(
   return {
     getQueueStats,
     sweepHeldOpen,
+    leaveUnusedTopics,
     cleanup: async () => {
       isShuttingDown = true;
       for (const topic of [...failedSyncRetries.keys()]) forgetFailedSync(topic);
+      clearInterval(leaveTimer);
+      handedBackByTopic.clear();
+      timedOutAtWork.clear();
       if (sweepTimer !== undefined) clearInterval(sweepTimer);
       if (sweepSoon !== undefined) clearTimeout(sweepSoon);
       pubsub.removeEventListener("message", pubsubMessageHandler);
@@ -1659,6 +1894,7 @@ class OrbitdbReplicationService implements OrbitdbReplicationServiceApi {
         databaseService,
         {
           peerRelays: this.findPeerRelayService(),
+          orbitdbSubscribed: orbitdbLibp2p.subscribedByOrbitdb,
           heldOpen: {
             ...heldOpenLimitsFromEnv(),
             ...checkHeldOpenOption(definedOnly(this.init.heldOpen)),

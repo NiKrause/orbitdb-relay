@@ -2,9 +2,37 @@
 
 ## Unreleased
 
+### Hardened: the relay acts only on what is a database's address
+- A pubsub topic, the `dbAddress` and `entryHash` of a request, the access controller a manifest names and a reference to media in a record are chosen by others. The relay took a topic for a database when it began with `/orbitdb/`. It now acts only on `/orbitdb/<hash>` with nothing after it, in base58 and of the usual length, that OrbitDB takes for an address (`isDatabaseAddress` in `src/services/database-address.ts`), and parses a CID only out of a text short enough to be one. For anything else nothing is logged, remembered, fetched, subscribed to, queued or opened.
+- Before a database is opened, the relay reads its manifest and looks at the access controller it names, and at the manifest of an access-controller database as well, at most four deep (`assertOpenable`). A database whose manifest names something the relay would not open is not opened, and the fast lane does not follow it. An open that fails for want of a manifest fails after the same 30 s as before.
+- `POST /pinning/sync` and `POST /pinning/has-entry` answer `400 invalid_address` for a `dbAddress` that is none, `has-entry` answers `400 invalid_entry_hash` for a hash too long to be one, and `GET /ipfs/<cid>` answers `400 invalid_cid` for a text too long to be a CID, each before the relay does anything with it. A client that sent `/orbitdb/<hash>` sees no change.
+- Tests: `mocha/database-address.mjs`, `mocha/orbitdb-sync-queue.mjs` ("a topic that is not the address of a database"), `mocha/pinning-http.mjs`, `mocha/peer-relays.mjs` (a name longer than a host name). Tests that made up an address as `/orbitdb/some-name` now make one up with `fakeAddress()` (`mocha/lib/fake-address.mjs`).
+
+### Fixed: two connected relays held each other's sync slots
+- A relay subscribes to a topic as it begins a sync, before it has anything of the database. The rule of 0.12.9 took any subscriber for somebody who may have the database, another relay too. Two connected relays that were each asked for a database nobody serves therefore kept their slots for the 30 s OrbitDB asks, as before 0.12.9. A known peer relay's subscription no longer counts, nor does a peer relay whose subscriptions could not be read. An app's still does, and so does a peer not yet known to be a relay.
+- For a topic only another relay is subscribed to, the relay opens a database it has a copy of, as before, and takes no slot for one of which it has the manifest alone.
+- A copy is a sync that found entries. A database that was opened and found empty is none, and `POST /pinning/sync` leaves a record in the inventory when a sync has a proof, no longer before it begins: such a record said the relay had a database that nobody might ever give it. A record keeps the origin `pinning-sync` when the request brought the database in.
+- Tests: `mocha/orbitdb-sync-queue.mjs` ("gives its slot back when only another relay is subscribed to it", "takes no slot for another relay when it has the manifest alone"), `mocha/database-address.mjs` ("a copy of a database", "a sync somebody asks the relay for").
+
+### Fixed: a slot given back was one more sync at work, without a bound
+- A sync cannot be stopped, so one that gives its slot back runs on until OrbitDB stops asking. Nothing bounded how many did. At most 8 run on that way now (`RELAY_ORBITDB_SYNC_HANDED_BACK_MAX`; `0`: no slot is given back). Above that a sync keeps its slot until it ends or times out, as before 0.12.9.
+- The next sync of a topic whose earlier pass gave its slot back and is still at work waits for that pass, in a slot again, and gets what it ends with. Until now it joined the pass through the database service and counted as completed after 5 s, whatever became of the pass, so a failure was not run again.
+- `/pinning/stats` → `syncQueue` has `detached` (syncs at work without a slot), `handedBackSyncs` and `awaitedTopics`.
+- Tests: `mocha/orbitdb-sync-queue.mjs` ("gives back only so many slots at a time", "is waited for again, not begun again, when it is announced again", "is run again when the pass it waited for again fails").
+
+### Fixed: the relay never left a topic
+- The relay subscribes to a topic ahead of a sync, so that an app sends its heads before the database is open here. It never left one. Every topic anybody announced stayed among its subscriptions, which go to each peer that connects in one message, and stayed visible to other relays.
+- It now leaves a topic when no sync of it waits or runs, no app is subscribed to it, and OrbitDB is not subscribed to it. gossipsub tells of no topic when a peer disconnects, so the relay looks every 30 s (`RELAY_ORBITDB_TOPIC_LEAVE_MS`) and at the end of each sync. It subscribes ahead of at most 512 databases; above that a sync runs without the early subscription, and OrbitDB subscribes when it opens the database.
+- gossipsub keeps no count of who asked for a topic, and OrbitDB subscribes when it opens a database. The relay therefore asks the pubsub OrbitDB is given whether OrbitDB is on a topic (`withSubscriberExchange` → `subscribedByOrbitdb`) and never leaves one it is on. An app that calls `setupOrbitdbReplicationHandlers` itself passes that as `orbitdbSubscribed`; without it no topic is left, as before.
+- Nothing is left while a peer is connected whose subscriptions could not be read. The watch for those is installed with gossipsub in every relay now, not only when databases are closed for want of a follower (`src/config/libp2p.ts`).
+- Tests: `mocha/orbitdb-sync-queue.mjs` ("a topic the relay subscribed to ahead of a sync"), `mocha/abandoned-sync-slot.mjs` (a running relay leaves a visitor's topics and stays on the one of a database it holds open), `mocha/heads-exchange-on-open.mjs`, `mocha/peer-relays.mjs`.
+
+### Tests: one that did not test its guard
+- "is not given up by a database service that cannot tell what it has" (`mocha/orbitdb-sync-queue.mjs`) passed without the guard it names. It now begins with nobody subscribed, which is where the guard decides.
+
 ### Fixed: the rule for databases nobody has any more also holds for an app's own access controllers
 - 0.12.9 lets the relay pass over a database it does not have and nobody connected follows. That now covers databases with an access controller of their own (`/<type>/<cid>`, as deContact's address books have) as well. They are opened with their manifest and the block with the controller's rules, so the manifest alone no longer counts as having the database.
-- What counts is a copy: the database is open, was synced before, or is in the relay's inventory (`DatabaseService.hasCopy()`). Without one, and with nobody connected who follows it, a database is passed over, or gives its place back within about a second. As before, that is no setback, and nothing is passed over when the relay cannot tell.
+- What counts is a copy: the database is open, or a sync found entries in it (`DatabaseService.hasCopy()`; see the entries above for what changed after this one was written). Without one, and with no app connected that follows it, a database is passed over, or gives its place back within about a second. As before, that is no setback, and nothing is passed over when the relay cannot tell.
 - The fast lane fetches the rules of such a controller together with the manifest. Until now it did so only for OrbitDB's own controllers, and logged `no /ipfs/ access controller to fetch` for the others. A peer can therefore open such a new database from the relay before its first sync, as it could the others.
 - Tests: `mocha/abandoned-sync-slot.mjs` (with a running relay), `mocha/orbitdb-sync-queue.mjs` and `mocha/manifest-fast-lane.mjs`.
 

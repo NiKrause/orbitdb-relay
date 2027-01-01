@@ -7,6 +7,7 @@ import { RELAY_VERSION } from '../version.js'
 import { summariseRelayIdentifyPayload } from '../services/identify-payload.js'
 import { type ClientLimiter, clientIp, createClientLimiter, httpLimitsFromEnv } from '../services/client-limits.js'
 import { redactLastRecord } from '../config/pinning-exposure-env.js'
+import { isCidText, isDatabaseAddress } from '../services/database-address.js'
 import {
   DEFAULT_HTTP_HOST,
   type HttpRouteSwitches,
@@ -75,6 +76,7 @@ export type JsonErrorCode =
   | 'invalid_json'
   | 'missing_db_address'
   | 'missing_entry_hash'
+  | 'invalid_entry_hash'
   | 'not_implemented'
   | 'database_not_found'
   | 'sync_failed'
@@ -240,6 +242,10 @@ function parseIpfsRequest(req: Pick<http.IncomingMessage, 'method' | 'url'>): Pa
   }
   if (parts.length === 0) {
     return { handled: true, ok: false, status: 400, code: 'bad_request', error: 'Missing CID' }
+  }
+  // Bounded before anything parses it: a longer text is no CID.
+  if (!isCidText(parts[0])) {
+    return { handled: true, ok: false, status: 400, code: 'invalid_cid', error: 'Invalid CID' }
   }
   return {
     handled: true,
@@ -585,6 +591,10 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
           sendError(res, 400, 'missing_db_address', 'Missing or invalid dbAddress')
           return
         }
+        if (!isDatabaseAddress(dbAddress)) {
+          sendError(res, 400, 'invalid_address', 'dbAddress is not the address of an OrbitDB database')
+          return
+        }
         // The sync itself takes no abort signal, so it keeps running after we
         // stop waiting; the handler coalesces a later request onto it.
         const result = await withSyncTimeout(pinning.syncDatabase(dbAddress))
@@ -654,11 +664,19 @@ export function createPinningHttpRequestHandler(options: PinningHttpRequestHandl
           sendError(res, 400, 'missing_db_address', 'Missing or invalid dbAddress')
           return
         }
+        if (!isDatabaseAddress(dbAddress)) {
+          sendError(res, 400, 'invalid_address', 'dbAddress is not the address of an OrbitDB database')
+          return
+        }
         const entryHash =
           (typeof body?.entryHash === 'string' ? body.entryHash.trim() : '') ||
           firstSearchParam(req.url, ['entryHash', 'hash'])
         if (!entryHash) {
           sendError(res, 400, 'missing_entry_hash', 'Missing or invalid entryHash')
+          return
+        }
+        if (!isCidText(entryHash)) {
+          sendError(res, 400, 'invalid_entry_hash', 'entryHash is not the hash of an entry')
           return
         }
         // A relay built before this route exists still satisfies the handler

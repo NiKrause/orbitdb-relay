@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 
 import { trackUnreadableSubscriptions } from '../dist/services/unreadable-subscriptions.js'
+import { fakeAddress } from './lib/fake-address.mjs'
 
 /**
  * Regression cover for the jam that stopped `either-thing-fatal-true.2n6.me`
@@ -40,11 +41,11 @@ class FakePubsub extends EventTarget {
     )
   }
 
-  announce(topic) {
+  announce(topic, peerId = '12D3KooWFakeRemotePeer') {
     this.dispatchEvent(
       new CustomEvent('subscription-change', {
         detail: {
-          peerId: '12D3KooWFakeRemotePeer',
+          peerId,
           subscriptions: [{ topic, subscribe: true }],
         },
       }),
@@ -73,6 +74,18 @@ class SubscribersPubsub extends FakePubsub {
   }
 }
 
+/** A pubsub the relay can leave a topic of, as gossipsub's. */
+class LeavablePubsub extends SubscribersPubsub {
+  constructor() {
+    super()
+    this.left = []
+  }
+
+  unsubscribe(topic) {
+    this.left.push(topic)
+  }
+}
+
 function createFakeDatabaseService() {
   const state = {
     hangingTopics: new Set(),
@@ -81,6 +94,11 @@ function createFakeDatabaseService() {
     prefetchedTopics: [],
     hangingPrefetches: new Set(),
     heldOpen: new Set(),
+    rememberedPeers: [],
+    fetchedChains: [],
+    releases: new Map(),
+    /** End a hanging sync: as synced, or with `false` as failed. */
+    release: (topic, result) => state.releases.get(topic)?.(result),
   }
 
   return {
@@ -93,14 +111,21 @@ function createFakeDatabaseService() {
       }
     },
     getCachedDbName: () => undefined,
-    rememberDatabasePeer: () => {},
+    rememberDatabasePeer: (topic) => {
+      state.rememberedPeers.push(topic)
+    },
     isHeldOpen: (topic) => state.heldOpen.has(topic),
-    fetchManifestChain: async () => ({ held: true, blocks: [], dbName: null }),
+    fetchManifestChain: async (topic) => {
+      state.fetchedChains.push(topic)
+      return { held: true, blocks: [], dbName: null }
+    },
     syncAllOrbitDBRecords: async (topic) => {
       state.syncStarts.push(topic)
       if (state.hangingTopics.has(topic)) {
-        // No abort path — exactly like the real OrbitDB/Helia call.
-        await new Promise(() => {})
+        // No abort path — exactly like the real OrbitDB/Helia call. Only the
+        // test ends one, with `state.release`.
+        const result = await new Promise((resolve) => state.releases.set(topic, resolve))
+        if (result === false) return false
       }
       state.syncedTopics.push(topic)
     },
@@ -117,11 +142,11 @@ async function waitFor(predicate, timeoutMs, label) {
 }
 
 const HANGING = [
-  '/orbitdb/zdpuHangingSettingsDbOne',
-  '/orbitdb/zdpuHangingSettingsDbTwo',
-  '/orbitdb/zdpuHangingSettingsDbThree',
+  fakeAddress('zdpuHangingSettingsDbOne'),
+  fakeAddress('zdpuHangingSettingsDbTwo'),
+  fakeAddress('zdpuHangingSettingsDbThree'),
 ]
-const HEALTHY = '/orbitdb/zdpuHealthyPostsDb'
+const HEALTHY = fakeAddress('zdpuHealthyPostsDb')
 
 describe('orbitdb topic sync queue', function () {
   this.timeout(30000)
@@ -371,7 +396,7 @@ describe('orbitdb topic sync queue', function () {
     process.env.RELAY_ORBITDB_SYNC_COOLDOWN_MS = '5000'
     process.env.RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS = '5000'
 
-    const OPEN = '/orbitdb/zdpuHeldOpenTodoList'
+    const OPEN = fakeAddress('zdpuHeldOpenTodoList')
     const pubsub = new FakePubsub()
     const databaseService = createFakeDatabaseService()
     databaseService.state.heldOpen.add(OPEN)
@@ -446,7 +471,7 @@ describe('orbitdb topic sync queue', function () {
 describe('a failed topic sync tried again', function () {
   this.timeout(30000)
 
-  const TOPIC = '/orbitdb/zdpuPrivateProjectWhoseControllerBlockWasLate'
+  const TOPIC = fakeAddress('zdpuPrivateProjectWhoseControllerBlockWasLate')
   const APP = '12D3KooWFakeAppStillSubscribed'
   const RELAY = '12D3KooWFakePeerRelay'
 
@@ -646,10 +671,15 @@ describe('a database nobody connected has any more', function () {
   // Two visitors' databases took
   // both slots that long, and every other one waited. The syncs here end only
   // with the test, so a slot is free early only when it was given back.
-  const GONE = ['One', 'Two', 'Three', 'Four'].map((name) => `/orbitdb/zdpuWolkenfabrikGone${name}`)
-  const NEW = '/orbitdb/zdpuWolkenfabrikNewBook'
+  const GONE = ['One', 'Two', 'Three', 'Four'].map((name) => fakeAddress(`zdpuWolkenfabrikGone${name}`))
+  const NEW = fakeAddress('zdpuWolkenfabrikNewBook')
   const VISITOR = '12D3KooWFakeVisitor'
   const APP = '12D3KooWFakeAppWithANewBook'
+  const RELAY = '12D3KooWFakePeerRelay'
+  const peerRelays = {
+    isPeerRelay: (peer) => String(peer) === RELAY,
+    isKnownPeerRelay: (peer) => String(peer) === RELAY,
+  }
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -665,6 +695,8 @@ describe('a database nobody connected has any more', function () {
       RELAY_ORBITDB_SYNC_TIMEOUT_MS: process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS,
       RELAY_ORBITDB_SYNC_COOLDOWN_MS: process.env.RELAY_ORBITDB_SYNC_COOLDOWN_MS,
       RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS: process.env.RELAY_ORBITDB_SYNC_MAX_COOLDOWN_MS,
+      RELAY_ORBITDB_SYNC_HANDED_BACK_MAX: process.env.RELAY_ORBITDB_SYNC_HANDED_BACK_MAX,
+      RELAY_ORBITDB_SYNC_RETRY_MS: process.env.RELAY_ORBITDB_SYNC_RETRY_MS,
     }
     // Longer than any of these tests: nothing here is a timeout's doing.
     process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS = '60000'
@@ -676,6 +708,8 @@ describe('a database nobody connected has any more', function () {
     // `cleanup` waits for running syncs, which hang here on purpose.
     void handlers?.cleanup()
     handlers = undefined
+    delete process.env.RELAY_ORBITDB_SYNC_HANDED_BACK_MAX
+    delete process.env.RELAY_ORBITDB_SYNC_RETRY_MS
   })
 
   after(() => {
@@ -695,6 +729,7 @@ describe('a database nobody connected has any more', function () {
     for (const topic of GONE) databaseService.state.hangingTopics.add(topic)
     databaseService.holdsOnDisk = async (topic) => manifests.includes(topic) || copies.includes(topic)
     databaseService.hasCopy = (topic) => copies.includes(topic)
+    databaseService.announceHeads = async () => {}
     handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, options)
     return {
       pubsub,
@@ -724,6 +759,8 @@ describe('a database nobody connected has any more', function () {
       [stats.waiting, stats.queuedTopics, stats.cooldownTopics, stats.timedOutSyncs],
       [0, 0, 0, 0],
     )
+    // The two that gave their slots back are still at work, and are counted.
+    assert.deepEqual([stats.detached, stats.handedBackSyncs], [2, 2])
   })
 
   it('gives its slot back, or takes none, also when the relay has its manifest alone', async () => {
@@ -737,7 +774,10 @@ describe('a database nobody connected has any more', function () {
     assert.deepEqual(state.syncStarts, [GONE[0], GONE[1], NEW], 'one of a visitor who left was started')
   })
 
-  it('is synced at once when it is announced again', async () => {
+  it('is waited for again, not begun again, when it is announced again', async () => {
+    // A pass cannot be stopped, so the one that gave its slot back is still
+    // at work. The database service would only let a second one join it and
+    // answer "done" after a short wait, whatever became of the first.
     const { state, subscribe, leaves } = relayWith()
     for (const topic of GONE) subscribe(VISITOR, topic)
     await waitFor(() => handlers.getQueueStats().active === 2, 2000, 'both slots to be taken')
@@ -745,14 +785,99 @@ describe('a database nobody connected has any more', function () {
     await waitFor(() => handlers.getQueueStats().queuedTopics === 0, 4000, 'the queue to be empty')
 
     // One whose sync was running, and one that never had its turn.
-    state.hangingTopics.clear()
+    state.hangingTopics.delete(GONE[3])
     subscribe(VISITOR, GONE[0])
     subscribe(VISITOR, GONE[3])
-    await waitFor(
-      () => state.syncedTopics.includes(GONE[0]) && state.syncedTopics.includes(GONE[3]),
-      500,
-      'both to be synced',
-    )
+    await waitFor(() => state.syncedTopics.includes(GONE[3]), 500, 'the one that never had its turn to be synced')
+    assert.equal(state.syncStarts.filter((topic) => topic === GONE[0]).length, 1, 'begun a second time')
+    let stats = handlers.getQueueStats()
+    assert.deepEqual([stats.active, stats.detached], [1, 1], 'the pass is in a slot again')
+    assert.equal(stats.activeTopics[0].topic, GONE[0])
+
+    state.release(GONE[0])
+    await waitFor(() => handlers.getQueueStats().active === 0, 500, 'the pass to end')
+    assert.ok(state.syncedTopics.includes(GONE[0]))
+    // Synced and done with: the next announcement begins a pass of its own.
+    state.hangingTopics.clear()
+    subscribe(VISITOR, GONE[0])
+    await waitFor(() => state.syncStarts.filter((topic) => topic === GONE[0]).length === 2, 500, 'a new pass')
+  })
+
+  it('is run again when the pass it waited for again fails', async () => {
+    process.env.RELAY_ORBITDB_SYNC_RETRY_MS = '50'
+    const { state, subscribe, leaves } = relayWith({ manifests: [GONE[0]] })
+    const starts = () => state.syncStarts.filter((topic) => topic === GONE[0]).length
+    subscribe(VISITOR, GONE[0])
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
+    leaves(VISITOR)
+    await waitFor(() => handlers.getQueueStats().active === 0, 3000, 'the slot to be given back')
+
+    subscribe(APP, GONE[0])
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the pass to be waited for again')
+    assert.equal(starts(), 1)
+    state.hangingTopics.clear()
+    state.release(GONE[0], false)
+    await waitFor(() => state.syncedTopics.includes(GONE[0]), 2000, 'the sync to be run again')
+    assert.equal(starts(), 2)
+  })
+
+  it('gives its slot back when only another relay is subscribed to it', async () => {
+    // A relay subscribes to a topic when it begins a sync, before it has
+    // anything of the database. Two connected relays asked for a database
+    // nobody serves held each other's slot.
+    const { subscribe, leaves, pubsub } = relayWith({ options: { peerRelays } })
+    pubsub.join(GONE[0], RELAY)
+    subscribe(VISITOR, GONE[0])
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
+    leaves(VISITOR)
+    await waitFor(() => handlers.getQueueStats().active === 0, 3000, 'the slot to be given back')
+  })
+
+  it('takes no slot for another relay when it has the manifest alone', async () => {
+    // What the fast lane left on disk does not open a database; the other
+    // relay sent its subscriptions again at every reconnect.
+    const { state, pubsub } = relayWith({ manifests: [GONE[0]], copies: [NEW], options: { peerRelays } })
+    pubsub.join(GONE[0], RELAY)
+    pubsub.join(NEW, RELAY)
+    pubsub.announce(GONE[0], RELAY)
+    pubsub.announce(NEW, RELAY)
+    // A copy is opened for the other relay, as before.
+    await waitFor(() => state.syncedTopics.includes(NEW), 2000, 'the copy to be opened')
+    await waitFor(() => handlers.getQueueStats().queuedTopics === 0, 2000, 'the queue to be empty')
+    assert.deepEqual(state.syncStarts, [NEW])
+  })
+
+  it('gives back only so many slots at a time', async () => {
+    // A slot given back is one more sync at work: without a bound, whoever
+    // subscribes, waits a second and leaves starts as many as it likes.
+    process.env.RELAY_ORBITDB_SYNC_HANDED_BACK_MAX = '1'
+    const { state, subscribe, leaves } = relayWith()
+    subscribe(VISITOR, GONE[0])
+    subscribe(VISITOR, GONE[1])
+    await waitFor(() => handlers.getQueueStats().active === 2, 2000, 'both slots to be taken')
+    leaves(VISITOR)
+    await pause(2500)
+    let stats = handlers.getQueueStats()
+    assert.deepEqual([stats.active, stats.detached, stats.handedBackSyncs], [1, 1, 1])
+    assert.equal(stats.activeTopics[0].topic, GONE[1])
+
+    // The one that ran on has ended: the other may give its slot back.
+    state.release(GONE[0])
+    await waitFor(() => handlers.getQueueStats().active === 0, 3000, 'the second slot to be given back')
+    stats = handlers.getQueueStats()
+    assert.deepEqual([stats.detached, stats.handedBackSyncs], [1, 2])
+  })
+
+  it('gives no slot back when that is switched off', async () => {
+    process.env.RELAY_ORBITDB_SYNC_HANDED_BACK_MAX = '0'
+    const { subscribe, leaves } = relayWith()
+    subscribe(VISITOR, GONE[0])
+    subscribe(VISITOR, GONE[1])
+    await waitFor(() => handlers.getQueueStats().active === 2, 2000, 'both slots to be taken')
+    leaves(VISITOR)
+    await pause(2500)
+    const stats = handlers.getQueueStats()
+    assert.deepEqual([stats.active, stats.detached, stats.handedBackSyncs], [2, 0, 0])
   })
 
   it('keeps its slot while somebody is subscribed', async () => {
@@ -777,10 +902,10 @@ describe('a database nobody connected has any more', function () {
   })
 
   it('is not given up by a database service that cannot tell what it has', async () => {
-    const { subscribe, leaves, databaseService } = relayWith()
+    // Nobody is subscribed when its turn comes, and nobody later.
+    const { pubsub, databaseService } = relayWith()
     delete databaseService.hasCopy
-    subscribe(VISITOR, GONE[0])
-    leaves(VISITOR)
+    pubsub.publish(GONE[0])
     await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
     await pause(2500)
     assert.equal(handlers.getQueueStats().active, 1)
@@ -800,5 +925,249 @@ describe('a database nobody connected has any more', function () {
     // Gone as well: now nobody has it.
     unreadable = []
     await waitFor(() => handlers.getQueueStats().active === 0, 3000, 'the slot to be given back')
+  })
+})
+
+describe('a topic that is not the address of a database', function () {
+  this.timeout(30000)
+
+  // Whoever is connected chooses the topics it subscribes to and publishes
+  // on. OrbitDB opens a string that is no address as the name of a new
+  // database, and parsing a long one takes long.
+  const APP = '12D3KooWFakeAppWithAnOddTopic'
+  const NOT_ADDRESSES = {
+    'a name': '/orbitdb/some-name',
+    'the prefix alone': '/orbitdb/',
+    'an address with a path below it': `${fakeAddress('a book')}/name`,
+    'an address with a line after it': `${fakeAddress('a book')}\n`,
+    'a long text': `/orbitdb/z${'A'.repeat(200_000)}`,
+  }
+
+  let handlers
+  let setupOrbitdbReplicationHandlers
+
+  before(async () => {
+    ;({ setupOrbitdbReplicationHandlers } = await import(
+      '../dist/services/orbitdb-replication-service.js'
+    ))
+  })
+
+  afterEach(async () => {
+    await handlers?.cleanup()
+    handlers = undefined
+  })
+
+  for (const [label, topic] of Object.entries(NOT_ADDRESSES)) {
+    it(`is not acted on: ${label}`, async () => {
+      const pubsub = new SubscribersPubsub()
+      const databaseService = createFakeDatabaseService()
+      handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+      pubsub.join(topic, APP)
+      pubsub.announce(topic, APP)
+      pubsub.publish(topic)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+
+      const { state } = databaseService
+      assert.deepEqual(
+        [state.rememberedPeers, state.fetchedChains, state.prefetchedTopics, state.syncStarts, pubsub.subscribed],
+        [[], [], [], [], []],
+      )
+      assert.equal(handlers.getQueueStats().queuedTopics, 0)
+    })
+  }
+
+  it('is acted on when it is one', async () => {
+    const topic = fakeAddress('a book')
+    const pubsub = new SubscribersPubsub()
+    const databaseService = createFakeDatabaseService()
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService)
+
+    pubsub.join(topic, APP)
+    pubsub.announce(topic, APP)
+    await waitFor(() => databaseService.state.syncedTopics.includes(topic), 2000, 'the sync')
+    assert.deepEqual(databaseService.state.rememberedPeers, [topic])
+    assert.deepEqual(pubsub.subscribed, [topic])
+  })
+})
+
+describe('a topic the relay subscribed to ahead of a sync', function () {
+  this.timeout(30000)
+
+  // The relay subscribes to a topic when it begins a sync, so that an app
+  // sends its heads before the database is open here. It never left one:
+  // every topic anybody announced stayed among its subscriptions, which it
+  // sends in one message to each peer that connects.
+  const TOPIC = fakeAddress('a book its reader closed')
+  const VISITOR = '12D3KooWFakeVisitor'
+  const APP = '12D3KooWFakeAppStillThere'
+  const RELAY = '12D3KooWFakePeerRelay'
+  const peerRelays = {
+    isPeerRelay: (peer) => String(peer) === RELAY,
+    isKnownPeerRelay: (peer) => String(peer) === RELAY,
+  }
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  let handlers
+  let previousEnv
+  let setupOrbitdbReplicationHandlers
+
+  before(async () => {
+    ;({ setupOrbitdbReplicationHandlers } = await import(
+      '../dist/services/orbitdb-replication-service.js'
+    ))
+    previousEnv = {
+      RELAY_ORBITDB_SYNC_TIMEOUT_MS: process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS,
+      RELAY_ORBITDB_TOPIC_LEAVE_MS: process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS,
+    }
+    process.env.RELAY_ORBITDB_SYNC_TIMEOUT_MS = '60000'
+  })
+
+  afterEach(async () => {
+    void handlers?.cleanup()
+    handlers = undefined
+    delete process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS
+  })
+
+  after(() => {
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+
+  /** A relay, and whether OrbitDB is subscribed to a topic (`undefined`: it cannot be asked). */
+  const relayWith = ({ orbitdbSubscribed = () => false, ...options } = {}) => {
+    const pubsub = new LeavablePubsub()
+    const databaseService = createFakeDatabaseService()
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, {
+      ...options,
+      ...(orbitdbSubscribed != null ? { orbitdbSubscribed } : {}),
+    })
+    return {
+      pubsub,
+      state: databaseService.state,
+      subscribe: (peer, topic) => {
+        pubsub.join(topic, peer)
+        pubsub.announce(topic, peer)
+      },
+      awaited: () => handlers.getQueueStats().awaitedTopics,
+    }
+  }
+
+  /** A visitor subscribes, the sync ends, the visitor leaves. */
+  const visitedAndLeft = async (relay, topic = TOPIC) => {
+    relay.subscribe(VISITOR, topic)
+    await waitFor(() => relay.state.syncedTopics.includes(topic), 2000, 'the sync to end')
+    await waitFor(() => handlers.getQueueStats().queuedTopics === 0, 2000, 'the queue to be empty')
+    assert.deepEqual([relay.pubsub.subscribed, relay.pubsub.left, relay.awaited()], [[topic], [], 1])
+    relay.pubsub.leave(topic, VISITOR)
+  }
+
+  it('is left once nobody is on it, and subscribed to again for the next sync', async () => {
+    const relay = relayWith()
+    await visitedAndLeft(relay)
+    handlers.leaveUnusedTopics()
+    assert.deepEqual([relay.pubsub.left, relay.awaited()], [[TOPIC], 0])
+
+    relay.subscribe(VISITOR, TOPIC)
+    await waitFor(() => relay.pubsub.subscribed.length === 2, 2000, 'the second subscription')
+  })
+
+  it('is left by itself, on a timer', async () => {
+    // gossipsub tells of no topic when a peer disconnects.
+    process.env.RELAY_ORBITDB_TOPIC_LEAVE_MS = '100'
+    const relay = relayWith()
+    await visitedAndLeft(relay)
+    await waitFor(() => relay.pubsub.left.length === 1, 3000, 'the relay to leave the topic')
+  })
+
+  it('is kept while an app is subscribed to it', async () => {
+    // The app's next message on the topic is what syncs a database whose
+    // sync failed.
+    const relay = relayWith()
+    relay.pubsub.join(TOPIC, APP)
+    await visitedAndLeft(relay)
+    handlers.leaveUnusedTopics()
+    assert.deepEqual([relay.pubsub.left, relay.awaited()], [[], 1])
+  })
+
+  it('is not kept for another relay', async () => {
+    const relay = relayWith({ peerRelays })
+    relay.pubsub.join(TOPIC, RELAY)
+    await visitedAndLeft(relay)
+    handlers.leaveUnusedTopics()
+    assert.deepEqual([relay.pubsub.left, relay.awaited()], [[TOPIC], 0])
+  })
+
+  it('is not left when OrbitDB is subscribed to it: only the note goes', async () => {
+    // gossipsub keeps no count of who asked: leaving would end OrbitDB's
+    // subscription, and an open database would hear nothing more.
+    // The note goes at the end of the sync, with the visitor still there:
+    // from then on the subscription is OrbitDB's to end.
+    const relay = relayWith({ orbitdbSubscribed: (topic) => topic === TOPIC })
+    relay.subscribe(VISITOR, TOPIC)
+    await waitFor(() => relay.state.syncedTopics.includes(TOPIC), 2000, 'the sync to end')
+    await waitFor(() => handlers.getQueueStats().queuedTopics === 0, 2000, 'the queue to be empty')
+    assert.deepEqual([relay.pubsub.subscribed, relay.pubsub.left, relay.awaited()], [[TOPIC], [], 0])
+
+    relay.pubsub.leave(TOPIC, VISITOR)
+    handlers.leaveUnusedTopics()
+    assert.deepEqual([relay.pubsub.left, relay.awaited()], [[], 0])
+  })
+
+  it('is not left when OrbitDB cannot be asked', async () => {
+    const relay = relayWith({ orbitdbSubscribed: null })
+    await visitedAndLeft(relay)
+    handlers.leaveUnusedTopics()
+    assert.deepEqual([relay.pubsub.left, relay.awaited()], [[], 1])
+  })
+
+  it('is not left while a peer is connected whose subscriptions could not be read', async () => {
+    const relay = relayWith()
+    const tracker = trackUnreadableSubscriptions(relay.pubsub)
+    let unreadable = [APP]
+    tracker.peers = () => unreadable
+    await visitedAndLeft(relay)
+    handlers.leaveUnusedTopics()
+    assert.deepEqual(relay.pubsub.left, [])
+    unreadable = []
+    handlers.leaveUnusedTopics()
+    assert.deepEqual(relay.pubsub.left, [TOPIC])
+  })
+
+  it('is not left while its sync runs on without a slot', async () => {
+    const pubsub = new LeavablePubsub()
+    const databaseService = createFakeDatabaseService()
+    databaseService.state.hangingTopics.add(TOPIC)
+    // Says it has no copy: only then is a slot given back.
+    databaseService.hasCopy = () => false
+    handlers = setupOrbitdbReplicationHandlers({ services: { pubsub } }, databaseService, {
+      orbitdbSubscribed: () => false,
+    })
+    pubsub.join(TOPIC, VISITOR)
+    pubsub.announce(TOPIC, VISITOR)
+    await waitFor(() => handlers.getQueueStats().active === 1, 2000, 'the sync to start')
+    pubsub.leave(TOPIC, VISITOR)
+    await waitFor(() => handlers.getQueueStats().detached === 1, 3000, 'the slot to be given back')
+    handlers.leaveUnusedTopics()
+    assert.deepEqual(pubsub.left, [])
+
+    // The pass ends: the topic is left with it, without waiting for the timer.
+    databaseService.state.release(TOPIC)
+    await waitFor(() => pubsub.left.length === 1, 2000, 'the relay to leave the topic')
+    assert.equal(handlers.getQueueStats().detached, 0)
+  })
+
+  it('is one of 512 at most', async () => {
+    // What the relay is subscribed to goes to each peer that connects, in one
+    // message, and a peer does not read one with too many.
+    const relay = relayWith()
+    const topics = Array.from({ length: 520 }, (_, index) => fakeAddress(`book ${index}`))
+    for (const topic of topics) relay.subscribe(APP, topic)
+    await waitFor(() => relay.state.syncedTopics.length === topics.length, 20000, 'every sync to end')
+    assert.deepEqual([relay.pubsub.subscribed.length, relay.awaited()], [512, 512])
+    await pause(50)
+    assert.deepEqual(relay.pubsub.left, [])
   })
 })

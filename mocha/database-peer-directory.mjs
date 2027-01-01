@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
 import { DatabaseService } from "../dist/services/database.js";
+import { fakeAddress } from './lib/fake-address.mjs'
 
 describe("database peer directory", () => {
   it("deduplicates OrbitDB subscribers and reconnects them for explicit recovery", async () => {
@@ -14,7 +15,7 @@ describe("database peer directory", () => {
       },
     };
     const bob = { toString: () => "bob" };
-    const address = "/orbitdb/test-address";
+    const address = fakeAddress('test-address');
 
     service.rememberDatabasePeer(address, bob);
     service.rememberDatabasePeer(address, bob);
@@ -50,7 +51,7 @@ describe("database peer directory", () => {
         },
       },
     };
-    const address = "/orbitdb/test-address";
+    const address = fakeAddress('test-address');
 
     service.rememberDatabasePeer(address, { toString: () => "gone" });
     service.rememberDatabasePeer(address, { toString: () => "alive" });
@@ -83,7 +84,7 @@ describe("database peer directory", () => {
         },
       },
     };
-    const address = "/orbitdb/test-address";
+    const address = fakeAddress('test-address');
     const peer = { toString: () => "flaky" };
 
     service.rememberDatabasePeer(address, peer);
@@ -130,7 +131,7 @@ describe("database peer directory", () => {
           !multiaddr.toString().includes("/p2p-circuit"),
       },
     };
-    const address = "/orbitdb/test-address";
+    const address = fakeAddress('test-address');
     service.rememberDatabasePeer(address, { toString: () => "browser" });
     service.rememberDatabasePeer(address, { toString: () => "node" });
 
@@ -160,7 +161,7 @@ describe("database peer directory", () => {
         isDialable: async () => true,
       },
     };
-    const address = "/orbitdb/test-address";
+    const address = fakeAddress('test-address');
     service.rememberDatabasePeer(address, { toString: () => "closed-tab" });
 
     await service.reconnectKnownDatabasePeers(address);
