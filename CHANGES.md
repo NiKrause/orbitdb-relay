@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+### Fixed: a WebSocket whose other end was gone stayed open, and kept its client's place
+- When the relay gave up a connection that no longer answered (a phone that fell asleep, a browser without a network), libp2p stopped counting it, but its socket stayed open: `@libp2p/websockets` ended it with close code 1006, which may not be sent, and the call threw (libp2p/js-libp2p#3625). Nothing closed it until the other end did or the relay restarted.
+- Such a socket kept one of the 64 places a client has (`RELAY_WS_MAX_OPEN_PER_IP`), so an address could be refused with 429 although nobody was connected from it. Two relays that had run for two days held 102 and 81 sockets; of the 81, 57 came from one address, and none had received anything for a day.
+- A connection that was opened and never sent anything stayed as well. It is closed after 15 s now.
+- `@libp2p/websockets` is raised to 10.1.31, which has both corrections.
+- Test: `mocha/dead-websocket-lines.mjs` (both cases fail with 10.1.17).
+
 ## v0.12.10
 
 A block an app asked for before the relay had it is answered once the relay has it (#153). Somebody let into a private project in pad could stay locked out because it was not. The relay acts only on what is a database's address, leaves topics nobody needs any more, and bounds the syncs that run on beside the two slots (#151, #152). `POST /pinning/sync` and `POST /pinning/has-entry` now answer 400 to an address or a hash that cannot be one.
