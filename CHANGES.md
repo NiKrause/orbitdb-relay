@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.11
+
+A WebSocket whose other end is gone is closed, and its client gets its place back (#155). Such sockets stayed until the relay restarted, and an address that had collected 64 of them would have been refused. In the image, the relay can forget its old registrations on Aleph again.
 
 ### Fixed: a WebSocket whose other end was gone stayed open, and kept its client's place
 - When the relay gave up a connection that no longer answered (a phone that fell asleep, a browser without a network), libp2p stopped counting it, but its socket stayed open: `@libp2p/websockets` ended it with close code 1006, which may not be sent, and the call threw (libp2p/js-libp2p#3625). Nothing closed it until the other end did or the relay restarted.
@@ -8,6 +10,10 @@
 - A connection that was opened and never sent anything stayed as well. It is closed after 15 s now.
 - `@libp2p/websockets` is raised to 10.1.31, which has both corrections.
 - Test: `mocha/dead-websocket-lines.mjs` (both cases fail with 10.1.17).
+
+### Fixed in the image: a relay could not forget its old registrations
+- The image is built with NiKrause/relay-button#302. The script that renews a relay's registration on Aleph also tried to forget the one the deploy had posted in the relay's name from its own account. Aleph lets only the sender forget a post and rejected the whole request, so old registrations stayed and the refresh unit failed on every run, although the registration itself was renewed. The relay now forgets only what it sent itself.
+- A relay that is updated in place keeps the old script until `/usr/local/sbin/orbitdb-relay-bootstrap-refresh.py` is replaced as well.
 
 ## v0.12.10
 

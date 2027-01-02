@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   build-rootfs:
-    uses: NiKrause/relay-button/.github/workflows/aleph-rootfs-build-publish-deploy.yml@c56b470f7def619793d55a1ceecab9dc8ab3e7b1
+    uses: NiKrause/relay-button/.github/workflows/aleph-rootfs-build-publish-deploy.yml@54926d08ca64e3840efe6b3a02df7c8e95050f5d
     with:
       profile: orbitdb-relay
       rootfs_contract_path: aleph/contract.json
@@ -64,13 +64,10 @@ jobs:
       # repository variable, not a secret. Empty keeps the defaults for every VM.
       attest_relay_builder_roothashes: ${{ vars.ATTEST_RELAY_BUILDER_ROOTHASHES || '' }}
       tooling_repository: NiKrause/relay-button
-      # relay-button v0.13.3 (tag; the commit of that tag), the same commit as
-      # the reusable workflow above. Over v0.13.0: the relay listens on IPv6 and
-      # announces the VM's own IPv6 address, which its registration then lists
-      # (#286 there); the deploy waits for the 2n6.me route before it probes the
-      # proxy address, and probes again (#279); a node that refuses the VM ends
-      # the wait on it (#280).
-      tooling_ref: c56b470f7def619793d55a1ceecab9dc8ab3e7b1
+      # relay-button main after v0.13.4 (no tag), the same commit as the reusable
+      # workflow above. Over v0.13.3: the relay forgets only the registrations it
+      # sent itself (#302 there), so Aleph no longer rejects its clean-up.
+      tooling_ref: 54926d08ca64e3840efe6b3a02df7c8e95050f5d
       rootfs_upload_driver: aleph-api-ipfs
       rootfs_require_processed_store: true
       publish: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || false }}
