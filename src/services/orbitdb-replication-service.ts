@@ -140,12 +140,14 @@ function createHeliaWithLibp2p(
   return withRelayBitswap(
     withLibp2p(
       withHTTP(
+        // Typed against the `@helia/interface` that helia 7.1.16 brings, which
+        // is newer than this one: the same interface at runtime.
         createHeliaLight({
           datastore: init.datastore,
           blockstore: init.blockstore,
           codecs: [dagCbor, dagJson, json],
           hashers: [sha512],
-        }),
+        }) as any,
       ),
       libp2p as any,
     ),

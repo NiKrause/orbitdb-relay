@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed: a block an app asked for before the relay had it could stay unanswered
+- An app that opens a database while its entries are still on their way to the relay asks the relay for blocks it does not hold yet. `@helia/bitswap` 4.0.20 looks for such a block once, and again when Helia announces it. Helia 7.1.0, which the lockfile pinned beside it, announces a block before it stores it: a second look that came first found nothing. The relay then answered no later want of that app for the block either, until the app connected anew.
+- With the store on disk the look mostly came late enough: between two nodes 1 of 20 and 1 of 30 blocks were lost in two runs. Seen in pad as somebody who was let into a private project and stayed locked out of it. In a browser test with a relay made to store 3 s late it was every time, 13 of 13; with Helia 7.1.16 never, 0 of 5.
+- Helia is 7.1.16 now, released together with bitswap 4.0.20, which stores first (ipfs/helia#1145).
+- `multiformats` is raised to 14.0.7 with it. Otherwise `ipfs-unixfs-exporter` got a copy of its own, took no CID made by the relay's copy ("Path must be string or CID"), and `/ipfs/<cid>` answered 502; `mocha/pinning-http.mjs` caught it.
+- Test: `mocha/late-block-answer.mjs` (fails with Helia 7.1.0).
+
 ### Hardened: the relay acts only on what is a database's address
 - A pubsub topic, the `dbAddress` and `entryHash` of a request, the access controller a manifest names and a reference to media in a record are chosen by others. The relay took a topic for a database when it began with `/orbitdb/`. It now acts only on `/orbitdb/<hash>` with nothing after it, in base58 and of the usual length, that OrbitDB takes for an address (`isDatabaseAddress` in `src/services/database-address.ts`), and parses a CID only out of a text short enough to be one. For anything else nothing is logged, remembered, fetched, subscribed to, queued or opened.
 - Before a database is opened, the relay reads its manifest and looks at the access controller it names, and at the manifest of an access-controller database as well, at most four deep (`assertOpenable`). A database whose manifest names something the relay would not open is not opened, and the fast lane does not follow it. An open that fails for want of a manifest fails after the same 30 s as before.
