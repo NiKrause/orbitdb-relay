@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## v0.12.10
+
+A block an app asked for before the relay had it is answered once the relay has it (#153). Somebody let into a private project in pad could stay locked out because it was not. The relay acts only on what is a database's address, leaves topics nobody needs any more, and bounds the syncs that run on beside the two slots (#151, #152). `POST /pinning/sync` and `POST /pinning/has-entry` now answer 400 to an address or a hash that cannot be one.
 
 ### Fixed: a block an app asked for before the relay had it could stay unanswered
 - An app that opens a database while its entries are still on their way to the relay asks the relay for blocks it does not hold yet. `@helia/bitswap` 4.0.20 looks for such a block once, and again when Helia announces it. Helia 7.1.0, which the lockfile pinned beside it, announces a block before it stores it: a second look that came first found nothing. The relay then answered no later want of that app for the block either, until the app connected anew.
